@@ -278,6 +278,8 @@ export default function Configuration() {
   const taskBaseMap = new Map<string, any>();
   // Secuenciador por (tipo+asignatura+curso+sección+fecha) SOLO para evaluaciones con misma fecha
   const evaluationDaySeq = new Map<string, number>();
+  // Secuencia para tareas/pruebas repetidas el mismo día (mismo tipo, asignatura, curso, sección y fecha)
+  const activityDaySeq = new Map<string, number>();
 
   rows.forEach((row, idx) => {
         try {
@@ -378,7 +380,10 @@ export default function Configuration() {
             evaluationDaySeq.set(stableBase, seq);
             testId = `imp-${stableHash}-e${seq}`; // e1, e2, e3...
           } else {
-            testId = `imp-${stableHash}`;
+            // Permitir múltiples tareas/pruebas mismo día: agregar sufijo incremental si se repite
+            const seq = (activityDaySeq.get(stableBase) || 0) + 1;
+            activityDaySeq.set(stableBase, seq);
+            testId = seq === 1 ? `imp-${stableHash}` : `imp-${stableHash}-i${seq}`; // i2, i3...
           }
           const rec: any = {
             id: `${testId}-${student.id}`,
@@ -422,8 +427,9 @@ export default function Configuration() {
             // Cada evaluación individual tiene su propia actividad
             key = `evaluacion-individual::${testId}`;
           } else {
-            // Pruebas y tareas pueden agruparse por fecha
-            key = taskKey({ tipo: tipoNorm, subj: asignatura, courseId: String(course.id), sectionId: section ? String(section.id) : null, fecha: activityDateIso.slice(0,10) });
+            // Para tareas/pruebas permitir múltiples instancias mismo día: usar secuencia (>1) en key
+            const seqForBase = activityDaySeq.get(stableBase) || 1; // ya incrementado antes para testId
+            key = taskKey({ tipo: tipoNorm, subj: asignatura, courseId: String(course.id), sectionId: section ? String(section.id) : null, fecha: activityDateIso.slice(0,10), seq: seqForBase > 1 ? seqForBase : undefined });
           }
           
           if (!taskBaseMap.has(key)) {

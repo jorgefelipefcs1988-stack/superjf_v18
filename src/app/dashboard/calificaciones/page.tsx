@@ -7,6 +7,7 @@ import { useLanguage } from '@/contexts/language-context';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getHeaderBgClass, getHeaderBorderClass, getTitleTextClass, getBodyTextClass } from '@/lib/ui-colors';
 import { Badge } from '@/components/ui/badge';
+import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 
 // Tipos básicos
 type TestGrade = {
@@ -71,6 +72,7 @@ type PendingTask = {
   topic?: string;
   description?: string;
 }
+
 
 function loadJson<T>(key: string, fallback: T): T { try { return JSON.parse(localStorage.getItem(key) || '') as T; } catch { return fallback; } }
 
@@ -235,6 +237,15 @@ export default function GradesPage() {
   if (e.key === 'admin-selected-year' && e.newValue) {
         const y = Number(e.newValue);
         if (Number.isFinite(y) && y > 0) {
+          // Reset filtros si el cambio vino de otra pestaña
+          setLevelFilter('all');
+          setCascadeCourseId(null);
+          setCascadeSectionId(null);
+          setCascadeSubject(null);
+          setComboSectionId('all');
+          setSubjectFilter('all');
+          setStudentFilter('all');
+          setSemester('all');
           setSelectedYear(y);
           try {
             const arr = LocalStorageManager.getTestGradesForYear(y) as TestGrade[]; setGrades(arr);
@@ -1051,6 +1062,11 @@ export default function GradesPage() {
       
   const allItems: Task[] = [...tasks, ...evaluations, ...testsAsTasks];
   allItems.forEach((task) => {
+  // Ignorar tareas cuyo año de creación no coincide con el año seleccionado (evita arrastre de otros años)
+  try {
+    const yearCreated = new Date(task.createdAt || task.dueDate || Date.now()).getFullYear();
+    if (Number.isFinite(yearCreated) && yearCreated !== selectedYear) return; // skip
+  } catch {}
   // Considerar tareas por existencia: incluir todos los estados, excepto eliminadas/archivadas/canceladas.
   const st = String(task.status || '').toLowerCase();
   const excluded = new Set(['deleted', 'archived', 'cancelled', 'canceled']);
@@ -1075,9 +1091,9 @@ export default function GradesPage() {
             taskGrades = existingGrades.filter(g => {
               if (!Number.isFinite(g.score)) return false;
               const gTitleNorm = norm(g.title);
-              const gSubjectNorm = norm(g.subjectId || '');
               const dt = Math.abs((Number(g.gradedAt)||0) - createdTime);
-              return gTitleNorm === taskTitleNorm && (taskSubjectNorm === '' || gSubjectNorm === taskSubjectNorm) && dt <= WINDOW_MS;
+              // Relajar: sólo título + ventana temporal (subject puede variar por normalización distinta)
+              return gTitleNorm === taskTitleNorm && dt <= WINDOW_MS;
             });
             if (taskGrades.length > 0) {
               // Log de depuración para confirmar fallback
@@ -1126,10 +1142,9 @@ export default function GradesPage() {
                   }
                 } catch {/* ignore heuristic errors */}
               }
-              needsGrading = validCount === 0;
-              if (validCount === 0 && effectiveValidCount > 0) {
+              needsGrading = effectiveValidCount === 0; // usar effectiveValidCount que incluye heurísticas
+              if (!needsGrading && validCount === 0 && effectiveValidCount > 0) {
                 // Heurística resolvió la evaluación; no marcar pendiente
-                needsGrading = false;
               }
               if (!needsGrading && taskGrades.length > validCount) {
                 // Hay registros inválidos mezclados; opcional: limpieza futura.
@@ -1669,7 +1684,7 @@ export default function GradesPage() {
     });
   }, [grades, visibleSectionIds, subjectFilter, semester, semestersCfg, user, allowed, subjects, studentFilter, refreshTick]);
 
-  // Índice N1..N10 por estudiante
+  // Índice N1..N10 por estudiante (mantenido para otros usos)
   const gradeMap = useMemo(() => {
     const map = new Map<string, TestGrade[]>();
     filteredGrades.forEach(g => {
@@ -1680,13 +1695,42 @@ export default function GradesPage() {
     return map;
   }, [filteredGrades]);
 
-  // Promedio general visible
-  const avg = useMemo(() => {
-    const all = filteredGrades;
-    if (all.length === 0) return null;
-    const sum = all.reduce((acc, g) => acc + (Number.isFinite(g.score) ? Number(g.score) : 0), 0);
-    return Math.round((sum / all.length) * 10) / 10;
-  }, [filteredGrades]);
+  // Calificaciones realmente visibles en la tabla (máx 10 por estudiante/asignatura/sección)
+  // (Declarado más abajo originalmente loadPendingTasksBySubject, así que este bloque debe ubicarse DESPUÉS de su declaración)
+
+  // visibleGrades: subconjunto limitado a lo que realmente se muestra (máx 10 por grupo)
+  const visibleGrades = useMemo(() => {
+    if (!filteredGrades.length) return [] as TestGrade[];
+    const normSubj = (s?: string) => {
+      const base = String(s || 'General')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      return base.endsWith('s') ? base.slice(0, -1) : base;
+    };
+    const subjectNameFromId = (sid?: string | number) => {
+      if (!sid) return 'General';
+      const found = subjects.find(s => String(s.id) === String(sid));
+      return found?.name || String(sid);
+    };
+    // Agrupar
+    const groups = new Map<string, TestGrade[]>();
+    filteredGrades.forEach(g => {
+  const subjName = subjectNameFromId((g as any).subjectId ?? (g as any).subject ?? 'General');
+      const key = `${g.studentId}__${g.sectionId || ''}__${normSubj(subjName)}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(g);
+    });
+    const result: TestGrade[] = [];
+    groups.forEach((arr, key) => {
+      // Orden cronológico ya aplicado en filteredGrades.
+      // Recortar a 10.
+      result.push(...arr.slice(0,10));
+    });
+    return result;
+  }, [filteredGrades, subjects]);
 
   // Lista de "Pendientes" filtrada por todos los filtros (nivel, curso, sección, asignatura, estudiante, semestre)
   const filteredPendingCards = useMemo(() => {
@@ -1865,6 +1909,26 @@ export default function GradesPage() {
     }).sort((a,b)=> new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
   }, [timelineTasks, visibleSectionIds, subjectFilter, semester, semestersCfg, comboSectionId, cascadeCourseId, cascadeSectionId, levelFilter, studentFilter, sections, courses, studentAssignments]);
 
+  // Construcción de calificaciones visibles (máx 10 por grupo) alineada con la tabla
+  // (Eliminado visibleGradesCalc legacy)
+
+  // Promedio general calculado a partir de promedios de fila visibles (se recalcula en mismo render)
+  let runtimeRowAverages: number[] = [];
+  const computeGeneralAverage = () => {
+    const hasLevel = levelFilter !== 'all';
+    const hasComboSection = Boolean(comboSectionId && comboSectionId !== 'all');
+    const hasCascadeSection = Boolean(cascadeCourseId && cascadeSectionId);
+    const hasSectionContext = hasComboSection || hasCascadeSection; // cualquier modalidad
+    const hasSemester = semester !== 'all';
+    // Reglas: mostrar si (semestre) y (sección por combo O sección por cascada) y (nivel seleccionado O se eligió directamente combo sección)
+    if (!(hasSemester && hasSectionContext && (hasLevel || hasComboSection))) return null;
+    if (!runtimeRowAverages.length) return null;
+    const sum = runtimeRowAverages.reduce((a,b)=>a+b,0);
+    return Math.round((sum / runtimeRowAverages.length) * 10) / 10;
+  };
+  // avg se llenará después de construir las filas (ver push más abajo) en la misma pasada de render
+  let avg: number | null = null;
+
   // Estilos de badge para notas: 0-59 rojo, 60-100 verde
   const scoreBadgeClass = (score: number) => {
     const base = 'inline-block min-w-[2rem] rounded-full px-1.5 py-0.5 text-xs border';
@@ -1941,50 +2005,34 @@ export default function GradesPage() {
     const nl = (v: any) => String(v ?? '').trim().toLowerCase();
     
     try {
-      // Cargar tareas del localStorage - Deduplicando por ID
-      const tasks = (() => {
-        const arr = JSON.parse(localStorage.getItem('smart-student-tasks') || '[]');
-        const deduped = new Map();
-        if (Array.isArray(arr)) {
-          arr.forEach((task: any) => {
-            if (task.id) deduped.set(String(task.id), task);
-          });
-        }
-        return Array.from(deduped.values());
-      })();
-      
-      // Cargar evaluaciones del localStorage - Deduplicando por ID  
-      const evaluations = (() => {
-        const arr = JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]');
-        const deduped = new Map();
-        if (Array.isArray(arr)) {
-          arr.forEach((evaluation: any) => {
-            if (evaluation.id) deduped.set(String(evaluation.id), evaluation);
-          });
-        }
-        return Array.from(deduped.values());
-      })();
-      // Cargar Pruebas (todas las claves 'smart-student-tests*') - Deduplicando por ID
+      // Helper: asegurar unicidad de IDs manteniendo duplicados reales (mismo id origen => generar sufijos)
+      const ensureUnique = (arr: any[]) => {
+        const counts = new Map<string, number>();
+        return arr.map(item => {
+          const base = String(item?.id || item?.testId || Math.random().toString(36).slice(2));
+            const seen = counts.get(base) || 0;
+            counts.set(base, seen + 1);
+            if (seen === 0) return { ...item, id: base };
+            // Generar id derivado para mantener instancia separada
+            return { ...item, originalId: base, id: `${base}__dup${seen}` };
+        });
+      };
+      // Cargar tareas (NO deduplicar; preservar filas repetidas)
+      const tasks = ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-tasks') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-tasks') || '[]') : []);
+      // Cargar evaluaciones
+      const evaluations = ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]') : []);
+      // Cargar pruebas (todas las claves)
       const tests: any[] = (() => {
         const acc: any[] = [];
-        const seenIds = new Set<string>();
         try {
           for (let i = 0; i < localStorage.length; i++) {
             const key = localStorage.key(i);
             if (!key || !key.startsWith('smart-student-tests')) continue;
             const arr = JSON.parse(localStorage.getItem(key) || '[]');
-            if (Array.isArray(arr)) {
-              // Deduplicar por ID
-              arr.forEach((test: any) => {
-                if (test.id && !seenIds.has(String(test.id))) {
-                  seenIds.add(String(test.id));
-                  acc.push(test);
-                }
-              });
-            }
+            if (Array.isArray(arr)) acc.push(...arr);
           }
         } catch {}
-        return acc;
+        return ensureUnique(acc);
       })();
   const { LocalStorageManager } = require('@/lib/education-utils');
   const grades = (LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[]) || [];
@@ -1992,7 +2040,7 @@ export default function GradesPage() {
   // Debug: logging de fuentes
   console.log(`📊 Cargando actividades: ${tasks.length} tareas, ${evaluations.length} evaluaciones, ${tests.length} pruebas`);
       
-  // Combinar y deduplicar todas las actividades por ID final
+  // Combinar (ya no deduplicar: cada instancia importa aunque comparta ID de origen)
   const allTasksRaw = [
         ...tasks.map((t: any) => ({ ...t, taskType: t.taskType || 'tarea' })),
         ...evaluations.map((e: any) => ({ ...e, taskType: 'evaluacion' })),
@@ -2007,15 +2055,8 @@ export default function GradesPage() {
           status: 'pending',
         }))
       ];
-      
-      // Deduplicar actividades combinadas por ID
-      const allTasksDeduped = new Map();
-      allTasksRaw.forEach((task: any) => {
-        if (task.id) allTasksDeduped.set(String(task.id), task);
-      });
-      const allTasks = Array.from(allTasksDeduped.values());
-      
-      console.log(`✅ Actividades después de deduplicación: ${allTasks.length} (eliminados ${allTasksRaw.length - allTasks.length} duplicados)`);
+      const allTasks = allTasksRaw; // ahora incluye duplicados con id único derivado
+      console.log(`✅ Actividades cargadas (sin eliminar duplicados): ${allTasks.length}`);
       
       // Helpers de fecha iguales a los de filteredGrades
       const parseYmdLocal = (ymd?: string) => {
@@ -2264,6 +2305,28 @@ export default function GradesPage() {
     }
   };
 
+  // Años disponibles (sólo con calificaciones). Si ninguno tiene notas, usar todos los detectados.
+  const availableYears = React.useMemo(() => {
+    try {
+      const { LocalStorageManager } = require('@/lib/education-utils');
+      const raw: number[] = LocalStorageManager.listYears(); // ya ordena desc en lib
+      // Filtrar que tengan calificaciones
+      const withGrades = raw.filter(y => {
+        try { const arr = LocalStorageManager.getTestGradesForYear(y) as any[]; return Array.isArray(arr) && arr.length > 0; } catch { return false; }
+      });
+      let base = withGrades.length ? withGrades : raw;
+      // Asegurar año seleccionado en la lista
+      if (!base.includes(selectedYear)) base = [...base, selectedYear];
+      // Orden asc para navegación anterior/siguiente lógica sencilla
+      const asc = [...new Set(base)].sort((a,b)=>a-b);
+      return asc;
+    } catch { return [selectedYear]; }
+  }, [selectedYear, grades, refreshTick]);
+
+  const yearIndex = availableYears.indexOf(selectedYear);
+  const prevYear = yearIndex > 0 ? availableYears[yearIndex - 1] : null;
+  const nextYear = yearIndex >= 0 && yearIndex < availableYears.length - 1 ? availableYears[yearIndex + 1] : null;
+
   return (
     <div className="container mx-auto px-4 py-6">
       {/* Layout: una columna amplia (se eliminan tarjetas laterales para dar más espacio a la tabla) */}
@@ -2278,32 +2341,93 @@ export default function GradesPage() {
                   {': '}
                   {semester === '1' ? tr('firstSemester', '1er Semestre') : semester === '2' ? tr('secondSemester', '2do Semestre') : tr('allSemesters', 'Todos los semestres')}
                 </CardTitle>
-                {/* Filtro global de Año */}
+                {/* Filtro global de Año (versión destacada) */}
                 <div className="flex items-center gap-2 pt-1 md:pt-0">
-                  <span className="text-xs text-muted-foreground">{tr('year','Año')}</span>
-                  <select
-                    className="text-xs md:text-sm border rounded px-2 py-1 bg-background"
-                    value={selectedYear}
-                    onChange={(e) => {
-                      try {
-                        const y = Number(e.target.value);
-                        if (Number.isFinite(y)) {
-                          localStorage.setItem('admin-selected-year', String(y));
-                          setSelectedYear(y);
-                          window.dispatchEvent(new StorageEvent('storage', { key: 'admin-selected-year', newValue: String(y) }));
-                        }
-                      } catch {}
-                    }}
-                  >
-                    {(() => {
-                      try {
-                        const { LocalStorageManager } = require('@/lib/education-utils');
-                        const years = LocalStorageManager.listYears();
-                        const all = Array.from(new Set([ ...years, selectedYear ])).sort();
-                        return all.map((y:number) => <option key={`y-${y}`} value={y}>{y}</option>);
-                      } catch { return [<option key={`y-${selectedYear}`} value={selectedYear}>{selectedYear}</option>]; }
-                    })()}
-                  </select>
+                  <span className="hidden sm:inline-flex items-center gap-1 text-[10px] tracking-wide uppercase font-medium text-indigo-400 dark:text-indigo-300">
+                    <Calendar className="h-3 w-3" /> {tr('year','Año')}
+                  </span>
+                  <div className="flex items-center rounded-full border border-indigo-300/60 dark:border-indigo-500/50 bg-indigo-50/70 dark:bg-indigo-900/40 backdrop-blur px-1 shadow-sm">
+                    <button
+                      type="button"
+                      aria-label="Año anterior"
+                      disabled={!prevYear}
+                      className={`p-1.5 rounded-full transition ${prevYear ? 'hover:bg-indigo-200 dark:hover:bg-indigo-800 text-indigo-700 dark:text-indigo-200' : 'opacity-30 cursor-not-allowed text-indigo-400 dark:text-indigo-600'}`}
+                      onClick={() => {
+                        if (!prevYear) return;
+                        const y = prevYear;
+                        localStorage.setItem('admin-selected-year', String(y));
+                        // Reset de filtros al cambiar de año
+                        setLevelFilter('all');
+                        setCascadeCourseId(null);
+                        setCascadeSectionId(null);
+                        setCascadeSubject(null);
+                        setComboSectionId('all');
+                        setSubjectFilter('all');
+                        setStudentFilter('all');
+                        setSemester('all');
+                        setSelectedYear(y);
+                        window.dispatchEvent(new StorageEvent('storage', { key: 'admin-selected-year', newValue: String(y) }));
+                      }}
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+                    <div className="relative group">
+                      <button
+                        type="button"
+                        className="px-3 py-1.5 text-sm font-semibold text-indigo-700 dark:text-indigo-200 hover:text-indigo-900 dark:hover:text-white focus:outline-none"
+                      >
+                        {selectedYear}
+                      </button>
+                      {/* Dropdown años */}
+                      <div className="invisible opacity-0 group-hover:visible group-hover:opacity-100 focus-within:visible focus-within:opacity-100 transition duration-150 absolute right-0 mt-2 z-50 min-w-[5rem] max-h-56 overflow-auto rounded-md border border-indigo-200 dark:border-indigo-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur shadow-lg p-1">
+                        {availableYears.map(y => (
+                          <button
+                            key={`drop-year-${y}`}
+                            className={`w-full text-left px-2 py-1 rounded text-xs font-medium tracking-wide transition ${y === selectedYear ? 'bg-indigo-600 text-white' : 'text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-800/50'}`}
+                            onClick={() => {
+                              if (y === selectedYear) return;
+                              localStorage.setItem('admin-selected-year', String(y));
+                              // Reset de filtros al cambiar de año vía dropdown
+                              setLevelFilter('all');
+                              setCascadeCourseId(null);
+                              setCascadeSectionId(null);
+                              setCascadeSubject(null);
+                              setComboSectionId('all');
+                              setSubjectFilter('all');
+                              setStudentFilter('all');
+                              setSemester('all');
+                              setSelectedYear(y);
+                              window.dispatchEvent(new StorageEvent('storage', { key: 'admin-selected-year', newValue: String(y) }));
+                            }}
+                          >{y}</button>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Año siguiente"
+                      disabled={!nextYear}
+                      className={`p-1.5 rounded-full transition ${nextYear ? 'hover:bg-indigo-200 dark:hover:bg-indigo-800 text-indigo-700 dark:text-indigo-200' : 'opacity-30 cursor-not-allowed text-indigo-400 dark:text-indigo-600'}`}
+                      onClick={() => {
+                        if (!nextYear) return;
+                        const y = nextYear;
+                        localStorage.setItem('admin-selected-year', String(y));
+                        // Reset de filtros al cambiar de año
+                        setLevelFilter('all');
+                        setCascadeCourseId(null);
+                        setCascadeSectionId(null);
+                        setCascadeSubject(null);
+                        setComboSectionId('all');
+                        setSubjectFilter('all');
+                        setStudentFilter('all');
+                        setSemester('all');
+                        setSelectedYear(y);
+                        window.dispatchEvent(new StorageEvent('storage', { key: 'admin-selected-year', newValue: String(y) }));
+                      }}
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </CardHeader>
@@ -2668,11 +2792,22 @@ export default function GradesPage() {
                               }
                               const arr: (TestGrade | undefined)[] = Array.from({ length: 10 }, () => undefined);
                               // Mapear por testId para lookup rápido
-                              const byTestId = new Map<string, TestGrade>();
-                              listBySubject.forEach(g => byTestId.set(String(g.testId), g));
+                              // Permitir múltiples calificaciones (duplicados reales) que comparten mismo testId
+                              // y también soportar tareas duplicadas cuyo id fue sufijado (t.originalId)
+                              const byTestId = new Map<string, TestGrade[]>();
+                              listBySubject.forEach(g => {
+                                const k = String(g.testId);
+                                if (!byTestId.has(k)) byTestId.set(k, []);
+                                byTestId.get(k)!.push(g);
+                              });
                               for (let i = 0; i < Math.min(10, tasksOrder.length); i++) {
                                 const t: any = tasksOrder[i];
-                                let tg = t && byTestId.get(String(t.id));
+                                // Buscar calificación usando id derivado o id original (en duplicados)
+                                let listForId = t && byTestId.get(String(t.id));
+                                if ((!listForId || listForId.length === 0) && t?.originalId) {
+                                  listForId = byTestId.get(String(t.originalId));
+                                }
+                                let tg = listForId && listForId.length > 0 ? listForId.shift() : undefined;
                                 
                                 // Fallback: generar TestGrade sintético desde evaluationResults si no existe
                                 if (!tg && t && t.taskType === 'evaluacion' && t.evaluationResults) {
@@ -2715,6 +2850,7 @@ export default function GradesPage() {
                             })();
                             const listDefined = (list || []).filter(Boolean) as TestGrade[];
                             const rowAvg = listDefined.length ? Math.round((listDefined.reduce((acc, g) => acc + (Number(g.score) || 0), 0) / listDefined.length) * 10) / 10 : null;
+                            if (rowAvg !== null) runtimeRowAverages.push(rowAvg);
                             const subjectName = subjName || (subjectFilter !== 'all' ? subjectFilter : '');
                             const courseSectionLabel = `${course?.name || ''} ${section?.name || ''}`.trim() || '—';
 
@@ -2836,8 +2972,17 @@ export default function GradesPage() {
         })()}
         </div>
 
-        {/* Resumen final: Promedio General según filtros activos */}
-        {studentsInView.length > 0 && (
+  {(() => { avg = computeGeneralAverage(); return null; })()}
+  {/* Resumen final: Promedio General según filtros activos (mostrar solo si filtros completos) */}
+        {(() => {
+          const hasLevel = levelFilter !== 'all';
+          const hasComboSection = Boolean(comboSectionId && comboSectionId !== 'all');
+          const hasCascadeSection = Boolean(cascadeCourseId && cascadeSectionId);
+          const hasSectionContext = hasComboSection || hasCascadeSection;
+          const hasSemester = semester !== 'all';
+          const show = hasSemester && hasSectionContext && (hasLevel || hasComboSection) && studentsInView.length > 0;
+          if (!show) return null;
+          return (
           <Card className="mt-2">
             <CardContent>
               <div className="overflow-x-auto">
@@ -2864,10 +3009,16 @@ export default function GradesPage() {
               </div>
             </CardContent>
           </Card>
-        )}
+          );
+        })()}
 
     {/* Panel de tareas pendientes de calificación: oculto hasta que se seleccione un curso-sección */}
-  {(((comboSectionId && comboSectionId !== 'all') || cascadeSectionId)) && (
+  {(() => {
+    const minimalReady = !!cascadeSectionId && (semester === '1' || semester === '2');
+    const hasCombo = comboSectionId && comboSectionId !== 'all';
+    const showTable = minimalReady && studentsInView.length > 0; // misma condición base para tabla
+    if (!(showTable && (hasCombo || cascadeSectionId))) return null;
+    return (
           <Card className="mt-4">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
@@ -2882,7 +3033,7 @@ export default function GradesPage() {
                 </div>
               ) : (
               <div className="space-y-3">
-                {filteredPendingCards.map((task) => {
+                {filteredPendingCards.map((task, idx) => {
                   // Datos auxiliares para etiquetas y N dinámico
                   const secs = loadJson<any[]>('smart-student-sections', []);
                   const crs = loadJson<any[]>('smart-student-courses', []);
@@ -3046,7 +3197,7 @@ export default function GradesPage() {
                       ? { ring: 'border-indigo-200 dark:border-indigo-700', bg: 'bg-indigo-50 dark:bg-indigo-900/20', tag: 'text-indigo-700 dark:text-indigo-300', icon: '🧪', title: 'Prueba' }
                       : { ring: 'border-orange-200 dark:border-orange-700', bg: 'bg-orange-50 dark:bg-orange-900/20', tag: 'text-orange-700 dark:text-orange-300', icon: '📝', title: 'Tarea' };
                   return (
-                    <div key={task.taskId} className={`flex items-center justify-between p-3 bg-white dark:bg-gray-800 rounded-lg border ${colorWrap.ring}`}>
+                    <div key={`${task.taskId || 'task'}-${idx}`} className={`flex items-center justify-between p-3 bg-white dark:bg-gray-800 rounded-lg border ${colorWrap.ring}`}>
                       <div className="flex items-center gap-3">
                         <div className={`flex items-center justify-center w-8 h-8 ${colorWrap.bg} ${colorWrap.tag} rounded-full font-bold text-sm`}>
                           N{computedN}
@@ -3078,7 +3229,8 @@ export default function GradesPage() {
               </div>
             </CardContent>
           </Card>
-        )}
+        );
+  })()}
       </div>
     </div>
   );
