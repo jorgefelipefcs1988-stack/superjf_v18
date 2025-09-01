@@ -9,10 +9,9 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { getAllAvailableSubjects } from '@/lib/subjects-colors';
 import { Progress } from '@/components/ui/progress';
-import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut } from 'lucide-react';
+import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut, Layers } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
-import { ensureDemoTeacherData } from '@/lib/demo/teacher-stats-demo';
 import TrendChart from '@/components/charts/TrendChart';
 import { toPercentFromConfigured, isApprovedByPercent, getGradingConfig } from '@/lib/grading';
 
@@ -27,21 +26,9 @@ function YearNavigator({ year, onChange, minYear, maxYear }: { year: number; onC
   const canNext = year < maxYear;
   return (
     <div className="inline-flex items-center gap-2 text-xs md:text-sm">
-      <button
-        className="px-2 py-1 border rounded hover:bg-muted/50 disabled:opacity-50"
-        onClick={() => canPrev && onChange(Math.max(minYear, year - 1))}
-        disabled={!canPrev}
-        aria-label={t('prevYear', 'Año anterior')}
-        title={t('prevYear', 'Año anterior')}
-      >«</button>
+      <button className="px-2 py-1 border rounded hover:bg-muted/50 disabled:opacity-50" onClick={() => canPrev && onChange(Math.max(minYear, year - 1))} disabled={!canPrev} aria-label={t('prevYear','Año anterior')} title={t('prevYear','Año anterior')}>«</button>
       <span className="min-w-[4ch] text-center font-medium">{year}</span>
-      <button
-        className="px-2 py-1 border rounded hover:bg-muted/50 disabled:opacity-50"
-        onClick={() => canNext && onChange(Math.min(maxYear, year + 1))}
-        disabled={!canNext}
-        aria-label={t('nextYear', 'Año siguiente')}
-        title={t('nextYear', 'Año siguiente')}
-      >»</button>
+      <button className="px-2 py-1 border rounded hover:bg-muted/50 disabled:opacity-50" onClick={() => canNext && onChange(Math.min(maxYear, year + 1))} disabled={!canNext} aria-label={t('nextYear','Año siguiente')} title={t('nextYear','Año siguiente')}>»</button>
     </div>
   );
 }
@@ -58,75 +45,49 @@ function GradesOverTimeChart({ monthlyPctByKey, semester }: { monthlyPctByKey: R
   const [year, setYear] = useState<number>(currentYear - 1);
   const labelsES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
   const labelsEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  // Asegurar límites al cambiar
-  const setYearClamped = (y: number) => setYear(Math.max(minYear, Math.min(maxYear, y)));
-
-  // Rango de meses del calendario (según pestaña calendario - semestres)
+  const setYearClamped = (y:number) => setYear(Math.max(minYear, Math.min(maxYear, y)));
   const getCalendarMonthRange = (): { start: number; end: number } => {
     try {
       const raw = localStorage.getItem('smart-student-semesters');
       if (raw) {
         const sem = JSON.parse(raw);
-        const parse = (s?: string) => {
-          if (!s) return undefined;
-          const [Y,M] = s.split('-').map(Number);
-          return { Y, M };
-        };
+        const parse = (s?: string) => { if (!s) return undefined; const [Y,M] = s.split('-').map(Number); return { Y, M }; };
         const s1 = { start: parse(sem?.first?.start)?.M, end: parse(sem?.first?.end)?.M };
         const s2 = { start: parse(sem?.second?.start)?.M, end: parse(sem?.second?.end)?.M };
-        if (semester === 'S1' && s1.start && s1.end) return { start: Math.min(s1.start, s1.end)-1, end: Math.max(s1.start, s1.end)-1 };
-        if (semester === 'S2' && s2.start && s2.end) return { start: Math.min(s2.start, s2.end)-1, end: Math.max(s2.start, s2.end)-1 };
-        const months: number[] = [];
-        [s1.start, s1.end, s2.start, s2.end].forEach(m => { if (m && m>=1 && m<=12) months.push(m); });
-        if (months.length) return { start: Math.min(...months)-1, end: Math.max(...months)-1 };
+        if (semester === 'S1' && s1.start && s1.end) return { start: Math.min(s1.start,s1.end)-1, end: Math.max(s1.start,s1.end)-1 };
+        if (semester === 'S2' && s2.start && s2.end) return { start: Math.min(s2.start,s2.end)-1, end: Math.max(s2.start,s2.end)-1 };
+        const months:number[] = [];
+        [s1.start,s1.end,s2.start,s2.end].forEach(m=>{ if(m && m>=1 && m<=12) months.push(m); });
+        if(months.length) return { start: Math.min(...months)-1, end: Math.max(...months)-1 };
       }
     } catch {}
-  // Fallback sin configuración: respeta filtro de semestre si existe; de lo contrario Mar–Nov
-  if (semester === 'S1') return { start: 0, end: 5 };   // Ene–Jun
-  if (semester === 'S2') return { start: 6, end: 11 };  // Jul–Dic
-  return { start: 2, end: 10 }; // Mar–Nov
+    if (semester === 'S1') return { start:0, end:5 };
+    if (semester === 'S2') return { start:6, end:11 };
+    return { start:2, end:10 };
   };
   const calRange = getCalendarMonthRange();
-  // Recortar rango al mes actual si el año visible es el actual
-  const currentMonthIdx = new Date().getMonth(); // 0-11
+  const currentMonthIdx = new Date().getMonth();
   const visibleStart = calRange.start;
   const visibleEnd = year === currentYear ? Math.min(calRange.end, currentMonthIdx) : calRange.end;
-
-  // Construir únicamente los meses activos visibles para que "solo muestre" el semestre/mes actual seleccionado
   const data: Array<number | null> = [];
   const labels: string[] = [];
-  for (let m = visibleStart; m <= visibleEnd; m++) {
+  for (let m=visibleStart; m<=visibleEnd; m++) {
     const key = `${year}-${String(m+1).padStart(2,'0')}`;
     const v = typeof monthlyPctByKey[key] === 'number' ? Math.max(0, Math.min(100, monthlyPctByKey[key])) : null;
     data.push(v);
-    labels.push((language === 'en' ? labelsEN : labelsES)[m]);
+    labels.push((language === 'en'? labelsEN: labelsES)[m]);
   }
-
-  // Si todos cero, generar una línea suave sintética en porcentaje
-  let series = data;
-  if (series.every(v => v == null)) {
-    // mantén variación leve mes a mes (solo para meses visibles)
-    const len = Math.max(0, visibleEnd - visibleStart + 1);
-    if (len > 0) {
-      series = Array.from({ length: len }, (_, i) => 60 + Math.round((i*2 + (i%3)*4) % 20));
-    } else {
-      series = [];
-    }
-  }
-
+  const series = data; // no synthetic fallback
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-  <div className="text-xs text-muted-foreground">{t('monthlyAveragesPercent', 'Promedios mensuales (0–100%)')}</div>
-  <YearNavigator year={year} onChange={setYearClamped} minYear={minYear} maxYear={maxYear} />
+        <div className="text-xs text-muted-foreground">{t('monthlyAveragesPercent','Promedios mensuales (0–100%)')}</div>
+        <YearNavigator year={year} onChange={setYearClamped} minYear={minYear} maxYear={maxYear} />
       </div>
-  <TrendChart data={series} labels={labels} color={'#60A5FA'} height={200} valueFormat={(v)=>`${v.toFixed(1)}%`} percentGrid yAxis />
-  {/* Barra de meses del calendario: mostrar solo los meses visibles (hasta el mes en curso si aplica) */}
-  <div className="grid" style={{ gridTemplateColumns: `repeat(${labels.length}, minmax(0, 1fr))` }}>
+      <TrendChart data={series} labels={labels} color={'#60A5FA'} height={200} valueFormat={(v)=>`${v.toFixed(1)}%`} percentGrid yAxis />
+      <div className="grid" style={{ gridTemplateColumns: `repeat(${labels.length}, minmax(0,1fr))` }}>
         <div className="contents text-[10px] text-muted-foreground select-none">
-          {labels.map((lab, idx) => (
-            <div key={lab+idx} className="text-center">{lab}</div>
-          ))}
+          {labels.map((lab,idx)=>(<div key={lab+idx} className="text-center">{lab}</div>))}
         </div>
       </div>
     </div>
@@ -158,8 +119,17 @@ function CourseComparisonChart({
       const parts: string[] = [];
       if (filters?.semester) parts.push(filters.semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre'));
       if (filters?.level) parts.push(filters.level === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
-      const courses = JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]').concat(JSON.parse(localStorage.getItem('smart-student-courses') || '[]'));
-      const sections = JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]').concat(JSON.parse(localStorage.getItem('smart-student-sections') || '[]'));
+      // Solo buscar datos reales por año (sin fallback legacy)
+      const yearKeys = Object.keys(localStorage).filter(k => /^(smart-student-(admin-)?(courses|sections))-\d{4}$/.test(k));
+      const courses: any[] = [];
+      const sections: any[] = [];
+      yearKeys.forEach(k => {
+        try {
+          const arr = JSON.parse(localStorage.getItem(k) || '[]');
+          if (/courses-\d{4}$/.test(k) && Array.isArray(arr)) courses.push(...arr);
+          if (/sections-\d{4}$/.test(k) && Array.isArray(arr)) sections.push(...arr);
+        } catch {}
+      });
       if (filters?.courseId) {
         const c = courses.find((x:any)=> String(x?.id) === String(filters.courseId));
         const cl = c?.fullName || c?.displayName || c?.longName || c?.label || c?.gradeName || c?.name || String(filters.courseId);
@@ -271,8 +241,16 @@ function CourseComparisonChart({
     const read = (k: string): any[] => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; } };
     const submissions = read('smart-student-submissions');
     const attendance = read('smart-student-attendance');
-    const courses = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
-    const sections = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
+    const currentYear = new Date().getFullYear();
+    const yearSuffixes = [currentYear-1, currentYear, currentYear+1];
+    // Solo considerar claves por año; sin fallback a legacy
+    const collectYearData = (base:string) => {
+      const out:any[] = [];
+      yearSuffixes.forEach(y=>{ try { const arr = JSON.parse(localStorage.getItem(`${base}-${y}`) || '[]'); if (Array.isArray(arr)) out.push(...arr); } catch {} });
+      return out;
+    };
+    const courses = [...collectYearData('smart-student-admin-courses'), ...collectYearData('smart-student-courses')];
+    const sections = [...collectYearData('smart-student-admin-sections'), ...collectYearData('smart-student-sections')];
     const levelByCourseId: Record<string, Level | undefined> = {}; courses.forEach((c:any)=>{ if (c?.id) levelByCourseId[String(c.id)] = c.level as Level | undefined; });
     const csOf = (obj:any): { courseId?: string; sectionId?: string } => {
       const cs = obj?.courseSectionId || obj?.course;
@@ -822,6 +800,8 @@ type StatsFilters = {
   courseId?: string;
   sectionId?: string;
   semester?: Exclude<Semester, 'all'>; // 'S1' | 'S2'
+  // Filtro de asignatura (paridad con Calificaciones)
+  subject?: string; // nombre/identificador de asignatura normalizado
 };
 
 interface TimeWindow {
@@ -841,20 +821,30 @@ function getTimeWindow(period: Period): TimeWindow {
 }
 
 // KPIs agregados para ADMIN: Estudiantes, Cursos, Profesores, Asistencia
-function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: string; semester?: Exclude<Semester, 'all'> }) {
+function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: string; semester?: Exclude<Semester, 'all'>; year?: number }) {
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const onStorage = () => setTick(t => t + 1);
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
+  useEffect(() => {
+    const id = setInterval(() => setTick(t => t + 1), 4000);
+    return () => clearInterval(id);
+  }, []);
 
   const read = (key: string): any[] => { try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } };
 
   return useMemo(() => {
     const users: any[] = read('smart-student-users');
-    const allCourses: any[] = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
-    const allSections: any[] = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
+  // Si se especifica año, usar claves segmentadas por año (coherente con Gestión Usuarios)
+  const y = filters?.year;
+  const coursesYearKeyAdmin = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+  const coursesYearKeyUser = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+  const sectionsYearKeyAdmin = y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections';
+  const sectionsYearKeyUser = y ? `smart-student-sections-${y}` : 'smart-student-sections';
+  const allCourses: any[] = [...read(coursesYearKeyAdmin), ...read(coursesYearKeyUser)];
+  const allSections: any[] = [...read(sectionsYearKeyAdmin), ...read(sectionsYearKeyUser)];
     const studentAssignments: any[] = read('smart-student-student-assignments');
     const teacherAssignments: any[] = read('smart-student-teacher-assignments');
     const attendance: any[] = read('smart-student-attendance');
@@ -882,11 +872,29 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       return true;
     };
 
-    // Cursos (conteo)
+    // Cursos (conteo) dinámico considerando filtros de curso, sección o nivel
     let coursesCount = 0;
     if (filters?.courseId) {
       // Curso seleccionado explícitamente
       coursesCount = 1;
+    } else if (filters?.sectionId) {
+      // Derivar curso desde la sección seleccionada
+      const sec = allSections.find((s:any)=> String(s?.id || s?.sectionId) === String(filters.sectionId));
+      const parentCourseId = String(sec?.courseId || (sec?.course && (sec.course.id || sec.course.courseId)) || '');
+      if (parentCourseId) {
+        if (filters?.level) {
+          const cMeta = allCourses.find((c:any)=> String(c?.id) === parentCourseId);
+            if (cMeta && (cMeta.level as Level|undefined) === filters.level) {
+              coursesCount = 1;
+            } else {
+              coursesCount = 0; // sección no pertenece al nivel filtrado
+            }
+        } else {
+          coursesCount = 1;
+        }
+      } else {
+        coursesCount = 0;
+      }
     } else {
       const uniqueCourseIds = new Set<string>();
       allCourses.forEach((c: any) => {
@@ -920,6 +928,11 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         if (!normCourseId) return;
         if (!allowedCourseIds.has(String(normCourseId))) return;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return;
+        // Semestre: revisar timestamp si filtro de semestre activo
+        if (filters?.semester) {
+          const when = parseWhen(a);
+          if (!matchSemester(when)) return;
+        }
         const studentKey = String(a?.studentId || a?.studentUsername || '');
         if (studentKey) matchedStudents.add(studentKey);
       });
@@ -940,6 +953,10 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         if (filters?.courseId && cid !== String(filters.courseId)) return;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return;
         if (filters?.level && !matchLevelCourse(cid)) return;
+        if (filters?.semester) {
+          const when = parseWhen(ta);
+          if (!matchSemester(when)) return;
+        }
         matchedTeachers.add(teacherKey);
       });
       teachersCount = matchedTeachers.size;
@@ -969,9 +986,44 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     });
     const attendancePct = total > 0 ? (present / total) * 100 : 0;
 
+    // Secciones (conteo filtrado)
+    let sectionsCount = 0;
+    if (filters?.sectionId) {
+      // Validar que la sección corresponda a los otros filtros
+      const sec = allSections.find((s:any)=> String(s?.id || s?.sectionId) === String(filters.sectionId));
+      if (sec) {
+        const parentCourseId = String(sec?.courseId || (sec?.course && (sec.course.id || sec.course.courseId)) || '');
+        if (filters?.courseId && parentCourseId !== String(filters.courseId)) {
+          sectionsCount = 0;
+        } else if (filters?.level) {
+          const cMeta = allCourses.find((c:any)=> String(c?.id) === parentCourseId);
+          if (!cMeta || (cMeta.level as Level|undefined) !== filters.level) sectionsCount = 0; else sectionsCount = 1;
+        } else {
+          sectionsCount = 1;
+        }
+      } else {
+        sectionsCount = 0;
+      }
+    } else {
+      const sectionIds = new Set<string>();
+      allSections.forEach((s: any) => {
+        const sid = String(s?.id || s?.sectionId || '');
+        if (!sid) return;
+        const cid = String(s?.courseId || (s?.course && (s.course.id || s.courseId)) || '');
+        if (filters?.courseId && cid !== String(filters.courseId)) return;
+        if (filters?.level) {
+          const cMeta = allCourses.find((c:any)=> String(c?.id) === cid);
+          if (!cMeta || (cMeta.level as Level|undefined) !== filters.level) return;
+        }
+        sectionIds.add(sid);
+      });
+      sectionsCount = sectionIds.size;
+    }
+
     return {
       studentsCount,
       coursesCount,
+      sectionsCount,
       teachersCount,
       attendancePct,
       _tick: tick,
@@ -1403,11 +1455,113 @@ export default function TeacherStatisticsPage() {
   const [adminCourse, setAdminCourse] = useState<string | 'all'>('all');
   const [adminSection, setAdminSection] = useState<string | 'all'>('all');
   const [semester, setSemester] = useState<Semester>('all');
-  const [demoTick, setDemoTick] = useState(0);
+  // Filtro de asignatura (paridad con pestaña Calificaciones)
+  const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  // Año seleccionado (paridad con otras pestañas admin)
+  const [selectedYear, setSelectedYear] = useState<number>(() => {
+    if (typeof window === 'undefined') return new Date().getFullYear();
+    const saved = Number(localStorage.getItem('admin-selected-year') || '');
+    return Number.isFinite(saved) && saved > 0 ? saved : new Date().getFullYear();
+  });
+  const currentYear = new Date().getFullYear();
+  const isPastYear = selectedYear < currentYear;
+
+  // Años disponibles (tienen al menos 1 curso y 1 sección)
+  const availableYears = useMemo(() => {
+    if (typeof window === 'undefined') return [currentYear];
+    const years: number[] = [];
+    const start = currentYear - 5; // ventana retrospectiva razonable
+    for (let y = start; y <= currentYear + 1; y++) {
+      try {
+        const adminCoursesY = JSON.parse(localStorage.getItem(`smart-student-admin-courses-${y}`) || '[]');
+        const adminSectionsY = JSON.parse(localStorage.getItem(`smart-student-admin-sections-${y}`) || '[]');
+        const userCoursesY = JSON.parse(localStorage.getItem(`smart-student-courses-${y}`) || '[]');
+        const userSectionsY = JSON.parse(localStorage.getItem(`smart-student-sections-${y}`) || '[]');
+        const totalCourses = [...adminCoursesY, ...userCoursesY];
+        const totalSections = [...adminSectionsY, ...userSectionsY];
+        if (totalCourses.length && totalSections.length) {
+          years.push(y);
+        }
+      } catch {}
+    }
+    if (!years.length) years.push(currentYear);
+    return years.sort((a,b)=>a-b);
+  }, [currentYear]);
+
+  // Eliminada migración automática de datos legacy: solo se usa data real por año
+
+  // Asegurar que selectedYear siempre esté dentro de los disponibles
+  useEffect(() => {
+    if (!availableYears.includes(selectedYear)) {
+      const fallback = availableYears.includes(currentYear) ? currentYear : availableYears[availableYears.length - 1];
+      setSelectedYear(fallback);
+      try { localStorage.setItem('admin-selected-year', String(fallback)); } catch {}
+    }
+  }, [availableYears, selectedYear, currentYear]);
+
+  // Cuando cambia el año seleccionado, reiniciar curso/sección si ya no existen en el nuevo año
+  useEffect(() => {
+    try {
+      const y = selectedYear;
+      const adminKeyCourses = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+      const userKeyCourses = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+      const allCourses = [
+        ...JSON.parse(localStorage.getItem(adminKeyCourses) || '[]'),
+        ...JSON.parse(localStorage.getItem(userKeyCourses) || '[]')
+      ];
+      if (adminCourse !== 'all' && !allCourses.some((c:any)=> String(c.id || c.courseId) === String(adminCourse))) setAdminCourse('all');
+      const adminKeySections = y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections';
+      const userKeySections = y ? `smart-student-sections-${y}` : 'smart-student-sections';
+      const allSections = [
+        ...JSON.parse(localStorage.getItem(adminKeySections) || '[]'),
+        ...JSON.parse(localStorage.getItem(userKeySections) || '[]')
+      ];
+      if (adminSection !== 'all' && !allSections.some((s:any)=> String(s.id || s.sectionId) === String(adminSection))) setAdminSection('all');
+    } catch {}
+  }, [selectedYear]);
+
+  // Si cambia a un año pasado, forzar periodo = 'all'
+  useEffect(() => {
+    if (isPastYear && period !== 'all') setPeriod('all');
+  }, [isPastYear, period]);
+
+  // Escuchar cambios del año global desde otras pestañas
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'admin-selected-year' && e.newValue) {
+        const y = Number(e.newValue);
+        if (Number.isFinite(y) && y > 0 && y !== selectedYear) {
+          setSelectedYear(y);
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [selectedYear]);
+
+  // Helper para cambiar año y persistir
+  const changeYear = (delta: number) => {
+    setSelectedYear(prev => {
+      const currentIndex = availableYears.indexOf(prev);
+      if (currentIndex === -1) return prev;
+      const nextIndex = currentIndex + delta;
+      if (nextIndex < 0 || nextIndex >= availableYears.length) return prev; // fuera de rango
+      const next = availableYears[nextIndex];
+      try { localStorage.setItem('admin-selected-year', String(next)); } catch {}
+  // Reset filtros dependientes del catálogo anual
+  setAdminCourse('all');
+  setAdminSection('all');
+      return next;
+    });
+  };
   const router = useRouter();
 
   // Generar datos demo si el entorno está vacío (solo cliente)
   useEffect(() => {
+    // Demo data generation disabled per user request - only show real data
+    return;
+    
+    /*
     if (typeof window === 'undefined') return;
     // Intento gentil: si no existen claves o no hay datos del profesor, generamos
     try {
@@ -1424,6 +1578,7 @@ export default function TeacherStatisticsPage() {
         ensureDemoTeacherData(u);
       }
     } catch {}
+    */
   }, [user?.username]);
 
   const stats = useTeacherStats(
@@ -1436,6 +1591,7 @@ export default function TeacherStatisticsPage() {
   courseId: adminCourse !== 'all' ? adminCourse : undefined,
   sectionId: adminSection !== 'all' ? adminSection : undefined,
   semester: semester !== 'all' ? semester : undefined,
+  subject: subjectFilter !== 'all' ? subjectFilter : undefined,
     }
   );
 
@@ -1463,9 +1619,15 @@ export default function TeacherStatisticsPage() {
       if (typeof cs === 'string' && cs.includes('-')) { const parts = cs.split('-'); return { courseId: parts.slice(0,-1).join('-'), sectionId: parts.at(-1) }; }
       return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
     };
-    const matchLevel = (courseId?: string) => selectedLevel === 'all' ? true : levelByCourseId[String(courseId||'')] === selectedLevel;
+  const matchLevel = (courseId?: string) => selectedLevel === 'all' ? true : levelByCourseId[String(courseId||'')] === selectedLevel;
     const matchCourse = (courseId?: string) => adminCourse === 'all' ? true : String(courseId||'') === String(adminCourse);
     const matchSection = (sectionId?: string) => adminSection === 'all' ? true : String(sectionId||'') === String(adminSection);
+    const matchSubject = (subj?: string) => {
+      if (subjectFilter === 'all') return true;
+      const sNorm = String(subj||'').toLowerCase();
+      const fNorm = subjectFilter.toLowerCase();
+      return sNorm === fNorm;
+    };
     let fromTs: number | undefined = getTimeWindow(period).from; let toTs = Date.now();
     if (semester !== 'all') {
       try {
@@ -1481,9 +1643,9 @@ export default function TeacherStatisticsPage() {
     }
     const withinTime = (x:any) => { const t = parseWhen(x); if (!t) return false; if (typeof fromTs === 'number') return t >= fromTs && t <= toTs; return true; };
 
-    const filtered = subs
+  const filtered = subs
       .filter(s => withinTime(s))
-      .filter(s => { const {courseId, sectionId} = csOf(s); return matchCourse(courseId) && matchSection(sectionId) && matchLevel(courseId); })
+      .filter(s => { const {courseId, sectionId} = csOf(s); const subj = s.subject || s.subjectName || s.subjectCode; return matchCourse(courseId) && matchSection(sectionId) && matchLevel(courseId) && matchSubject(subj); })
       .sort((a, b) => (parseWhen(b) || 0) - (parseWhen(a) || 0))
       .slice(0, 8);
 
@@ -1546,24 +1708,43 @@ export default function TeacherStatisticsPage() {
       const courseText = `${courseLabel} ${secName}`.trim();
   return { id: idx, title: labelOf(s), date: d, courseText, subjectAbbr, subjBg, subjFg, bubbleClass, typeLabel, taskTitle } as any;
     });
-  }, [user?.username, selectedLevel, adminCourse, adminSection, semester, period, demoTick]);
+  }, [user?.username, selectedLevel, adminCourse, adminSection, semester, period, subjectFilter]);
 
   // Auto-cargar demo para Actividad reciente si está vacío (solo Admin) y aún no se ha sembrado para esta combinación de filtros
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (user?.role !== 'admin') return;
+    
+    // DESHABILITADO: No cargar datos demo automáticamente
+    // Solo mostrar datos reales del sistema
+    return;
+    
+    /*
     try {
-      const key = JSON.stringify({ lvl: selectedLevel, c: adminCourse, s: adminSection, sem: semester, p: period });
-      const raw = sessionStorage.getItem('stats-demo-seeded-keys') || '[]';
-      const list: string[] = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
-      const already = list.includes(key);
-      if (recentActivity.length === 0 && !already) {
-        loadDemoAdminStatsData();
-        const next = [...list, key];
-        sessionStorage.setItem('stats-demo-seeded-keys', JSON.stringify(next));
+      const y = selectedYear;
+      const adminCoursesY = JSON.parse(localStorage.getItem(`smart-student-admin-courses-${y}`) || '[]');
+      const userCoursesY = JSON.parse(localStorage.getItem(`smart-student-courses-${y}`) || '[]');
+      const adminSectionsY = JSON.parse(localStorage.getItem(`smart-student-admin-sections-${y}`) || '[]');
+      const userSectionsY = JSON.parse(localStorage.getItem(`smart-student-sections-${y}`) || '[]');
+      
+      const totalCourses = [...adminCoursesY, ...userCoursesY];
+      const totalSections = [...adminSectionsY, ...userSectionsY];
+      
+      // Solo generar datos demo si hay estructura real de cursos/secciones
+      if (totalCourses.length > 0 && totalSections.length > 0) {
+        const key = JSON.stringify({ lvl: selectedLevel, c: adminCourse, s: adminSection, sem: semester, p: period });
+        const raw = sessionStorage.getItem('stats-demo-seeded-keys') || '[]';
+        const list: string[] = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
+        const already = list.includes(key);
+        if (recentActivity.length === 0 && !already) {
+          loadDemoAdminStatsData();
+          const next = [...list, key];
+          sessionStorage.setItem('stats-demo-seeded-keys', JSON.stringify(next));
+        }
       }
     } catch {}
-  }, [recentActivity.length, user?.role, selectedLevel, adminCourse, adminSection, semester, period]);
+    */
+  }, [recentActivity.length, user?.role, selectedLevel, adminCourse, adminSection, semester, period, subjectFilter, selectedYear]);
 
   // Cursos/secciones reales del profesor (para filtros)
   const teacherCourses = useMemo(() => {
@@ -1604,16 +1785,40 @@ export default function TeacherStatisticsPage() {
   // Datos para filtros admin (listado de cursos y secciones)
   const adminCourses = useMemo(() => {
     try {
-      const courses = [...JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]'), ...JSON.parse(localStorage.getItem('smart-student-courses') || '[]')];
-      return courses.filter((c: any) => c && c.id && c.name).map((c: any) => ({ id: String(c.id), label: c.fullName || c.displayName || c.longName || c.label || c.gradeName || c.name }));
+      const y = selectedYear;
+      const adminKey = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+      const userKey = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+      const courses = [
+        ...JSON.parse(localStorage.getItem(adminKey) || '[]'),
+        ...JSON.parse(localStorage.getItem(userKey) || '[]')
+      ];
+      
+      return courses
+        .filter((c: any) => c && (c.id || c.courseId) && (c.name || c.label || c.fullName || c.displayName))
+        .map((c: any) => ({
+          id: String(c.id || c.courseId),
+          label: c.fullName || c.displayName || c.longName || c.label || c.gradeName || c.name || String(c.id || c.courseId)
+        }));
     } catch { return [] as Array<{ id: string; label: string }>; }
-  }, []);
+  }, [selectedYear]);
   const adminSections = useMemo(() => {
     try {
-      const sections = [...JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]'), ...JSON.parse(localStorage.getItem('smart-student-sections') || '[]')];
-      return sections.filter((s: any) => s && s.id).map((s: any) => ({ id: String(s.id || s.sectionId), label: s.fullName || s.displayName || s.longName || s.label || s.name || String(s.id) }));
+      const y = selectedYear;
+      const adminKey = y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections';
+      const userKey = y ? `smart-student-sections-${y}` : 'smart-student-sections';
+      const sections = [
+        ...JSON.parse(localStorage.getItem(adminKey) || '[]'),
+        ...JSON.parse(localStorage.getItem(userKey) || '[]')
+      ];
+      
+      return sections
+        .filter((s: any) => s && (s.id || s.sectionId))
+        .map((s: any) => ({
+          id: String(s.id || s.sectionId),
+          label: s.fullName || s.displayName || s.longName || s.label || s.name || String(s.id || s.sectionId)
+        }));
     } catch { return [] as Array<{ id: string; label: string }>; }
-  }, []);
+  }, [selectedYear]);
 
   const availableLevels = useMemo(() => {
     const lv = new Set<Level>();
@@ -1625,13 +1830,14 @@ export default function TeacherStatisticsPage() {
   const studentAgg = useMemo(() => {
     try {
       const submissions: any[] = JSON.parse(localStorage.getItem('smart-student-submissions') || '[]');
+      const y = selectedYear;
       const allCourses: any[] = [
-        ...JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]'),
-        ...JSON.parse(localStorage.getItem('smart-student-courses') || '[]')
+        ...JSON.parse(localStorage.getItem(y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses') || '[]'),
+        ...JSON.parse(localStorage.getItem(y ? `smart-student-courses-${y}` : 'smart-student-courses') || '[]')
       ];
       const allSections: any[] = [
-        ...JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]'),
-        ...JSON.parse(localStorage.getItem('smart-student-sections') || '[]')
+        ...JSON.parse(localStorage.getItem(y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections') || '[]'),
+        ...JSON.parse(localStorage.getItem(y ? `smart-student-sections-${y}` : 'smart-student-sections') || '[]')
       ];
 
       const levelByCourseId: Record<string, Level | undefined> = {};
@@ -1698,6 +1904,10 @@ export default function TeacherStatisticsPage() {
         if (!matchCourse(courseId)) return false;
         if (!matchSection(sectionId)) return false;
         if (!matchLevel(courseId)) return false;
+        if (subjectFilter !== 'all') {
+          const subj = (s.subject || s.subjectName || s.subjectCode || '').toString().toLowerCase();
+          if (subj !== subjectFilter.toLowerCase()) return false;
+        }
         const v = norm100(s);
         return typeof v === 'number' && isFinite(v);
       });
@@ -1742,7 +1952,7 @@ export default function TeacherStatisticsPage() {
         overallAvgPct?: number; approvedCount: number; failedCount: number; standoutAvgPct?: number; totalStudents: number; standoutCount: number; standoutIsFallbackTop?: boolean;
       };
     }
-  }, [period, semester, selectedLevel, adminCourse, adminSection, demoTick]);
+  }, [period, semester, selectedLevel, adminCourse, adminSection, subjectFilter]);
 
   // KPIs dinámicos para profesor según filtros activos
   const dynamicKPIs = useAdminKPIs({
@@ -1750,6 +1960,7 @@ export default function TeacherStatisticsPage() {
     courseId: adminCourse !== 'all' ? adminCourse : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined),
     sectionId: adminSection !== 'all' ? adminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
     semester: semester !== 'all' ? semester : undefined,
+    year: selectedYear,
   });
 
   // Insights dinámicos basados en los KPIs y filtros actuales
@@ -1797,7 +2008,7 @@ export default function TeacherStatisticsPage() {
     } catch {
       return [] as string[];
     }
-  }, [studentAgg?.totalStudents, studentAgg?.approvedCount, studentAgg?.failedCount, studentAgg?.overallAvgPct, (studentAgg as any)?.standoutCount, dynamicKPIs?.attendancePct, stats?.monthlyAvg20?.join(',')]);
+  }, [studentAgg?.totalStudents, studentAgg?.approvedCount, studentAgg?.failedCount, studentAgg?.overallAvgPct, (studentAgg as any)?.standoutCount, dynamicKPIs?.attendancePct, stats?.monthlyAvg20?.join(','), subjectFilter]);
 
   // Cursos/Secciones principales (admin): contar entregas por curso-sección según filtros; si vacío, generar fallback estable
   const topCoursesItems = useMemo(() => {
@@ -1876,7 +2087,7 @@ export default function TeacherStatisticsPage() {
       list = candidates.slice(0,3).map(lbl => ({ label: lbl, count: 8 + Math.round(rnd()*18) }));
       return list;
     } catch { return [] as Array<{label:string; count:number}>; }
-  }, [selectedLevel, adminCourse, adminSection, semester, period, demoTick]);
+  }, [selectedLevel, adminCourse, adminSection, semester, period, subjectFilter]);
 
   const exportPDF = async () => {
     try {
@@ -1985,8 +2196,9 @@ export default function TeacherStatisticsPage() {
   if (adminCourse !== 'all' || selectedCourse !== 'all') activeFilterParts.push(t('specificCourse','Curso específico'));
       
       if (activeFilterParts.length > 0) {
-  pdf.text(`${(useLanguage().language === 'en') ? 'Filters' : 'Filtros'}: ${activeFilterParts.join(' • ')}`, margin, 70);
+        pdf.text(`${(useLanguage().language === 'en') ? 'Filters' : 'Filtros'}: ${activeFilterParts.join(' • ')}`, margin, 70);
       }
+      if (subjectFilter !== 'all') activeFilterParts.push(t('subject','Asignatura'));
 
       // Calcular dimensiones optimizadas para el contenido
       const contentStartY = 100; // Después del encabezado
@@ -2047,7 +2259,8 @@ export default function TeacherStatisticsPage() {
       const filterParts = [];
       if (semester !== 'all') filterParts.push(semester === 'S1' ? '1S' : '2S');
       if (selectedLevel !== 'all') filterParts.push(selectedLevel);
-      if (adminCourse !== 'all' || selectedCourse !== 'all') filterParts.push('curso');
+  if (adminCourse !== 'all' || selectedCourse !== 'all') filterParts.push('curso');
+  if (subjectFilter !== 'all') filterParts.push('asignatura');
       
       const fileName = `${t('statisticsExportPrefix','estadisticas')}-${filterParts.join('-')}-${new Date().toISOString().slice(0,10)}.pdf`;
       pdf.save(fileName);
@@ -2067,59 +2280,52 @@ export default function TeacherStatisticsPage() {
   const loadDemoAdminStatsData = () => {
     try {
       if (typeof window === 'undefined') return;
-      // Lectura de contexto
-      const subs: any[] = JSON.parse(localStorage.getItem('smart-student-submissions') || '[]');
-      let users: any[] = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
-      let adminSections: any[] = JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]');
-      let userSections: any[] = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
-      let adminCourses: any[] = JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]');
-      let userCourses: any[] = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
+      
+      // Usar datos del año seleccionado
+      const y = selectedYear;
+      let adminSections: any[] = JSON.parse(localStorage.getItem(y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections') || '[]');
+      let userSections: any[] = JSON.parse(localStorage.getItem(y ? `smart-student-sections-${y}` : 'smart-student-sections') || '[]');
+      let adminCourses: any[] = JSON.parse(localStorage.getItem(y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses') || '[]');
+      let userCourses: any[] = JSON.parse(localStorage.getItem(y ? `smart-student-courses-${y}` : 'smart-student-courses') || '[]');
       let sections: any[] = [...adminSections, ...userSections];
       let courses: any[] = [...adminCourses, ...userCourses];
 
-      // Seed mínimo si no hay cursos/secciones/estudiantes
-      const ensureSeed = () => {
-        let changed = false;
-        if (!courses.length) {
-          const seedCourses = [
-            { id: 'c-bas-1', name: '1° Básico', gradeName: '1° Básico', level: 'basica' as const },
-            { id: 'c-med-1', name: '1° Medio', gradeName: '1° Medio', level: 'media' as const },
-          ];
-          adminCourses = [...adminCourses, ...seedCourses];
-          courses = [...adminCourses, ...userCourses];
-          localStorage.setItem('smart-student-admin-courses', JSON.stringify(adminCourses));
-          window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-admin-courses', newValue: JSON.stringify(adminCourses) }));
-          changed = true;
-        }
-        if (!sections.length) {
-          // Crear una sección A por curso existente
-          const newSecs = courses.map((c:any) => ({ id: `sec-${c.id}-A`, courseId: c.id, name: `${t('section','Sección')} A`, label: `${t('section','Sección')} A` }));
-          adminSections = [...adminSections, ...newSecs];
-          sections = [...adminSections, ...userSections];
-          localStorage.setItem('smart-student-admin-sections', JSON.stringify(adminSections));
-          window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-admin-sections', newValue: JSON.stringify(adminSections) }));
-          changed = true;
-        }
-        const students = users.filter(u => u?.role === 'student');
-        if (!students.length) {
-          const makeStu = (i:number) => ({ id: `stu-${String(i).padStart(2,'0')}`, username: `stu${String(i).padStart(2,'0')}`, role: 'student', fullName: `Estudiante ${i}` });
-          const newStudents = Array.from({ length: 18 }, (_, i) => makeStu(i + 1));
-          users = [...users, ...newStudents];
-          localStorage.setItem('smart-student-users', JSON.stringify(users));
-          window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-users', newValue: JSON.stringify(users) }));
-          changed = true;
-        }
-        return changed;
-      };
-      ensureSeed();
-      // Releer tras seed
-      adminSections = JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]');
-      userSections = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
-      adminCourses = JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]');
-      userCourses = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
-      users = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
-      sections = [...adminSections, ...userSections];
-      courses = [...adminCourses, ...userCourses];
+      // NO GENERAR SEED AUTOMÁTICO - Solo usar datos existentes
+      // Si no hay cursos/secciones reales, no generar datos demo
+      if (courses.length === 0 || sections.length === 0) {
+        console.log('No se generarán datos demo: sin cursos o secciones reales para el año', y);
+        return;
+      }
+
+      // Lectura de contexto existente
+      const subs: any[] = JSON.parse(localStorage.getItem('smart-student-submissions') || '[]');
+      let users: any[] = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
+      
+      // Si ya hay submissions demo para estos cursos/secciones, no regenerar
+      const hasExistingDemo = subs.some(sub => 
+        sections.some(sec => String(sec.id) === String(sub.sectionId)) &&
+        courses.some(course => String(course.id) === String(sub.courseId))
+      );
+      if (hasExistingDemo) {
+        console.log('Ya existen datos demo para estos cursos/secciones');
+        return;
+      }
+
+      // Asegurar que hay estudiantes para generar datos demo
+      const students = users.filter(u => u?.role === 'student');
+      if (students.length === 0) {
+        // Crear algunos estudiantes demo solo si hay cursos/secciones reales
+        const makeStu = (i:number) => ({ 
+          id: `stu-${String(i).padStart(2,'0')}`, 
+          username: `stu${String(i).padStart(2,'0')}`, 
+          role: 'student', 
+          fullName: `Estudiante ${i}` 
+        });
+        const newStudents = Array.from({ length: 12 }, (_, i) => makeStu(i + 1));
+        users = [...users, ...newStudents];
+        localStorage.setItem('smart-student-users', JSON.stringify(users));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-users', newValue: JSON.stringify(users) }));
+      }
 
       // Determinar alcance según filtros actuales
       const targetCourseId = adminCourse !== 'all' ? String(adminCourse) : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined);
@@ -2138,14 +2344,15 @@ export default function TeacherStatisticsPage() {
         }
         return true;
       });
+      
       if (secPool.length === 0) {
         // si no hay filtros/relación, toma hasta 3 secciones
         secPool.push(...sections.slice(0, Math.min(3, sections.length)));
       }
 
-      // Elegir estudiantes
-      const students = users.filter(u => u?.role === 'student');
-      if (students.length === 0) return;
+      // Usar estudiantes existentes
+      const availableStudents = users.filter(u => u?.role === 'student');
+      if (availableStudents.length === 0) return;
 
       const nowTs = Date.now();
       const day = 24*60*60*1000;
@@ -2159,31 +2366,45 @@ export default function TeacherStatisticsPage() {
             const sem = JSON.parse(raw);
             const sel = semester === 'S1' ? sem?.first : sem?.second;
             const parseYmd = (s?: string): number | undefined => {
-              if (!s) return undefined; const [Y,M,D] = s.split('-').map(Number); if (!Y||!M||!D) return undefined; return new Date(Y,(M||1)-1,D||1).getTime();
+              if (!s) return undefined; 
+              const [Y,M,D] = s.split('-').map(Number); 
+              if (!Y||!M||!D) return undefined; 
+              return new Date(Y,(M||1)-1,D||1).getTime();
             };
-            const f = parseYmd(sel?.start); const t2 = parseYmd(sel?.end);
+            const f = parseYmd(sel?.start); 
+            const t2 = parseYmd(sel?.end);
             if (typeof f === 'number' && typeof t2 === 'number') {
-              startTs = f; endTs = Math.min(t2, nowTs);
+              startTs = f; 
+              endTs = Math.min(t2, nowTs);
             }
           }
         } else {
           const tw = getTimeWindow(period);
           if (typeof tw.from === 'number') {
-            startTs = tw.from; endTs = nowTs;
+            startTs = tw.from; 
+            endTs = nowTs;
           }
         }
       } catch {}
+      
       // Asegurar rango mínimo de 14 días
       if (endTs - startTs < 14*day) startTs = Math.max(0, endTs - 14*day);
-      const teacherU = user?.username || 'admin-demo';
 
       // Semilla estable
       let h = 2166136261;
       const seed = JSON.stringify({ targetCourseId, targetSectionId, targetLevel, n: subs.length });
-      for (let i=0;i<seed.length;i++){ h ^= seed.charCodeAt(i); h += (h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24); }
-      const rnd = () => { h^=h<<13; h^=h>>>17; h^=h<<5; return ((h>>>0)%1000)/1000; };
+      for (let i=0;i<seed.length;i++){ 
+        h ^= seed.charCodeAt(i); 
+        h += (h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24); 
+      }
+      const rnd = () => { 
+        h^=h<<13; 
+        h^=h>>>17; 
+        h^=h<<5; 
+        return ((h>>>0)%1000)/1000; 
+      };
 
-  const newSubs: any[] = [];
+      const newSubs: any[] = [];
       // Catálogos enriquecidos para demo: asignaturas con temas
       const subjectCatalog: Array<{ name: string; topics: string[] }> = [
         { name: 'Lenguaje y Comunicación', topics: [
@@ -2262,33 +2483,41 @@ export default function TeacherStatisticsPage() {
           'Filosofía moderna: Descartes y Kant',
         ] },
       ];
+      
       const demoTasks = ['Tarea','Evaluación','Prueba','Quiz','Proyecto'];
-  const perSection = 10; // reducir para evitar superar cuota
+      const perSection = 8; // reducir para evitar superar cuota
+      
       secPool.forEach((sec:any, si:number) => {
         const cid = String(sec?.courseId || sec?.course?.id || sec?.courseId);
         const sid = String(sec?.id || sec?.sectionId);
         const base = targetLevel === 'media' ? 78 : 82;
+        
         // Garantizar cobertura: primeros slots para assignment/evaluation/test
         const ensuredKinds = ['Tarea','Evaluación','Prueba'];
         for (let i=0;i<perSection;i++) {
           const spanDays = Math.max(14, Math.floor((endTs - startTs)/day) || 14);
           const ts = startTs + Math.floor((i/(perSection-1))*spanDays)*day + Math.floor(rnd()*day*0.6);
-          const student = students[Math.floor(rnd()*students.length)];
+          const student = availableStudents[Math.floor(rnd()*availableStudents.length)];
           const score = Math.round(Math.max(35, Math.min(100, base + (rnd()-0.5)*18 + (rnd()<0.1?-15:0))));
+          
           // Seleccionar asignatura y tema (asegurando cobertura y variedad)
           const subj = subjectCatalog[((i * 2) + si) % subjectCatalog.length];
           const subjectName = subj.name;
           const topic = subj.topics[(i + si) % subj.topics.length];
+          
           // Patrón cíclico para los últimos elementos: alterna Tarea/Evaluación/Prueba
           const nearEnd = i >= perSection - 6;
           const patternKind = (i % 3 === 0) ? 'Tarea' : ((i % 3 === 1) ? 'Evaluación' : 'Prueba');
           const taskKind = i < ensuredKinds.length ? ensuredKinds[i] : (nearEnd ? patternKind : demoTasks[Math.floor(rnd()*demoTasks.length)]);
+          
           // Clasificación: Prueba/Quiz = test (índigo); Evaluación/Examen = evaluation (morado); resto = assignment (naranja)
           const isTest = /prueba|quiz/i.test(taskKind);
           const isEval = !isTest && /evaluaci|examen/i.test(taskKind);
           const taskType = isTest ? 'test' : (isEval ? 'evaluation' : 'assignment');
+          
           // Título = tema de la asignatura para que "Tipo - Tema" sea claro en Actividad reciente
           const taskTitle = topic;
+          
           newSubs.push({
             id: `demo-${Date.now()}-${si}-${i}-${Math.floor(rnd()*1e6)}`,
             taskId: `demo-task-${si}-${Math.floor(i/3)}-${taskType}`,
@@ -2311,6 +2540,7 @@ export default function TeacherStatisticsPage() {
       // Unir y ordenar por timestamp, quedarnos con los más recientes
       let merged = [...subs, ...newSubs].sort((a,b)=> (a.timestamp||0) - (b.timestamp||0));
       if (merged.length > MAX_ITEMS) merged = merged.slice(merged.length - MAX_ITEMS);
+      
       const saveWithPrune = () => {
         let attempt = 0;
         let data = merged;
@@ -2328,17 +2558,20 @@ export default function TeacherStatisticsPage() {
         }
         return false;
       };
+      
       const saved = saveWithPrune();
       if (!saved) {
         console.warn('[demo] No fue posible guardar todas las submissions por cuota. Se continuará con el estado previo.');
       }
+      
       // Disparar evento storage manual para refrescar memos
-  try {
+      try {
         const nowVal = localStorage.getItem('smart-student-submissions') || '[]';
         window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-submissions', newValue: nowVal }));
       } catch {}
-  // Forzar re-cálculo local
-  setDemoTick(t => t + 1);
+      
+      // Forzar re-cálculo local
+  // demoTick eliminado
     } catch (e) {
       console.error('[loadDemoAdminStatsData] error', e);
     }
@@ -2358,18 +2591,52 @@ export default function TeacherStatisticsPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {user?.role === 'admin' && (
-            <div className="hidden md:flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1">
-              {(['7d','30d','90d','all'] as Period[]).map(p => (
+            {/* Selector de Año (solo Admin) */}
+            {user?.role === 'admin' && (
+              <div className="flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1">
                 <button
-                  key={p}
-                  onClick={() => setPeriod(p)}
-                  className={`text-[11px] px-2 py-0.5 rounded border ${period === p ? 'bg-rose-600 text-white border-transparent' : 'bg-transparent text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700'}`}
-                  title={p === 'all' ? t('allTime', 'Todo') : p}
-                >
-                  {p === 'all' ? t('allTime', 'Todo') : p}
-                </button>
-              ))}
+                  onClick={() => changeYear(-1)}
+                  disabled={availableYears.indexOf(selectedYear) <= 0}
+                  className={`text-xs px-2 py-0.5 rounded border bg-transparent ${availableYears.indexOf(selectedYear) <= 0 ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-100 dark:hover:bg-rose-800/40'} text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700`}
+                  title={t('previousYear','Año anterior')}
+                  aria-label={t('previousYear','Año anterior')}
+                >&lt;</button>
+                <span className="text-xs font-semibold select-none min-w-[3.5rem] text-center" title={t('selectedYear','Año seleccionado')}>
+                  {selectedYear}
+                </span>
+                <button
+                  onClick={() => changeYear(1)}
+                  disabled={availableYears.indexOf(selectedYear) >= availableYears.length - 1}
+                  className={`text-xs px-2 py-0.5 rounded border bg-transparent ${availableYears.indexOf(selectedYear) >= availableYears.length - 1 ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-100 dark:hover:bg-rose-800/40'} text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700`}
+                  title={t('nextYear','Año siguiente')}
+                  aria-label={t('nextYear','Año siguiente')}
+                >&gt;</button>
+                {/* Dropdown rápida para saltar a un año específico */}
+                {/* Dropdown de años eliminado según requerimiento */}
+              </div>
+            )}
+          {user?.role === 'admin' && (
+            <div className="hidden md:flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1 relative">
+              {(['7d','30d','90d','all'] as Period[]).map(p => {
+                const disabled = isPastYear && p !== 'all';
+                return (
+                  <button
+                    key={p}
+                    onClick={() => !disabled && setPeriod(p)}
+                    disabled={disabled}
+                    className={`text-[11px] px-2 py-0.5 rounded border transition ${period === p ? 'bg-rose-600 text-white border-transparent' : 'bg-transparent text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700'} ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-100 dark:hover:bg-rose-800/40'}`}
+                    title={disabled ? t('onlyCurrentYear','Solo disponible para año actual') : (p === 'all' ? t('allTime', 'Todo') : p)}
+                    aria-disabled={disabled || undefined}
+                  >
+                    {p === 'all' ? t('allTime', 'Todo') : p}
+                  </button>
+                );
+              })}
+              {isPastYear && (
+                <span className="absolute -bottom-5 left-0 w-full text-center text-[10px] text-rose-700 dark:text-rose-300 select-none">
+                  {t('pastYearPeriodNotice','Periodo fijo en año pasado')}
+                </span>
+              )}
             </div>
           )}
           <Button className="home-card-button-green w-auto flex items-center gap-2" onClick={exportPDF}>
@@ -2430,13 +2697,24 @@ export default function TeacherStatisticsPage() {
                 {/* Básica: 1°-4° fila 1, desde 5° en fila 2. Media: 1 fila. */}
                 {(() => {
                   try {
-                    const allCourses = [
-                      ...JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]'),
-                      ...JSON.parse(localStorage.getItem('smart-student-courses') || '[]')
+                    const y = selectedYear;
+                    const adminKey = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+                    const userKey = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+                    let allCourses = [
+                      ...JSON.parse(localStorage.getItem(adminKey) || '[]'),
+                      ...JSON.parse(localStorage.getItem(userKey) || '[]')
                     ];
+                    
+                    // Fallback para año actual: usar datos legacy si no hay datos por año
+                    if (allCourses.length === 0 && y === new Date().getFullYear()) {
+                      allCourses = [
+                        ...JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]'),
+                        ...JSON.parse(localStorage.getItem('smart-student-courses') || '[]')
+                      ];
+                    }
                     // Helper: extraer número de grado desde etiqueta o palabras
                     const wordToNum: Record<string, number> = {
-                      'primero': 1, '1ero': 1, '1º': 1, '1°': 1,
+                      'primero': 1, 'primer': 1, '1ero': 1, '1er': 1, '1º': 1, '1°': 1,
                       'segundo': 2, '2do': 2, '2º': 2, '2°': 2,
                       'tercero': 3, '3ro': 3, '3º': 3, '3°': 3,
                       'cuarto': 4, '4to': 4, '4º': 4, '4°': 4,
@@ -2460,19 +2738,18 @@ export default function TeacherStatisticsPage() {
                       1: '1ro', 2: '2do', 3: '3ro', 4: '4to', 5: '5to', 6: '6to', 7: '7mo', 8: '8vo'
                     } as Record<number,string>)[n] || `${n}º`;
 
-                    const withNorm = adminCourses.filter(c => {
-                      const ref = allCourses.find((x: any) => String(x?.id) === String(c.id));
-                      const lvl = ref?.level as Level | undefined;
+                    const withNorm = allCourses.filter(c => {
+                      if (!c?.id) return false;
+                      const lvl = c?.level as Level | undefined;
                       return lvl === selectedLevel;
                     }).map(c => {
-                      const ref = allCourses.find((x: any) => String(x?.id) === String(c.id));
-                      const source = (ref?.gradeName || ref?.fullName || ref?.displayName || ref?.longName || ref?.label || ref?.name || c.label || '') as string;
+                      const source = (c?.gradeName || c?.fullName || c?.displayName || c?.longName || c?.label || c?.name || '') as string;
                       const grade = extractGrade(source);
                       // Normalizar etiqueta: usar "1ro/2do/..." + "Básico/Medio" (según nivel seleccionado)
                       const normalized = grade
                         ? `${ordinalUnified(grade)} ${selectedLevel === 'basica' ? 'Básico' : 'Medio'}`
                         : (source
-                            .replace(/Primero|1º|1°/gi, '1ro')
+                            .replace(/Primero|Primer|1º|1°|1er/gi, '1ro')
                             .replace(/Segundo|2º|2°/gi, '2do')
                             .replace(/Tercero|3º|3°/gi, '3ro')
                             .replace(/Cuarto|4º|4°/gi, '4to')
@@ -2483,7 +2760,7 @@ export default function TeacherStatisticsPage() {
                             .replace(/Basico/gi, 'Básico')
                             .replace(/Media/gi, 'Medio')
                           );
-                      return { ...c, grade, label: normalized } as { id: string; label: string; grade?: number };
+                      return { id: String(c.id), label: normalized, grade } as { id: string; label: string; grade?: number };
                     });
                     // Deduplicar por etiqueta normalizada por render
                     const seenLabels = new Set<string>();
@@ -2506,6 +2783,15 @@ export default function TeacherStatisticsPage() {
                     if (selectedLevel === 'basica') {
                       const row1 = filtered.filter(c => (c.grade ?? 0) > 0 && (c.grade as number) <= 4).sort((a,b)=> (a.grade||0)-(b.grade||0) || a.label.localeCompare(b.label,'es'));
                       const row2 = filtered.filter(c => (c.grade ?? 0) >= 5).sort((a,b)=> (a.grade||0)-(b.grade||0) || a.label.localeCompare(b.label,'es'));
+                      
+                      if (row1.length === 0 && row2.length === 0) {
+                        return (
+                          <div className="text-[10px] text-muted-foreground italic">
+                            {t('noCoursesLevel','No hay cursos para este nivel en el año seleccionado')}
+                          </div>
+                        );
+                      }
+                      
                       return (
                         <>
                           <div className="w-full grid grid-rows-1 grid-flow-col auto-cols-max gap-1.5 overflow-x-auto pb-1">
@@ -2519,16 +2805,25 @@ export default function TeacherStatisticsPage() {
                     }
 
                     // Media: una sola fila horizontal
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="text-[10px] text-muted-foreground italic">
+                          {t('noCoursesLevel','No hay cursos para este nivel en el año seleccionado')}
+                        </div>
+                      );
+                    }
+                    
                     return (
                       <div className="w-full grid grid-rows-1 grid-flow-col auto-cols-max gap-1.5 overflow-x-auto pb-1">
                         {filtered.sort((a,b)=> (a.grade||0)-(b.grade||0) || a.label.localeCompare(b.label,'es')).map(renderBtn)}
                       </div>
                     );
-                  } catch {
-                    // Fallback: una fila si algo falla
+                  } catch (error) {
+                    console.error('Error loading courses for year', selectedYear, error);
+                    // Fallback: mostrar cursos simples del adminCourses memo
                     return (
                       <div className="w-full grid grid-rows-1 grid-flow-col auto-cols-max gap-1.5 overflow-x-auto pb-1">
-                        {adminCourses.map(c => (
+                        {adminCourses.filter(c => c?.id && c?.label).map(c => (
                           <button
                             key={c.id}
                             className={`text-[11px] px-2 py-0.5 rounded border truncate max-w-[9rem] whitespace-nowrap ${adminCourse === c.id ? 'bg-rose-600 text-white border-transparent' : 'bg-transparent text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700'}`}
@@ -2536,6 +2831,11 @@ export default function TeacherStatisticsPage() {
                             title={c.label}
                           >{c.label}</button>
                         ))}
+                        {adminCourses.length === 0 && (
+                          <div className="text-[10px] text-muted-foreground italic">
+                            {t('noCoursesYear','Sin cursos para este año')}
+                          </div>
+                        )}
                       </div>
                     );
                   }
@@ -2551,14 +2851,23 @@ export default function TeacherStatisticsPage() {
                 <div className="text-xs text-rose-900 dark:text-rose-300">{t('filterSection','Sección')}</div>
                 <div className="w-full grid gap-1.5 [grid-template-columns:repeat(auto-fit,minmax(8rem,1fr))]">
                   {adminSections
+                    .filter(s => s?.id && s?.label)
                     .filter(s => {
                       try {
-                        const sections = [...JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]'), ...JSON.parse(localStorage.getItem('smart-student-sections') || '[]')];
-                        const courses = [...JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]'), ...JSON.parse(localStorage.getItem('smart-student-courses') || '[]')];
+                        const y = selectedYear;
+                        const secKeyAdmin = y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections';
+                        const secKeyUser = y ? `smart-student-sections-${y}` : 'smart-student-sections';
+                        const courseKeyAdmin = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+                        const courseKeyUser = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+                        const sections = [...JSON.parse(localStorage.getItem(secKeyAdmin) || '[]'), ...JSON.parse(localStorage.getItem(secKeyUser) || '[]')];
+                        const courses = [...JSON.parse(localStorage.getItem(courseKeyAdmin) || '[]'), ...JSON.parse(localStorage.getItem(courseKeyUser) || '[]')];
                         const sec = sections.find((x: any) => String(x?.id || x?.sectionId) === String(s.id));
+                        if (!sec) return false;
                         const courseId = sec?.courseId || (sec?.course && (sec.course.id || sec.courseId));
+                        if (!courseId) return false;
+                        if (adminCourse === 'all') return true; // should not happen given container condition
                         return String(courseId) === String(adminCourse);
-                      } catch { return true; }
+                      } catch { return false; }
                     })
                     .map(s => (
                       <Badge
@@ -2568,6 +2877,9 @@ export default function TeacherStatisticsPage() {
                         className={`cursor-pointer select-none w-full justify-center py-2 border !rounded-md ${adminSection === s.id ? 'bg-rose-600 text-white border-transparent' : 'bg-transparent text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700'}`}
                       >{(s.label || '').replace(/.*\bSecci[óo]n\s*/i, '') || s.label}</Badge>
                     ))}
+                  {adminSections.filter(s=>s?.id && s?.label).length === 0 && (
+                    <div className="text-[10px] col-span-full text-muted-foreground italic">{t('noSectionsYear','Sin secciones para este año')}</div>
+                  )}
                 </div>
               </CardContent>
             </Card>
@@ -2576,7 +2888,7 @@ export default function TeacherStatisticsPage() {
       )}
 
       {/* KPIs debajo de los filtros: ahora dinámicos para admin y profesor */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-2" data-section>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 mt-2" data-section>
         <Card className="select-none">
           <CardContent className="p-4 flex items-center gap-3">
             <div className="p-2 rounded-lg bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
@@ -2597,6 +2909,19 @@ export default function TeacherStatisticsPage() {
             <div>
               <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{dynamicKPIs.coursesCount}</div>
               <div className="text-[11px] tracking-wide text-muted-foreground uppercase">{t('coursesLabel','Cursos')}</div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Nueva tarjeta para cantidad de secciones (por año seleccionado) */}
+        <Card className="select-none">
+          <CardContent className="p-4 flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
+              <Layers className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{dynamicKPIs.sectionsCount ?? 0}</div>
+              <div className="text-[11px] tracking-wide text-muted-foreground uppercase">{t('sections','Secciones')}</div>
             </div>
           </CardContent>
         </Card>
@@ -2775,6 +3100,8 @@ export default function TeacherStatisticsPage() {
           titleSummary={(() => {
             const parts: string[] = [];
             if (semester !== 'all') parts.push(semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre'));
+            if (semester !== 'all') parts.push(semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre'));
+            if (subjectFilter !== 'all') parts.push(t('subject','Asignatura'));
             // Intentar obtener etiqueta de curso y sección
             let label = '';
             if (adminCourse !== 'all') {
@@ -2843,6 +3170,9 @@ export default function TeacherStatisticsPage() {
             <CardTitle>{t('gradesOverTime', 'Notas por Fecha')}</CardTitle>
           </CardHeader>
           <CardContent>
+            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
+            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
+            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
             <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
           </CardContent>
         </Card>

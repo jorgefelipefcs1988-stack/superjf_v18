@@ -326,7 +326,27 @@ class NotificationSyncService {
 
     loadNotifications() {
         try {
-            return JSON.parse(localStorage.getItem('smart-student-task-notifications') || '[]');
+            const raw = JSON.parse(localStorage.getItem('smart-student-task-notifications') || '[]');
+            const users = this.loadUsers();
+            
+            // Asegurar que todas las notificaciones tengan targetUsernames válido
+            for (const notification of raw) {
+                if (!notification) continue;
+                
+                // Si targetUsernames es undefined, null o no es array, repararlo
+                if (!Array.isArray(notification.targetUsernames)) {
+                    if (notification.type === 'new_task' && notification.course) {
+                        // Reconstruir lista de estudiantes del curso
+                        const studentsInCourse = this.getStudentsInCourse(notification.course, users);
+                        notification.targetUsernames = studentsInCourse;
+                    } else {
+                        // Para otros tipos, usar array vacío como fallback
+                        notification.targetUsernames = [];
+                    }
+                }
+            }
+            
+            return raw;
         } catch (error) {
             this.log('❌ Error cargando notificaciones: ' + error.message, 'error');
             return [];
@@ -353,10 +373,29 @@ class NotificationSyncService {
 
     // Métodos de guardado de datos
     saveNotifications(notifications) {
+        const KEY = 'smart-student-task-notifications';
+        const ARCHIVE_KEY = 'smart-student-task-notifications-archive';
+        const HARD_LIMIT = 3000; // límite duro de seguridad para evitar crecer indefinidamente
+
         try {
-            localStorage.setItem('smart-student-task-notifications', JSON.stringify(notifications));
+            // Poda preventiva si supera el límite duro
+            if (notifications.length > HARD_LIMIT) {
+                const over = notifications.length - HARD_LIMIT;
+                const archivedPortion = notifications.splice(0, over); // más antiguos primero
+                this._archiveNotifications(archivedPortion, ARCHIVE_KEY);
+                this.log(`⚠️ Poda preventiva: movidas ${over} notificaciones antiguas al archivo (total ahora: ${notifications.length}).`, 'warning');
+            }
+
+            const data = JSON.stringify(notifications);
+            localStorage.setItem(KEY, data);
         } catch (error) {
-            this.log('❌ Error guardando notificaciones: ' + error.message, 'error');
+            // Si es un error de cuota intentar recuperación
+            if (error && (error.name === 'QuotaExceededError' || error.message?.includes('exceeded the quota'))) {
+                this.log('⚠️ Cuota excedida al guardar notificaciones. Iniciando poda automática…', 'warning');
+                this._attemptPruneAndSave(notifications, KEY, ARCHIVE_KEY);
+            } else {
+                this.log('❌ Error guardando notificaciones: ' + error.message, 'error');
+            }
         }
     }
 
@@ -365,6 +404,98 @@ class NotificationSyncService {
             localStorage.setItem('smart-student-task-comments', JSON.stringify(comments));
         } catch (error) {
             this.log('❌ Error guardando comentarios: ' + error.message, 'error');
+        }
+    }
+
+    // Intenta podar y volver a guardar reduciendo volumen gradualmente
+    _attemptPruneAndSave(notifications, KEY, ARCHIVE_KEY) {
+        try {
+            const originalCount = notifications.length;
+            // Ordenar por timestamp (más antiguos primero)
+            let sortable = [...notifications].sort((a,b)=>{
+                const ta = new Date(a.timestamp || 0).getTime();
+                const tb = new Date(b.timestamp || 0).getTime();
+                return ta - tb;
+            });
+
+            // Limpieza de campos pesados antes de podar
+            const lighten = (n) => {
+                if (Array.isArray(n.readBy) && n.readBy.length === 0) delete n.readBy;
+                if (n.fromDisplayName && n.fromDisplayName === n.fromUsername) delete n.fromDisplayName;
+                return n;
+            };
+            sortable = sortable.map(lighten);
+
+            // Intento directo tras aligerar
+            try {
+                localStorage.setItem(KEY, JSON.stringify(sortable));
+                this.log(`✅ Guardado tras aligerar sin poda. Total: ${sortable.length}.`, 'success');
+                return;
+            } catch (e) {
+                // continuará a poda
+            }
+
+            let attempts = 0;
+            while (sortable.length > 0 && attempts < 12) { // hasta 12 intentos
+                attempts++;
+                const before = sortable.length;
+                // porcentaje dinámico creciente
+                const percent = attempts <= 4 ? 0.15 : attempts <=8 ? 0.25 : 0.5;
+                const removeCount = Math.max(1, Math.floor(sortable.length * percent));
+                const toArchive = sortable.splice(0, removeCount);
+                this._archiveNotifications(toArchive, ARCHIVE_KEY);
+                this.log(`🧹 Poda iter ${attempts}: -${removeCount} (restan ${sortable.length})`, 'warning');
+                try {
+                    localStorage.setItem(KEY, JSON.stringify(sortable));
+                    this.log(`✅ Guardado exitoso tras ${attempts} podas. Quedaron ${sortable.length} de ${originalCount}.`);
+                    return;
+                } catch (innerErr) {
+                    if (!(innerErr && (innerErr.name === 'QuotaExceededError' || innerErr.message?.includes('quota')))) {
+                        this.log('❌ Error inesperado en poda: ' + innerErr.message, 'error');
+                        break;
+                    }
+                }
+            }
+
+            // Último recurso: guardar máximo 50 recientes muy comprimidas
+            const fallback = sortable.slice(-50).map(n => ({
+                id: n.id,
+                t: n.taskTitle,
+                ts: n.timestamp,
+                tp: n.type,
+                crs: n.course
+            }));
+            try {
+                localStorage.setItem(KEY, JSON.stringify(fallback));
+                this.log(`⚠️ Guardado mínimo extremo: ${fallback.length} notificaciones compactadas.`,'warning');
+            } catch (finalErr) {
+                this.log('❌ Falló guardado incluso tras poda extrema: ' + finalErr.message, 'error');
+                // Como último paso, limpiar clave para liberar espacio
+                try { localStorage.removeItem(KEY); } catch(_e){}
+            }
+        } catch (err) {
+            this.log('❌ Error durante poda automática: ' + err.message, 'error');
+        }
+    }
+
+    // Archiva notificaciones antiguas consolidándolas en una estructura comprimida
+    _archiveNotifications(items, ARCHIVE_KEY) {
+        if (!items || !items.length) return;
+        try {
+            const existing = JSON.parse(localStorage.getItem(ARCHIVE_KEY) || '[]');
+            // Reducir cada notificación a campos esenciales para ahorrar espacio
+            const minimized = items.map(n => ({
+                id: n.id,
+                t: n.taskTitle,
+                ts: n.timestamp,
+                tp: n.type,
+                crs: n.course
+            }));
+            const merged = existing.concat(minimized).slice(-10000); // límite del archivo
+            localStorage.setItem(ARCHIVE_KEY, JSON.stringify(merged));
+        } catch (e) {
+            // Si falla el archivo, al menos avisar
+            this.log('⚠️ No se pudo archivar notificaciones: ' + e.message, 'warning');
         }
     }
 
@@ -442,6 +573,79 @@ class NotificationSyncService {
             this.enable();
         }, 1000);
     }
+
+    // Reparación: reconstruir targetUsernames faltantes (causadas por poda anterior) y limitar cantidad global
+    static repairStoredNotifications() {
+        try {
+            const KEY = 'smart-student-task-notifications';
+            const users = JSON.parse(localStorage.getItem('smart-student-users') || '{}');
+            let notifications = JSON.parse(localStorage.getItem(KEY) || '[]');
+            if (!Array.isArray(notifications) || notifications.length === 0) return;
+
+            let modified = false;
+            const getStudentsInCourse = (course)=>{
+                const list=[]; Object.values(users).forEach(u=>{ if(u.role==='student' && u.activeCourses?.includes(course)) list.push(u.username);}); return list;
+            };
+            
+            // Filtrar y reparar notificaciones
+            const validNotifications = [];
+            for (const n of notifications) {
+                if (!n) {
+                    modified = true;
+                    continue;
+                }
+                
+                // Reparar targetUsernames si es undefined/null o no es array
+                if (!Array.isArray(n.targetUsernames)) {
+                    if (n.type==='new_task' && n.course) {
+                        const students = getStudentsInCourse(n.course);
+                        n.targetUsernames = students;
+                    } else {
+                        n.targetUsernames = [];
+                    }
+                    modified = true;
+                }
+                
+                // Asegurar campos mínimos
+                if (!n.id) {
+                    n.id = `repair_${Date.now()}_${Math.random()}`;
+                    modified = true;
+                }
+                
+                validNotifications.push(n);
+            }
+            
+            // Limitar a últimas 600 notificaciones para controlar tamaño
+            const MAX_KEEP = 600;
+            if (validNotifications.length > MAX_KEEP) {
+                notifications = validNotifications.slice(-MAX_KEEP);
+                modified = true;
+            } else {
+                notifications = validNotifications;
+            }
+            
+            if (modified) {
+                try { 
+                    localStorage.setItem(KEY, JSON.stringify(notifications)); 
+                    console.log(`[NotificationSync][Repair] Reparadas ${notifications.length} notificaciones`);
+                }
+                catch(e){ 
+                    console.warn('[NotificationSync][Repair] No se pudo guardar reparación:', e.message); 
+                    // Si falla, intentar con menos notificaciones
+                    try {
+                        const minimal = notifications.slice(-200);
+                        localStorage.setItem(KEY, JSON.stringify(minimal));
+                        console.log(`[NotificationSync][Repair] Guardadas ${minimal.length} notificaciones mínimas`);
+                    } catch (finalError) {
+                        console.warn('[NotificationSync][Repair] Error crítico - limpiando storage');
+                        localStorage.removeItem(KEY);
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('[NotificationSync][Repair] Error reparando notificaciones:', e.message);
+        }
+    }
 }
 
 // Crear instancia global del servicio
@@ -491,6 +695,9 @@ if (document.readyState === 'loading') {
 } else {
     initializeNotificationSync();
 }
+
+// Ejecutar reparación temprana
+try { NotificationSyncService.repairStoredNotifications(); } catch(_e){}
 
 // Exportar para uso en módulos ES6
 if (typeof module !== 'undefined' && module.exports) {
