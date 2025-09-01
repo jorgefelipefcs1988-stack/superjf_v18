@@ -845,9 +845,32 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
   const sectionsYearKeyUser = y ? `smart-student-sections-${y}` : 'smart-student-sections';
   const allCourses: any[] = [...read(coursesYearKeyAdmin), ...read(coursesYearKeyUser)];
   const allSections: any[] = [...read(sectionsYearKeyAdmin), ...read(sectionsYearKeyUser)];
-    const studentAssignments: any[] = read('smart-student-student-assignments');
-    const teacherAssignments: any[] = read('smart-student-teacher-assignments');
-    const attendance: any[] = read('smart-student-attendance');
+
+    // Asignaciones y asistencia segmentadas por año (fallback a legacy si no existen por año)
+    const studentAssignments: any[] = (() => {
+      if (y) {
+        const yearKey = `smart-student-student-assignments-${y}`;
+        const list = read(yearKey);
+        if (list.length) return list;
+      }
+      return read('smart-student-student-assignments');
+    })();
+    const teacherAssignments: any[] = (() => {
+      if (y) {
+        const yearKey = `smart-student-teacher-assignments-${y}`;
+        const list = read(yearKey);
+        if (list.length) return list;
+      }
+      return read('smart-student-teacher-assignments');
+    })();
+    const attendance: any[] = (() => {
+      if (y) {
+        const yearKey = `smart-student-attendance-${y}`;
+        const list = read(yearKey);
+        if (list.length) return list;
+      }
+      return read('smart-student-attendance');
+    })();
 
     const levelByCourseId: Record<string, Level | undefined> = {};
     allCourses.forEach((c: any) => { if (c?.id) levelByCourseId[String(c.id)] = c.level as Level | undefined; });
@@ -944,15 +967,32 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     // Profesores (filtrados por asignaciones si hay filtros)
     let teachersCount = 0;
     if (filters?.courseId || filters?.sectionId || filters?.level) {
+      // Mapa sección -> curso para derivaciones
+      const sectionCourseMap: Record<string, string> = {};
+      allSections.forEach(s => {
+        const sid = String(s?.id || s?.sectionId || '');
+        const cid = String(s?.courseId || (s?.course && (s.course.id || s.course.courseId)) || '');
+        if (sid && cid) sectionCourseMap[sid] = cid;
+      });
+      const allowedCourseIds = new Set<string>();
+      allCourses.forEach(c => {
+        if (!c?.id) return;
+        const cid = String(c.id);
+        if (filters?.level && (c?.level as Level|undefined) !== filters.level) return;
+        if (filters?.courseId && cid !== String(filters.courseId)) return;
+        allowedCourseIds.add(cid);
+      });
       const matchedTeachers = new Set<string>();
       teacherAssignments.forEach((ta: any) => {
-        const cid = String(ta?.courseId || ta?.course || ta?.courseID || '');
+        let cid = String(ta?.courseId || ta?.course || ta?.courseID || '');
         const sid = String(ta?.sectionId || ta?.section || ta?.sectionID || '');
+        if (!cid && sid) cid = sectionCourseMap[sid] || '';
         const teacherKey = String(ta?.teacherUsername || ta?.teacher || ta?.teacherId || '');
         if (!teacherKey) return;
-        if (filters?.courseId && cid !== String(filters.courseId)) return;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return;
+        if (filters?.courseId && cid !== String(filters.courseId)) return;
         if (filters?.level && !matchLevelCourse(cid)) return;
+        if (allowedCourseIds.size && !allowedCourseIds.has(cid)) return;
         if (filters?.semester) {
           const when = parseWhen(ta);
           if (!matchSemester(when)) return;
@@ -961,6 +1001,7 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       });
       teachersCount = matchedTeachers.size;
     } else {
+      // Total global de profesores (por año si existen asignaciones segmentadas)
       teachersCount = users.filter(u => u?.role === 'teacher').length;
     }
 
@@ -2714,19 +2755,33 @@ export default function TeacherStatisticsPage() {
                     }
                     // Helper: extraer número de grado desde etiqueta o palabras
                     const wordToNum: Record<string, number> = {
-                      'primero': 1, 'primer': 1, '1ero': 1, '1er': 1, '1º': 1, '1°': 1,
-                      'segundo': 2, '2do': 2, '2º': 2, '2°': 2,
-                      'tercero': 3, '3ro': 3, '3º': 3, '3°': 3,
-                      'cuarto': 4, '4to': 4, '4º': 4, '4°': 4,
-                      'quinto': 5, '5to': 5, '5º': 5, '5°': 5,
-                      'sexto': 6, '6to': 6, '6º': 6, '6°': 6,
-                      'septimo': 7, 'séptimo': 7, '7mo': 7, '7º': 7, '7°': 7,
-                      'octavo': 8, '8vo': 8, '8º': 8, '8°': 8,
+                      // Formas completas
+                      'primero': 1, 'primer': 1,
+                      'segundo': 2,
+                      'tercero': 3,
+                      'cuarto': 4,
+                      'quinto': 5,
+                      'sexto': 6,
+                      'septimo': 7, 'séptimo': 7,
+                      'octavo': 8,
+                      // Formas con ordinal abreviado y variantes ya existentes
+                      '1ero': 1, '1er': 1, '1º': 1, '1°': 1, '1ro': 1,
+                      '2do': 2, '2º': 2, '2°': 2,
+                      '3ro': 3, '3º': 3, '3°': 3,
+                      '4to': 4, '4º': 4, '4°': 4,
+                      '5to': 5, '5º': 5, '5°': 5,
+                      '6to': 6, '6º': 6, '6°': 6,
+                      '7mo': 7, '7º': 7, '7°': 7,
+                      '8vo': 8, '8º': 8, '8°': 8,
                     };
                     const extractGrade = (source: string): number | undefined => {
                       if (!source) return undefined;
-                      const m = source.match(/\b(\d{1,2})\b/);
-                      if (m) return parseInt(m[1], 10);
+                      // Captura números posiblemente seguidos de sufijo ordinal español abreviado (ro,do,to,mo,vo)
+                      const m = source.match(/\b(\d{1,2})(?:ro|do|to|mo|vo)?\b/);
+                      if (m) {
+                        const n = parseInt(m[1], 10);
+                        if (!isNaN(n)) return n;
+                      }
                       const low = source.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
                       for (const key of Object.keys(wordToNum)) {
                         const k = key.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
