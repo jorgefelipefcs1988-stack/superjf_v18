@@ -237,6 +237,11 @@ export default function Configuration() {
       const sheetName = workbook.SheetNames[0];
       const rows: any[] = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
 
+  // Inicializar progreso calificaciones
+  gradesImportCancelRef.current = false;
+  setGradesProgress({ current: 0, total: rows.length, created: 0, errors: 0, phase: 'Procesando' });
+  setShowGradesProgress(true);
+
       // Helpers
       const normalize = (s: string) => String(s || '')
         .toLowerCase()
@@ -281,7 +286,9 @@ export default function Configuration() {
   // Secuencia para tareas/pruebas repetidas el mismo día (mismo tipo, asignatura, curso, sección y fecha)
   const activityDaySeq = new Map<string, number>();
 
-  rows.forEach((row, idx) => {
+  for (let idx = 0; idx < rows.length; idx++) {
+        if (gradesImportCancelRef.current) { setGradesProgress(p => ({ ...p, phase: 'Cancelado' })); break; }
+        const row = rows[idx];
         try {
           const i = idx + 2; // 1 = encabezado
           const nombre = get(row, ['nombre','name']);
@@ -481,10 +488,13 @@ export default function Configuration() {
             };
             console.log(`📝 Añadiendo resultado a evaluación ${taskBase.title}: ${student.username} = ${pct}%`);
           }
+          setGradesProgress(p => ({ ...p, current: idx + 1, created, errors: errors.length }));
+          if ((idx + 1) % 50 === 0) await new Promise(r => setTimeout(r, 0));
         } catch (e) {
           errors.push(`Fila ${idx + 2}: Error inesperado`);
+          setGradesProgress(p => ({ ...p, current: idx + 1, created, errors: errors.length }));
         }
-      });
+      }
 
       // Debug: verificar duplicados antes de guardar
       const duplicateCheck = new Map<string, number>();
@@ -568,11 +578,13 @@ export default function Configuration() {
         }, 100);
       } catch {}
 
-      toast({ title: 'Importación completa', description: `Notas creadas: ${created}. Errores: ${errors.length}`, variant: errors.length ? 'destructive' : 'default' });
+  setGradesProgress(p => ({ ...p, phase: gradesImportCancelRef.current ? 'Cancelado' : 'Completado', current: p.total }));
+  toast({ title: gradesImportCancelRef.current ? 'Importación cancelada' : 'Importación completa', description: `Notas procesadas: ${created}. Errores: ${errors.length}` , variant: errors.length ? 'destructive' : 'default' });
       if (errors.length) console.warn('[GRADES IMPORT] Detalles:', errors);
     } catch (e) {
       console.error('Error al importar calificaciones:', e);
       toast({ title: 'Error al importar', description: 'Revisa la plantilla y los datos ingresados', variant: 'destructive' });
+  setGradesProgress(p => ({ ...p, phase: 'Error' }));
     } finally {
       try { event.target.value = ''; } catch {}
     }
@@ -623,6 +635,13 @@ export default function Configuration() {
   // Progreso visual para importación de asistencia
   const [showAttendanceProgress, setShowAttendanceProgress] = useState(false);
   const [attendanceProgress, setAttendanceProgress] = useState({ current: 0, total: 0, created: 0, errors: 0 });
+  // Progreso importación calificaciones
+  const [showGradesProgress, setShowGradesProgress] = useState(false);
+  const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string }>({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
+  const gradesImportCancelRef = useRef(false);
+  // Contadores de registros del año
+  const [gradeCount, setGradeCount] = useState(0);
+  const [attendanceCount, setAttendanceCount] = useState(0);
 
   // Diálogo para crear nuevo año (in-app, no ventana del navegador)
   const [showNewYearDialog, setShowNewYearDialog] = useState(false);
@@ -660,6 +679,31 @@ export default function Configuration() {
   useEffect(() => {
     try { localStorage.setItem('admin-selected-year', String(selectedYear)); } catch {}
     setAvailableYears(LocalStorageManager.listYears());
+  }, [selectedYear]);
+
+  // Recalcular contadores al cambiar de año
+  useEffect(() => {
+    try { setGradeCount((LocalStorageManager.getTestGradesForYear(selectedYear) || []).length); } catch { setGradeCount(0); }
+    try { setAttendanceCount((LocalStorageManager.getAttendanceForYear(selectedYear) || []).length); } catch { setAttendanceCount(0); }
+  }, [selectedYear]);
+
+  // Escuchar cambios relevantes en storage
+  useEffect(() => {
+    const handler = (e: StorageEvent) => {
+      if (!e.key) return;
+      const gradeKey = (() => { try { return LocalStorageManager.keyForTestGrades(selectedYear); } catch { return ''; } })();
+      if (e.key === gradeKey) {
+        try { setGradeCount((LocalStorageManager.getTestGradesForYear(selectedYear) || []).length); } catch {}
+      } else if (e.key.includes('attendance') || e.key.startsWith('smart-student-attendance')) {
+        try { setAttendanceCount((LocalStorageManager.getAttendanceForYear(selectedYear) || []).length); } catch {}
+      }
+    };
+    try { window.addEventListener('storage', handler); } catch {}
+    try { window.addEventListener('attendanceChanged', handler as any); } catch {}
+    return () => {
+      try { window.removeEventListener('storage', handler); } catch {}
+      try { window.removeEventListener('attendanceChanged', handler as any); } catch {}
+    };
   }, [selectedYear]);
 
   // Escuchar cambios del calendario (evento propio y eventos de storage)
@@ -4004,6 +4048,32 @@ export default function Configuration() {
 
   return (
     <div className="space-y-6">
+      {/* Modal Progreso Importación Calificaciones */}
+      <Dialog open={showGradesProgress} onOpenChange={(o) => { if (!o) setShowGradesProgress(false); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Importación de Calificaciones</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="text-sm text-muted-foreground flex justify-between"><span>Fase:</span><span>{gradesProgress.phase}</span></div>
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>{gradesProgress.current}/{gradesProgress.total}</span>
+                <span>Creados: {gradesProgress.created} Err: {gradesProgress.errors}</span>
+              </div>
+              <Progress value={gradesProgress.total ? (gradesProgress.current / gradesProgress.total) * 100 : 0} />
+            </div>
+            <div className="flex gap-2 justify-end">
+              {gradesProgress.phase === 'Procesando' && (
+                <Button variant="destructive" size="sm" onClick={() => { gradesImportCancelRef.current = true; setGradesProgress(p => ({ ...p, phase: 'Cancelando...' })); }}>Cancelar</Button>
+              )}
+              {(gradesProgress.phase === 'Completado' || gradesProgress.phase === 'Cancelado' || gradesProgress.phase === 'Error') && (
+                <Button size="sm" onClick={() => setShowGradesProgress(false)}>Cerrar</Button>
+              )}
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
       {/* Header */}
       <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center justify-between">
         <div>
@@ -4551,6 +4621,8 @@ export default function Configuration() {
                       <li>{translate('configResetWarningItem1') || 'Todos los usuarios (estudiantes y profesores)'}</li>
                       <li>{translate('configResetWarningItem2') || 'Todas las secciones y asignaciones'}</li>
                       <li>{translate('configResetWarningItem3') || 'Contraseñas y datos de acceso'}</li>
+                      <li>{t('configResetWarningGrades','Calificaciones (todas las notas)')}</li>
+                      <li>{t('configResetWarningAttendance','Asistencia completa')}</li>
                     </ul>
                     <p className="text-sm mt-2 font-medium">
                       {translate('configResetCannotUndo') || 'Esta acción no se puede deshacer.'}
@@ -4569,7 +4641,7 @@ export default function Configuration() {
                     <Button
                       variant="outline"
                       onClick={() => setShowResetDialog(false)}
-                      className="flex-1"
+                      className="flex-1 border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none"
                     >
                       {translate('configCancelButton') || 'Cancelar'}
                     </Button>
@@ -4770,10 +4842,12 @@ export default function Configuration() {
   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
   <Card className="h-full">
         <CardHeader>
-          <CardTitle className="flex items-center">
+          <CardTitle className="flex items-center w-full">
             <Upload className="w-5 h-5 mr-2" />
-            {/* Actualizado: Actividades -> Calificaciones */}
             {t('configBulkTasksEvaluationsTitle', 'Carga masiva: Calificaciones')}
+            <span className="ml-auto text-[10px] font-semibold px-2 py-1 rounded bg-blue-600/20 text-blue-700 dark:text-blue-300 border border-blue-400/40" title={t('records','Registros')}>
+              {gradeCount}
+            </span>
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -4813,9 +4887,12 @@ export default function Configuration() {
   {/* Sección: Carga masiva Asistencia */}
   <Card className="h-full">
         <CardHeader>
-          <CardTitle className="flex items-center">
+          <CardTitle className="flex items-center w-full">
             <Upload className="w-5 h-5 mr-2" />
             {t('configBulkAttendanceTitle', 'Carga Masiva: Asistencia')}
+            <span className="ml-auto text-[10px] font-semibold px-2 py-1 rounded bg-green-600/20 text-green-700 dark:text-green-300 border border-green-400/40" title={t('records','Registros')}>
+              {attendanceCount}
+            </span>
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -4904,7 +4981,9 @@ export default function Configuration() {
       </DialogHeader>
       <p className="text-sm text-muted-foreground">{t('confirmDeleteActivitiesDesc', 'Se eliminarán todas las calificaciones (tareas y evaluaciones) del año seleccionado. Esta acción no se puede deshacer.')}</p>
       <div className="flex justify-end gap-2 mt-2">
-        <Button variant="outline" onClick={() => setShowConfirmDeleteActivities(false)}>{t('cancel','Cancelar')}</Button>
+        <Button variant="outline" onClick={() => setShowConfirmDeleteActivities(false)} className="border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none">
+          {t('cancel','Cancelar')}
+        </Button>
         <Button
           variant="destructive"
           onClick={() => {
@@ -4938,7 +5017,9 @@ export default function Configuration() {
       </DialogHeader>
       <p className="text-sm text-muted-foreground">{t('confirmDeleteAttendanceDesc','Se eliminará la asistencia del año seleccionado. Esta acción no se puede deshacer.')}</p>
       <div className="flex justify-end gap-2 mt-2">
-        <Button variant="outline" onClick={() => setShowConfirmDeleteAttendance(false)}>{t('cancel','Cancelar')}</Button>
+        <Button variant="outline" onClick={() => setShowConfirmDeleteAttendance(false)} className="border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none">
+          {t('cancel','Cancelar')}
+        </Button>
         <Button
           variant="destructive"
           onClick={() => {
@@ -5416,7 +5497,8 @@ function UserManagementSection({
           </DialogContent>
         </Dialog>
 
-        {/* Create User Dialog (Shared) */}
+  {/* Create User Dialog (Shared) */}
+
         <UserFormDialog
           open={showCreateUserDialog}
           onOpenChange={(v) => {
