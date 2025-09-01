@@ -1,6 +1,6 @@
-# SMART STUDENT WEB v12 – Plataforma Integral de Gestión Estudiantil
+# SMART STUDENT WEB v13 – Plataforma Integral de Gestión Estudiantil
 
-Versión v12 enfocada en analítica temporal y usabilidad: gráfico “Comparación de Cursos” con eje X por días (calendario escolar), métricas en %, leyenda dinámica por filtro, zoom de datos, y mejor visibilidad del selector Notas/Asistencia. Se mantienen IA, asistencia unificada, notificaciones y exportación/importación.
+Versión v13 centrada en robustez de datos (notificaciones y asistencia), filtrado anual, segmentación por asignatura, conteos más precisos y optimizaciones de almacenamiento. Se incorpora poda y reparación automática de notificaciones, guard script preventivo, filtro de Año persistente, filtro de Asignatura en estadísticas, conteo de Secciones como KPI separado, normalización de cursos (1ro–8vo Básico / 1ro–4to Medio) y refuerzos para cálculo dinámico (curso → sección → nivel) preparados para integración de asistencia avanzada.
 
 ## 🚀 Resumen
 - Framework: Next.js 15.4.1 (React 18 + TypeScript)
@@ -10,19 +10,41 @@ Versión v12 enfocada en analítica temporal y usabilidad: gráfico “Comparaci
 - Otros: Recharts, date-fns, Cloudinary, Tesseract.js
 - Puerto dev: 9002 (con Turbopack)
 
-## 🆕 Novedades clave v12
-- Estadísticas (Admin → pestaña “Estadísticas”):
-  - “Comparación de Cursos” ahora es un gráfico de líneas temporal diario.
-  - Eje X por días hábiles L–V usando el calendario escolar (`admin-calendar-YYYY`), excluye feriados y vacaciones (verano/invierno).
-  - Métrica en porcentaje: Notas (%) o Asistencia (%) con escala unificada.
-  - Filtros conectados: semestre/periodo, nivel, curso y sección.
-    - Sin selección: 2 series (Básica vs Media).
-    - Nivel: una serie por grado (Básica 1–8, Media 1–4; etiquetas cortas 1ero, 2do, 3ro…).
-    - Curso: una serie por sección del curso.
-    - Sección: una serie única del curso-sección.
-  - Título con resumen de filtros activos.
-  - Selector Notas/Asistencia con flecha nativa oculta, mejor padding y contraste.
-  - Botón Zoom: autoescala el eje Y según datos, con líneas guía y etiquetas dinámicas; “Restaurar” vuelve a 0–100%.
+## 🆕 Novedades clave v13
+### 1. Notificaciones
+- Reparación temprana (`notification-guard.js` + `NotificationSyncService.repairStoredNotifications`) que:
+  - Rellena `targetUsernames` perdidos reconstruyendo estudiantes por curso.
+  - Limita tamaño activo (límite duro 3000) y archiva versiones minimizadas (`*-archive`).
+  - Poda iterativa si se excede cuota de localStorage con estrategias escalonadas.
+  - Fallback extremo garantizando persistencia de últimos eventos críticos.
+
+### 2. Estadísticas (Admin → pestaña “Estadísticas”)
+- Filtro de Año persistente (`admin-selected-year`) con navegación ± y validación de catálogo anual.
+- Normalización de cursos por nivel con deduplicación inteligente (manejo de tildes / variantes: "Primer", "1º", "1er" → 1ro).
+- KPI adicional: Secciones (dinámico con filtros activos y año).
+- Filtro de Asignatura (paridad futura con pestaña Calificaciones / Submissions) aplicado a actividad reciente y agregados.
+- Eliminación de generación demo automática (solo datos reales cargados por año).
+- Soporte de claves segmentadas por año para cursos, secciones y (en progreso) asistencia: `smart-student-*-<YYYY>`.
+
+### 3. Almacenamiento y Rendimiento
+- Poda preventiva y archivo de notificaciones para evitar overflow + recuperación en caliente tras `QuotaExceededError`.
+- Minimización de campos redundantes (`fromDisplayName`, `readBy` vacíos) para aligerar payloads.
+
+### 4. Robustez de Datos / Preparativos Asistencia
+- Infraestructura en `useAdminKPIs` para lectura por año y filtrado jerárquico nivel→curso→sección.
+- Ampliación/mapping de cursos y secciones para datos históricos y futuros (nombres vs IDs).
+- (WIP) Extensión de parser de asistencia para múltiples formatos y agregación.
+
+### 5. UX / Accesibilidad
+- Indicadores visuales para periodo bloqueado en años pasados.
+- Tooltips y `aria-label` en controles de cambio de año y periodos.
+- Botones de curso/ sección con truncado controlado y estados activos contrastados.
+
+### 6. Scripts utilitarios nuevos
+- `public/notification-guard.js` – Saneamiento previo de notificaciones.
+- Limpieza / sincronización: `sync-admin-data.js`, `clear-demo-data.js`, `force-reload-fix.js`, `fix-targetusernames-immediately.js`.
+
+> Nota: El gráfico temporal diario, zoom Y y lógica de calendario escolar de v12 se mantienen intactos.
 
 ## 🧭 Estructura clave
 - `src/app/dashboard/estadisticas/page.tsx`
@@ -38,7 +60,10 @@ Versión v12 enfocada en analítica temporal y usabilidad: gráfico “Comparaci
 - Panel UI: `src/components/common/notifications-panel.tsx`.
 - Reglas de asistencia pendiente por curso-sección visibles en campana.
 
-## 🗓️ Asistencia unificada
+## 🗓️ Asistencia (estado actual)
+- Vista principal: `src/app/dashboard/asistencia/page.tsx`.
+- Estadísticas: cálculo dinámico (en ajuste) se basará en claves segmentadas por año (`smart-student-attendance-YYYY`) + calendario escolar (`admin-calendar-YYYY`).
+- Próximos pasos: integración de rangos personalizados de semestre, conteos por estudiante y normalización de registros masivos (Fecha / Estado / Curso / Sección) → KPI de asistencia.
 - Vista: `src/app/dashboard/asistencia/page.tsx` (por curso-sección `courseId-sectionId`).
 - Dispara eventos para refrescar dashboard/campana: `updateDashboardCounts`, `notificationsUpdated`, `storage`.
 
@@ -77,29 +102,37 @@ npm install
 npm run dev
 ```
 
-## 🧪 Verificaciones rápidas
+## 🧪 Verificaciones rápidas v13
+- Notificaciones nuevas crecen sin exceder límite duro (ver consola logs de poda si se stress-test).
+- Al cambiar el Año desaparecen cursos/secciones inexistentes y se resetean filtros inválidos.
+- KPI “Secciones” refleja cambios al alternar filtros (nivel / curso / sección / año).
+- Filtro de Asignatura modifica actividad reciente.
+- Poda de notificaciones: forzar llenado >3000 ítems y verificar archivo minimizado.
 - “Comparación de Cursos”: eje X por días; cambia entre Notas/Asistencia; zoom Y funciona; leyenda refleja filtros.
 - Campana y dashboard muestran el mismo conteo de asistencia pendiente tras marcar/desmarcar.
 - Notificaciones de tareas: creación/comentarios crean y limpian entradas en `smart-student-task-notifications`.
 
 ## 🛠️ Troubleshooting
+- Asistencia siempre en 0%: confirmar datos en `smart-student-attendance-<AÑO>` y formato de fecha (se está ampliando parser dd-mm-yyyy). Ver consola `[Asistencia][Diagnóstico]`.
+- Notificaciones no aparecen: revisar que `notification-guard.js` cargue antes que `notification-sync-service.js` en `layout.tsx`.
+- Filtros de año no persisten: inspeccionar `localStorage.getItem('admin-selected-year')`.
 - Sin datos en gráfico temporal: confirma `admin-calendar-YYYY` y datos en las claves locales; el gráfico muestra una serie demo si no hay señal para validar UI.
 - Colores: revisar `ui-colors.ts` (evitar clases Tailwind no listadas).
 - Campana: verificar listeners a `storage` y eventos personalizados.
 
-## � Historial de Versiones
-### v12 (Agosto 2025)
-- Gráfico “Comparación de Cursos” temporal por días (calendario escolar), filtros conectados, % unificado, zoom Y y selector mejorado.
-
+## 🕒 Historial de Versiones
+### v13 (Sept 2025)
+- Reparación y poda avanzada de notificaciones; filtro Año + Asignatura; KPI Secciones; normalización de cursos/secciones; scripts de saneamiento.
+### v12 (Ago 2025)
+- Gráfico temporal “Comparación de Cursos”, zoom Y, calendario escolar, selector Notas/Asistencia mejorado.
 ### v11
-- Panel “Pendientes de Calificación” con filtrado correcto por sección, etiquetas legibles (sin UUID), heurísticas de mapeo curso-sección e i18n reforzado.
-
+- Pendientes de Calificación, heurísticas curso-sección, i18n ampliado.
 ### v10
-- Asistencia unificada + notificaciones dinámicas, IA (Genkit + Gemini), exportación/importación robusta.
+- Asistencia unificada, notificaciones dinámicas, IA (Genkit + Gemini), export/import reforzada.
 
 ## 📜 Créditos y alcance
 - Autoría original: Felipe (superjf)
 - Uso interno/educativo; ajusta licencia si publicarás.
 
 ---
-Este README refleja el estado actual (v12) de la plataforma.
+Este README refleja el estado actual (v13) de la plataforma.

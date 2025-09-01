@@ -838,13 +838,29 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
   return useMemo(() => {
     const users: any[] = read('smart-student-users');
   // Si se especifica año, usar claves segmentadas por año (coherente con Gestión Usuarios)
-  const y = filters?.year;
+  const y = filters?.year; // Added year to filters
   const coursesYearKeyAdmin = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
   const coursesYearKeyUser = y ? `smart-student-courses-${y}` : 'smart-student-courses';
   const sectionsYearKeyAdmin = y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections';
   const sectionsYearKeyUser = y ? `smart-student-sections-${y}` : 'smart-student-sections';
-  const allCourses: any[] = [...read(coursesYearKeyAdmin), ...read(coursesYearKeyUser)];
-  const allSections: any[] = [...read(sectionsYearKeyAdmin), ...read(sectionsYearKeyUser)];
+  const attendanceYearKey = y ? `smart-student-attendance-${y}` : 'smart-student-attendance'; // Added attendance year key
+  // Cursos y secciones con fallback a claves legacy si el año segmentado está vacío
+  const allCourses: any[] = (() => {
+    const list = [...read(coursesYearKeyAdmin), ...read(coursesYearKeyUser)];
+    if (y && list.length === 0) {
+      const legacy = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
+      return legacy;
+    }
+    return list;
+  })();
+  const allSections: any[] = (() => {
+    const list = [...read(sectionsYearKeyAdmin), ...read(sectionsYearKeyUser)];
+    if (y && list.length === 0) {
+      const legacy = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
+      return legacy;
+    }
+    return list;
+  })();
 
     // Asignaciones y asistencia segmentadas por año (fallback a legacy si no existen por año)
     const studentAssignments: any[] = (() => {
@@ -864,12 +880,51 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       return read('smart-student-teacher-assignments');
     })();
     const attendance: any[] = (() => {
-      if (y) {
-        const yearKey = `smart-student-attendance-${y}`;
-        const list = read(yearKey);
-        if (list.length) return list;
+      // Intentar usar LocalStorageManager (maneja formatos compactos exceptions-v1/v2 y expansión a registros) 
+      try {
+        // require dinámico (evita problemas SSR)
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { LocalStorageManager } = require('@/lib/education-utils');
+        if (y) {
+          const expanded = LocalStorageManager.getAttendanceForYear(y) || [];
+          if (Array.isArray(expanded) && expanded.length) return expanded;
+          // Fallback: quizá los datos se guardaron aún en clave global sin segmentar
+          const globalLegacy = LocalStorageManager.getAttendance() || [];
+          if (Array.isArray(globalLegacy) && globalLegacy.length) {
+            return globalLegacy.filter((r:any)=> String(r?.date||'').startsWith(String(y)+'-'));
+          }
+          // Último recurso: leer manual de la clave por año y expandir si es necesario
+          const raw = localStorage.getItem(`smart-student-attendance-${y}`);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              // Si ya es array lo devolvemos tal cual
+              if (Array.isArray(parsed)) return parsed;
+              // No replicamos toda la lógica (ya cubierta en LocalStorageManager), pero dejamos rastro debug
+              console.warn('[Asistencia][AdminKPIs] Formato no expandido detectado para año', y, parsed?.fmt);
+            } catch {}
+          }
+          return [];
+        } else {
+          const expanded = LocalStorageManager.getAttendance();
+          if (Array.isArray(expanded) && expanded.length) return expanded;
+          return [];
+        }
+      } catch (e) {
+        // Fallback previo (arrays planos guardados bajo claves simples)
+        if (y) {
+          const yearKey = `smart-student-attendance-${y}`;
+          try {
+            const list = read(yearKey);
+            if (Array.isArray(list) && list.length) return list;
+          } catch {}
+        }
+        try {
+          const legacy = read('smart-student-attendance');
+          if (Array.isArray(legacy)) return legacy;
+        } catch {}
+        return [];
       }
-      return read('smart-student-attendance');
     })();
 
     const levelByCourseId: Record<string, Level | undefined> = {};
@@ -878,6 +933,24 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     const matchSemester = (ts?: number) => {
       if (!filters?.semester) return true;
       if (!ts) return true;
+      try {
+        const year = filters.year || new Date(ts).getFullYear();
+        const keyYear = `smart-student-semesters-${year}`;
+        const rawYear = localStorage.getItem(keyYear);
+        const rawGeneric = localStorage.getItem('smart-student-semesters');
+        const semCfg = rawYear ? JSON.parse(rawYear) : (rawGeneric ? JSON.parse(rawGeneric) : null);
+        const parseYmd = (s?: string): number | undefined => {
+          if (!s) return undefined; const [Y,M,D] = s.split('-').map(Number); if(!Y||!M||!D) return undefined; return new Date(Y,(M||1)-1,D||1).getTime();
+        };
+        if (semCfg) {
+          const sel = filters.semester === 'S1' ? semCfg.first : semCfg.second;
+          const f = parseYmd(sel?.start);
+            const t2 = parseYmd(sel?.end);
+          if (typeof f === 'number' && typeof t2 === 'number') {
+            return ts >= f && ts <= t2;
+          }
+        }
+      } catch {}
       const m = new Date(ts).getMonth() + 1;
       return filters.semester === 'S1' ? m >= 1 && m <= 6 : m >= 7 && m <= 12;
     };
@@ -1014,18 +1087,155 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       }
       return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
     };
+    // --- Asistencia dinámica robusta ---
+    const sectionCourseMapForAttendance: Record<string,string> = {};
+    allSections.forEach(s => {
+      const sid = String(s?.id || s?.sectionId || '');
+      const cid = String(s?.courseId || (s?.course && (s.course.id || s.course.courseId)) || '');
+      if (sid && cid) sectionCourseMapForAttendance[sid] = cid;
+    });
+
+  const presentTokens = ['present','presente','p','asistio','asistió','asistencia','ok','attended','1','true','t','si','sí','y','tarde','atraso','atrasado','late'];
+  const absentTokens  = ['absent','ausente','a','falta','0','no','false','n'];
+    const norm = (v:any):string => {
+      if (v === true) return 'true';
+      if (v === false) return 'false';
+      if (v === 1) return '1';
+      if (v === 0) return '0';
+      if (v == null) return '';
+  return String(v).trim().toLowerCase().replace(/[\.]$/,'');
+    };
+    const extractPresent = (rec:any):boolean|undefined => {
+      // booleanos directos
+      if (typeof rec.present === 'boolean') return rec.present;
+      if (typeof rec.attended === 'boolean') return rec.attended;
+      if (typeof rec.isPresent === 'boolean') return rec.isPresent;
+      if (rec.present === 1 || rec.attended === 1 || rec.isPresent === 1) return true;
+      if (rec.present === 0 || rec.attended === 0 || rec.isPresent === 0) return false;
+  const fields = ['status','attendance','state','resultado','mark','value','flag','code','estado','Estado','EstadoAsistencia'];
+      for (const f of fields) {
+        if (f in rec) {
+          const val = norm(rec[f]);
+            if (presentTokens.includes(val)) return true;
+            if (absentTokens.includes(val)) return false;
+        }
+      }
+      // textual general
+      const joined = norm(rec.status || rec.attendance || rec.state || rec.resultado || rec.mark || rec.value || rec.flag || rec.code || rec.estado || rec.descripcion);
+      if (presentTokens.includes(joined)) return true;
+      if (absentTokens.includes(joined)) return false;
+      return undefined;
+    };
+    const extendedParse = (rec:any):{courseId?:string; sectionId?:string} => {
+      let { courseId, sectionId } = parseCourseSection(rec);
+      if (!courseId) courseId = String(rec.courseID || rec.cursoId || rec.curso || rec.course_id || rec.courseid || '');
+      if (!sectionId) sectionId = String(rec.sectionID || rec.seccionId || rec.seccion || rec.section_id || rec.sectionid || '');
+      if ((!courseId || courseId === 'undefined') && sectionId) courseId = sectionCourseMapForAttendance[sectionId];
+      // Intento adicional: si viene nombre de curso en español ("1ro Básico") y no id
+      if (!courseId) {
+        const rawName = rec.Curso || rec.courseName || rec.courseLabel || rec.courseTitle || rec.nombreCurso;
+        if (rawName) {
+          const normTxt = (s:string)=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+          const target = normTxt(String(rawName));
+          const found = allCourses.find((c:any)=>{
+            const cand = normTxt(String(c.fullName||c.displayName||c.longName||c.label||c.gradeName||c.name||''));
+            return cand === target;
+          });
+          if (found?.id) courseId = String(found.id);
+        }
+      }
+      // Si la sección viene como letra en campo 'Sección' y no hay ID
+      if (!sectionId) {
+        const secRaw = rec.Seccion || rec['Sección'] || rec.sectionName || rec.sectionLabel;
+        if (secRaw) {
+          const letter = String(secRaw).trim();
+          // Buscar sección cuyo nombre coincida y curso coincida (si ya lo tenemos)
+          const foundSec = allSections.find((s:any)=>{
+            const sid = String(s.id||s.sectionId||'');
+            const label = String(s.name||s.label||'').trim();
+            const matchesLetter = label === letter || sid.endsWith('-'+letter);
+            if (!matchesLetter) return false;
+            if (courseId) {
+              const cid = String(s.courseId || (s.course && (s.course.id || s.course.courseId)) || '');
+              return cid === courseId;
+            }
+            return matchesLetter;
+          });
+          if (foundSec) {
+            sectionId = String(foundSec.id || foundSec.sectionId);
+            if (!courseId) courseId = String(foundSec.courseId || (foundSec.course && (foundSec.course.id || foundSec.course.courseId)) || '');
+          }
+        }
+      }
+      return { courseId, sectionId };
+    };
+
     let present = 0, total = 0;
-    attendance.forEach((a: any) => {
-      const t = parseWhen(a);
+    attendance.forEach((rec:any) => {
+      if (!rec) return;
+      const t = parseWhen(rec);
       if (!matchSemester(t)) return;
-      const { courseId, sectionId } = parseCourseSection(a);
+      const { courseId, sectionId } = extendedParse(rec);
       if (filters?.level && !matchLevelCourse(courseId)) return;
       if (!matchCourse(courseId)) return;
       if (!matchSection(sectionId)) return;
+
+      // 1) Registros agregados con contadores
+      if (typeof rec.presentCount === 'number' && typeof rec.totalCount === 'number' && rec.totalCount > 0) {
+        total += rec.totalCount;
+        present += Math.min(rec.presentCount, rec.totalCount);
+        return;
+      }
+      // 2) Listas explícitas de estudiantes
+      if (Array.isArray(rec.presentStudents) || Array.isArray(rec.presentStudentUsernames) || Array.isArray(rec.students)) {
+        const presentList = (rec.presentStudents || rec.presentStudentUsernames || []).map((x:any)=>String(x?.username||x).toLowerCase());
+        let totalStudents = 0;
+        if (Array.isArray(rec.students) && rec.students.length) {
+          totalStudents = rec.students.length;
+          if (presentList.length === 0) {
+            rec.students.forEach((s:any)=>{
+              const flag = extractPresent(s);
+              if (flag === true) presentList.push(String(s.username||s.id||'').toLowerCase());
+            });
+          }
+        }
+        if (!totalStudents) {
+          const absentList = (rec.absentStudents || rec.absentStudentUsernames || []).map((x:any)=>String(x?.username||x).toLowerCase());
+          totalStudents = new Set([...presentList, ...absentList]).size;
+        }
+        if (totalStudents > 0) {
+          total += totalStudents;
+            present += Math.min(presentList.length, totalStudents);
+          return;
+        }
+      }
+      // 3) Registro individual
+      const p = extractPresent(rec);
+      if (p === undefined) return;
       total += 1;
-      if (a?.status === 'present') present += 1;
+      if (p) present += 1;
     });
+    if (typeof window !== 'undefined' && !((window as any).__attDbg)) {
+      (window as any).__attDbg = true;
+      try {
+        console.debug('[Asistencia][Diagnóstico] Registros totales:', attendance.length, 'Filtrados usados:', total, 'Presentes:', present, 'Filtros:', filters);
+      } catch {}
+    }
     const attendancePct = total > 0 ? (present / total) * 100 : 0;
+    if (total === 0 && typeof window !== 'undefined') {
+      try {
+        const sample = attendance.slice(0,5).map(r=>({
+          date:r.date,
+          status:r.status||r.estado||r.Estado,
+          presentCount:r.presentCount,
+          totalCount:r.totalCount,
+          hasStudents:Array.isArray(r.students),
+          courseId:r.courseId||r.course,
+          sectionId:r.sectionId||r.section
+        }));
+        console.warn('[Asistencia][AdminKPIs] attendancePct=0 diagnóstico', { filtros: filters, registros: attendance.length, muestra: sample });
+      } catch {}
+    }
 
     // Secciones (conteo filtrado)
     let sectionsCount = 0;
@@ -1074,11 +1284,36 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
 }
 
 function parseWhen(x: any): number | undefined {
-  const candidates = [x?.timestamp, x?.createdAt, x?.updatedAt, x?.date];
+  const tryParseDdMmYyyy = (s: string): number | undefined => {
+    const m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (!m) return undefined;
+    const dd = parseInt(m[1],10), mm = parseInt(m[2],10), yy = parseInt(m[3],10);
+    if (!dd||!mm||!yy) return undefined;
+    const d = new Date(yy, mm-1, dd);
+    if (isNaN(d.getTime())) return undefined;
+    return d.getTime();
+  };
+  const candidates = [
+    x?.timestamp,
+    x?.createdAt,
+    x?.updatedAt,
+    x?.date,
+    x?.dateString,
+    x?.day,
+    x?.attendanceDate,
+    x?.fecha,
+    x?.Fecha,
+  ];
   for (const c of candidates) {
     if (!c) continue;
-    const t = typeof c === 'number' ? c : Date.parse(c);
-    if (!Number.isNaN(t)) return t;
+    if (typeof c === 'number' && !Number.isNaN(c)) return c;
+    if (typeof c === 'string') {
+      const s = c.trim();
+      const ddmmyyyy = tryParseDdMmYyyy(s);
+      if (ddmmyyyy) return ddmmyyyy;
+      const t = Date.parse(s);
+      if (!Number.isNaN(t)) return t;
+    }
   }
   return undefined;
 }
