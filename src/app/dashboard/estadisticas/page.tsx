@@ -891,8 +891,24 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
           // Fallback: quizá los datos se guardaron aún en clave global sin segmentar
           const globalLegacy = LocalStorageManager.getAttendance() || [];
           if (Array.isArray(globalLegacy) && globalLegacy.length) {
-            return globalLegacy.filter((r:any)=> String(r?.date||'').startsWith(String(y)+'-'));
+            // Filtrar por año usando parseWhen (soporta dd/mm/yyyy, yyyy-mm-dd, timestamps, etc.)
+            return globalLegacy.filter((r:any)=> {
+              const ts = parseWhen(r);
+              if (!ts) return false;
+              return new Date(ts).getFullYear() === y;
+            });
           }
+          // Nuevo fallback: estructura contenedora {"2024":[...],"2025":[...]}
+          try {
+            const rawGlobal = localStorage.getItem('smart-student-attendance');
+            if (rawGlobal) {
+              const parsed = JSON.parse(rawGlobal);
+              if (!Array.isArray(parsed) && parsed && typeof parsed === 'object') {
+                const yearArr = parsed[String(y)];
+                if (Array.isArray(yearArr) && yearArr.length) return yearArr;
+              }
+            }
+          } catch {}
           // Último recurso: leer manual de la clave por año y expandir si es necesario
           const raw = localStorage.getItem(`smart-student-attendance-${y}`);
           if (raw) {
@@ -900,6 +916,11 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
               const parsed = JSON.parse(raw);
               // Si ya es array lo devolvemos tal cual
               if (Array.isArray(parsed)) return parsed;
+              // Si es contenedor con propiedad data / records
+              if (parsed && typeof parsed === 'object') {
+                if (Array.isArray((parsed as any).data)) return (parsed as any).data;
+                if (Array.isArray((parsed as any).records)) return (parsed as any).records;
+              }
               // No replicamos toda la lógica (ya cubierta en LocalStorageManager), pero dejamos rastro debug
               console.warn('[Asistencia][AdminKPIs] Formato no expandido detectado para año', y, parsed?.fmt);
             } catch {}
@@ -908,6 +929,18 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         } else {
           const expanded = LocalStorageManager.getAttendance();
           if (Array.isArray(expanded) && expanded.length) return expanded;
+          // Fallback contenedor multi-año: concatenar todos
+          try {
+            const rawGlobal = localStorage.getItem('smart-student-attendance');
+            if (rawGlobal) {
+              const parsed = JSON.parse(rawGlobal);
+              if (!Array.isArray(parsed) && parsed && typeof parsed === 'object') {
+                const allYearArrays: any[] = [];
+                Object.values(parsed).forEach((v:any)=>{ if (Array.isArray(v)) allYearArrays.push(...v); });
+                if (allYearArrays.length) return allYearArrays;
+              }
+            }
+          } catch {}
           return [];
         }
       } catch (e) {
@@ -1205,17 +1238,29 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     // Limitar end a hoy para días transcurridos
     const today = new Date();
     const effectiveEnd = windowRange.end > today ? today : windowRange.end;
-    // Contar días hábiles transcurridos (lun-vie)
+    // --- Cálculo usando calendario admin (feriados, vacaciones) ---
+    type _VacationRange = { start?: string; end?: string };
+    type _CalendarCfg = { showWeekends?: boolean; summer?: _VacationRange; winter?: _VacationRange; holidays?: string[] };
+    const _keyOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    const _parseYmd = (ymd?: string): Date | null => { if(!ymd) return null; const [Y,M,D]=ymd.split('-').map(Number); if(!Y||!M||!D) return null; const dt=new Date(Y,(M||1)-1,D||1); return isNaN(dt.getTime())?null:dt; };
+    const _inRange = (d: Date, r?: _VacationRange): boolean => { if(!r?.start||!r?.end) return false; const a=_parseYmd(r.start); const b=_parseYmd(r.end); if(!a||!b) return false; const t=new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime(); const [min,max]=a.getTime()<=b.getTime()?[a.getTime(),b.getTime()]:[b.getTime(),a.getTime()]; return t>=min && t<=max; };
+    const _getCfg = (year:number): _CalendarCfg => { try { const raw = localStorage.getItem(`admin-calendar-${year}`); if(!raw) return {}; const parsed=JSON.parse(raw); if(parsed && typeof parsed==='object') return parsed as _CalendarCfg; } catch{} return {}; };
+    const _isInstructional = (d: Date): boolean => {
+      const cfg=_getCfg(d.getFullYear());
+      const dow=d.getDay();
+      const weekday=dow>=1 && dow<=5; // L-V solamente
+      if(!weekday) return false;
+      const holidays=Array.isArray(cfg.holidays)?cfg.holidays:[];
+      if(holidays.includes(_keyOf(d))) return false;
+      if(_inRange(d,cfg.summer)) return false;
+      if(_inRange(d,cfg.winter)) return false;
+      return true;
+    };
     for (let d = new Date(windowRange.start); d <= effectiveEnd; d.setDate(d.getDate()+1)) {
-      const dow = d.getDay();
-      if (dow === 0 || dow === 6) continue;
-      daysElapsed++;
+      if (_isInstructional(d)) daysElapsed++;
     }
-    // Calcular días hábiles totales del periodo completo (sin cortar en hoy)
     for (let d = new Date(windowRange.start); d <= windowRange.end; d.setDate(d.getDate()+1)) {
-      const dow = d.getDay();
-      if (dow === 0 || dow === 6) continue;
-      daysPeriodTotal++;
+      if (_isInstructional(d)) daysPeriodTotal++;
     }
   // Alias backward compatibility: algunos renders memorizados pueden referirse aún a daysTotal
   // Evita ReferenceError si queda alguna referencia en closures antiguos.
@@ -1279,16 +1324,126 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
 
     // Estudiantes esperados (ya calculado arriba como studentsCount) multiplicado por días hábiles transcurridos
     const expectedStudentsPerDay = studentsCount > 0 ? studentsCount : 0;
-  const expectedTotalPresence = expectedStudentsPerDay * daysElapsed;
-  const attendancePct = expectedTotalPresence > 0 ? (sumPresentAcrossDays / expectedTotalPresence) * 100 : 0;
-  const avgDaysAttendedPerStudent = studentsCount > 0 ? (sumPresentAcrossDays / studentsCount) : 0;
+    const expectedTotalPresence = expectedStudentsPerDay * daysElapsed;
+    let attendancePct = expectedTotalPresence > 0 ? (sumPresentAcrossDays / expectedTotalPresence) * 100 : 0;
+    const avgDaysAttendedPerStudent = studentsCount > 0 ? (sumPresentAcrossDays / studentsCount) : 0;
+
+    // Override ANUAL (sin filtros) solicitado: usar fórmula global
+    // % = PresentesTotalesAnuales / RegistrosTotalesAnuales * 100
+    // Aplica solo cuando NO hay filtros de nivel/curso/sección/semestre (vista global) para el año seleccionado.
+    // Override ANUAL (sin filtros), POR SEMESTRE, POR NIVEL, POR CURSO o POR SECCIÓN solicitado: usar fórmula global
+    // % = PresentesTotalesAnuales / RegistrosTotalesAnuales * 100
+    // Aplica siempre que no se haya aplicado ya el cálculo progresivo anterior
+    if (true) { // Siempre aplicar el cálculo optimizado
+      const filterYear = filters?.year; // si viene definido se usa solo ese año; si no, se abarcan todos los años con datos
+      const filterSemester = filters?.semester; // S1 o S2
+      const filterLevel = filters?.level; // basica o media
+      const filterCourseId = filters?.courseId; // ID específico del curso
+      const filterSectionId = filters?.sectionId; // ID específico de la sección
+      let totalRecords = 0;
+      let presentRecords = 0;
+      
+      // Si hay filtro de semestre, obtener rango de fechas del semestre
+      let semesterFromTs: number | undefined;
+      let semesterToTs: number | undefined;
+      
+      if (filterSemester) {
+        const year = filterYear || new Date().getFullYear();
+        try {
+          const semestersKey = `smart-student-semesters-${year}`;
+          const semestersRaw = localStorage.getItem(semestersKey) || localStorage.getItem('smart-student-semesters');
+          if (semestersRaw) {
+            const semesters = JSON.parse(semestersRaw);
+            const semesterData = semesters[filterSemester];
+            if (semesterData?.from && semesterData?.to) {
+              semesterFromTs = new Date(semesterData.from).getTime();
+              semesterToTs = new Date(semesterData.to).getTime();
+            }
+          }
+          // Fallback: usar meses estándar si no hay configuración
+          if (!semesterFromTs) {
+            if (filterSemester === 'S1') {
+              semesterFromTs = new Date(year, 0, 1).getTime(); // Enero 1
+              semesterToTs = new Date(year, 5, 30).getTime(); // Junio 30
+            } else if (filterSemester === 'S2') {
+              semesterFromTs = new Date(year, 6, 1).getTime(); // Julio 1
+              semesterToTs = new Date(year, 11, 31).getTime(); // Diciembre 31
+            }
+          }
+        } catch {}
+      }
+      
+      // Si hay filtro de nivel, obtener IDs de cursos de ese nivel
+      let levelCourseIds: Set<string> | undefined;
+      if (filterLevel) {
+        levelCourseIds = new Set();
+        allCourses.forEach((course: any) => {
+          if (course?.level === filterLevel && course?.id) {
+            levelCourseIds!.add(String(course.id));
+          }
+        });
+      }
+      
+      (attendance || []).forEach(rec => {
+        // Detectar año de la fecha ISO string directamente
+        const dateStr = rec?.date;
+        let recYear;
+        let recTimestamp;
+        
+        if (typeof dateStr === 'string') {
+          if (dateStr.includes('2024')) recYear = 2024;
+          else if (dateStr.includes('2025')) recYear = 2025;
+          else if (dateStr.includes('2023')) recYear = 2023;
+          else return; // skip si no detecta año común
+          
+          // Para filtro de semestre, también necesitamos el timestamp
+          if (filterSemester) {
+            recTimestamp = new Date(dateStr).getTime();
+            if (semesterFromTs && semesterToTs) {
+              if (recTimestamp < semesterFromTs || recTimestamp > semesterToTs) return; // fuera del rango del semestre
+            }
+          }
+        } else {
+          return; // skip si no hay fecha string
+        }
+        
+        if (filterYear && recYear !== filterYear) return; // filtrar por año específico
+        
+        // Filtrar por sección específica si está especificado (tiene prioridad máxima)
+        if (filterSectionId) {
+          const recSectionId = String(rec?.sectionId || '');
+          if (recSectionId !== filterSectionId) return; // skip si no es la sección especificada
+        }
+        // Filtrar por curso específico si está especificado y no hay filtro de sección
+        else if (filterCourseId) {
+          const recCourseId = String(rec?.courseId || '');
+          if (recCourseId !== filterCourseId) return; // skip si no es el curso especificado
+        }
+        // Filtrar por nivel si está especificado y no hay filtros de curso/sección
+        else if (filterLevel && levelCourseIds) {
+          const recCourseId = String(rec?.courseId || '');
+          if (!levelCourseIds.has(recCourseId)) return; // skip si no es del nivel especificado
+        }
+        
+        // Contar registros individuales con status
+        if (rec.status === 'present') {
+          presentRecords++;
+          totalRecords++;
+        } else if (rec.status === 'absent') {
+          totalRecords++;
+        }
+      });
+      
+      const recordsPct = totalRecords > 0 ? (presentRecords / totalRecords) * 100 : 0;
+      attendancePct = recordsPct;
+    }
     if (typeof window !== 'undefined' && !((window as any).__attDbg)) {
       (window as any).__attDbg = true;
       try {
   console.debug('[Asistencia][Diagnóstico] daysElapsed(hábiles transcurridos):', daysElapsed, 'daysPresent:', daysPresent, 'studentsCount:', studentsCount, 'sumPresentAcrossDays:', sumPresentAcrossDays, 'expectedTotalPresence:', expectedTotalPresence, 'attendancePct:', attendancePct.toFixed(2), 'filtros:', filters);
       } catch {}
     }
-    if (expectedTotalPresence === 0 && typeof window !== 'undefined') {
+  if (expectedTotalPresence === 0 && typeof window !== 'undefined') {
       try {
         const sample = attendance.slice(0,5).map(r=>({
           date:r.date,
@@ -3298,24 +3453,80 @@ export default function TeacherStatisticsPage() {
           </CardContent>
         </Card>
 
-        <Card className="select-none">
-          <CardContent className="p-4 flex items-center gap-3">
-            <div className="p-2 rounded-lg bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
-              <CheckCircle2 className="w-6 h-6" />
-            </div>
-            <div>
-              <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{`${dynamicKPIs.attendancePct.toFixed(2)}%`}</div>
-              <div className="text-[11px] tracking-wide text-muted-foreground uppercase flex flex-col leading-tight">
-                <span>{t('cardAttendanceTitle','Asistencia')}</span>
-                {typeof dynamicKPIs.attendanceDaysPeriodTotal === 'number' && (
-                  <span className="text-[10px] font-normal normal-case text-emerald-600 dark:text-emerald-300/80">
-                    {dynamicKPIs.attendanceDaysPeriodTotal} días periodo
-                  </span>
-                )}
+        {(adminSection === 'all' && subjectFilter === 'all') || semester !== 'all' || selectedLevel !== 'all' || adminCourse !== 'all' || adminSection !== 'all' ? (
+          <Card className="select-none" title={
+            (() => {
+              let courseName = '';
+              let sectionName = '';
+              
+              if (adminSection !== 'all') {
+                // Hay filtro de sección específica
+                try {
+                  const read = (key: string): any[] => { 
+                    try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } 
+                  };
+                  const sections = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
+                  const section = sections.find((s: any) => String(s?.id) === adminSection);
+                  sectionName = section?.name || section?.fullName || section?.displayName || `Sección ${adminSection}`;
+                } catch {
+                  sectionName = `Sección ${adminSection}`;
+                }
+              } else if (adminCourse !== 'all') {
+                // Hay filtro de curso específico
+                try {
+                  const read = (key: string): any[] => { 
+                    try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } 
+                  };
+                  const courses = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
+                  const course = courses.find((c: any) => String(c?.id) === adminCourse);
+                  courseName = course?.name || course?.fullName || course?.displayName || `Curso ${adminCourse}`;
+                } catch {
+                  courseName = `Curso ${adminCourse}`;
+                }
+              }
+              
+              const levelText = selectedLevel === 'basica' ? 'Básica' : selectedLevel === 'media' ? 'Media' : '';
+              const semesterText = semester !== 'all' ? semester : '';
+              
+              if (adminSection !== 'all') {
+                // Hay filtro de sección específica
+                if (semesterText) return `Asistencia ${semesterText} - ${sectionName} (días lectivos del semestre)`;
+                return `Asistencia anual - ${sectionName} (días lectivos del calendario)`;
+              } else if (adminCourse !== 'all') {
+                // Hay filtro de curso específico
+                if (semesterText) return `Asistencia ${semesterText} - ${courseName} (días lectivos del semestre)`;
+                return `Asistencia anual - ${courseName} (días lectivos del calendario)`;
+              } else if (selectedLevel !== 'all') {
+                // Hay filtro de nivel pero no curso
+                if (semesterText) return `Asistencia ${semesterText} nivel ${levelText} (días lectivos del semestre)`;
+                return `Asistencia anual nivel ${levelText} (días lectivos del calendario)`;
+              } else if (semesterText) {
+                // Solo hay filtro de semestre
+                return `Asistencia ${semesterText} (todos los estudiantes, días lectivos del semestre)`;
+              } else {
+                // Sin filtros específicos
+                return "Asistencia anual general (todos los estudiantes, días lectivos del calendario)";
+              }
+            })()
+          }>
+            <CardContent className="p-4 flex items-center gap-3">
+              <div className="p-2 rounded-lg bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
+                <CheckCircle2 className="w-6 h-6" />
               </div>
-            </div>
-          </CardContent>
-        </Card>
+              <div>
+                <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{`${dynamicKPIs.attendancePct.toFixed(2)}%`}</div>
+                <div className="text-[11px] tracking-wide text-muted-foreground uppercase flex flex-col leading-tight">
+                  <span>{t('cardAttendanceTitle','Asistencia')}</span>
+                  {typeof dynamicKPIs.attendanceDaysPeriodTotal === 'number' && (
+                    <span className="text-[10px] font-normal normal-case text-emerald-600 dark:text-emerald-300/80">
+                      {dynamicKPIs.attendanceDaysPeriodTotal} días lectivos año
+                    </span>
+                  )}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
       </div>
 
   {/* Filtros generales (oculto completo para admin salvo período que ya está arriba) */}
