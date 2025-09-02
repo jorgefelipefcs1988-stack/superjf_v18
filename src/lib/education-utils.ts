@@ -940,6 +940,45 @@ export class LocalStorageManager {
   static getTestGradesForYear(year: number): any[] {
     try {
       const key = this.keyWithYear(this.KEYS.TEST_GRADES, year);
+      // 0) Verificar formato shardeado v1 (meta + shards)
+      try {
+        const metaRaw = localStorage.getItem(key + '__meta') ?? sessionStorage.getItem(key + '__meta');
+        if (metaRaw) {
+          const meta = JSON.parse(metaRaw);
+          if (meta?.fmt === 'test-grades-sharded-v1' && Number.isFinite(meta.shards)) {
+            const shards: any[] = [];
+            for (let s = 0; s < meta.shards; s++) {
+              const shardKey = key + `__shard_${s}`;
+              const shardRaw = this.getLargeItem(shardKey) ?? localStorage.getItem(shardKey) ?? sessionStorage.getItem(shardKey);
+              if (!shardRaw) continue;
+              try {
+                const parsedShard = JSON.parse(shardRaw);
+                if (parsedShard?.fmt === 'test-grades-compact-v2' && Array.isArray(parsedShard.tests)) {
+                  // Reutilizar lógica de compact v2 parcial
+                  const tests: any[] = parsedShard.tests;
+                  const students: any[] = parsedShard.students || [];
+                  const rows: Array<any[]> = parsedShard.rows || [];
+                  for (const row of rows) {
+                    const [ti, si, score, gradedAt] = row;
+                    const tMeta = tests[ti] || [];
+                    shards.push({
+                      id: `${tMeta[0]}-${students[si]}`,
+                      testId: tMeta[0],
+                      studentId: students[si],
+                      score,
+                      courseId: tMeta[1],
+                      sectionId: tMeta[2] || null,
+                      subjectId: tMeta[3] || null,
+                      gradedAt: gradedAt || tMeta[4] || Date.now(),
+                    });
+                  }
+                }
+              } catch {}
+            }
+            if (shards.length) return shards;
+          }
+        }
+      } catch {}
       const raw = this.getLargeItem(key);
       if (raw) {
         try {
@@ -1045,8 +1084,36 @@ export class LocalStorageManager {
           attemptStore(rawV2, options?.preferSession);
           return;
         } catch (e3) {
-          // Último recurso: lanzar error original
-          throw e1;
+          // 4) Fallback final: sharding en múltiples claves pequeñas
+          try {
+            // Limpieza previa
+            try { Object.keys(localStorage).forEach(k => { if (k.startsWith(key + '__shard_') || k === key + '__meta') localStorage.removeItem(k); }); } catch {}
+            try { Object.keys(sessionStorage).forEach(k => { if (k.startsWith(key + '__shard_') || k === key + '__meta') sessionStorage.removeItem(k); }); } catch {}
+            const shardSize = 1500; // elementos por shard
+            const shardCount = Math.ceil(arr.length / shardSize) || 1;
+            const meta = { fmt: 'test-grades-sharded-v1', shards: shardCount, total: arr.length };
+            try { (options?.preferSession ? sessionStorage : localStorage).setItem(key + '__meta', JSON.stringify(meta)); } catch {}
+            for (let s = 0; s < shardCount; s++) {
+              const slice = arr.slice(s * shardSize, (s + 1) * shardSize);
+              const testMap = new Map<string, number>(); const tests: any[] = [];
+              const studentMap = new Map<string, number>(); const students: string[] = [];
+              const rows: any[] = [];
+              for (const g of slice) {
+                const tKey = String(g.testId ?? '');
+                let ti = testMap.get(tKey); if (ti == null) { ti = tests.length; testMap.set(tKey, ti); tests.push([tKey, g.courseId ?? '', g.sectionId ?? '', g.subjectId ?? '', g.gradedAt ?? Date.now()]); }
+                const sKey = String(g.studentId ?? '');
+                let si = studentMap.get(sKey); if (si == null) { si = students.length; studentMap.set(sKey, si); students.push(sKey); }
+                rows.push([ti, si, typeof g.score === 'number' ? Number(g.score) : (Number(g.score)||0), g.gradedAt ?? Date.now()]);
+              }
+              const shardObj = { fmt: 'test-grades-compact-v2', tests, students, rows };
+              const shardRaw = JSON.stringify(shardObj);
+              const shardKey = key + `__shard_${s}`;
+              if (options?.preferSession) this.setLargeItemPreferSession(shardKey, shardRaw); else this.setLargeItem(shardKey, shardRaw);
+            }
+            return; // éxito con shards
+          } catch {
+            throw e1; // re-lanzar error original si sharding falla
+          }
         }
       }
     }

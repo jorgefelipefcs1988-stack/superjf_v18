@@ -62,10 +62,42 @@ export default function Configuration() {
     try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return (v ?? fallback) as T; } catch { return fallback; }
   };
   const computeAttendanceSummary = (attendance: any[], year: number) => {
-    // Simplificación: contar present=true
-    let total = 0, present = 0; const students = new Set<string>();
-    attendance.filter(r => String(r.year) === String(year)).forEach(r => { total++; if (r.present) present++; if (r.studentId) students.add(String(r.studentId)); });
-    return { days: 0, studentsCount: students.size, total, present, percent: total ? (present/total)*100 : 0 };
+    // Calcular días hábiles (lunes-viernes) con registros y total de estudiantes únicos.
+    // attendance esperada: { studentId, date|day|timestamp, present, year }
+    const byDay = new Map<string, { present: number; total: number; students: Set<string> }>();
+    const studentsAll = new Set<string>();
+    const normYear = String(year);
+    for (const r of attendance) {
+      if (String(r.year) !== normYear) continue;
+      const sid = String(r.studentId || r.sid || '').trim();
+      if (!sid) continue;
+      const tsRaw = r.timestamp || r.ts || r.date || r.day || r.fecha;
+      let ts: number | null = null;
+      if (typeof tsRaw === 'number') ts = tsRaw; else if (typeof tsRaw === 'string') {
+        const n = Number(tsRaw); if (isFinite(n) && n > 10000000000) ts = n; else {
+          const d = new Date(tsRaw); if (isFinite(d.getTime())) ts = d.getTime();
+        }
+      }
+      if (!ts) continue;
+      const d = new Date(ts);
+      if (d.getFullYear() !== Number(year)) continue;
+      const dow = d.getDay(); // 0=Domingo 6=Sabado
+      if (dow === 0 || dow === 6) continue; // excluir fines de semana
+      const dayKey = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+      let entry = byDay.get(dayKey);
+      if (!entry) { entry = { present: 0, total: 0, students: new Set() }; byDay.set(dayKey, entry); }
+      if (!entry.students.has(sid)) { entry.total++; entry.students.add(sid); }
+      if (r.present || r.asistencia === true || r.presente === true) {
+        entry.present++;
+      }
+      studentsAll.add(sid);
+    }
+    const days = byDay.size;
+    let present = 0, total = 0;
+    for (const e of byDay.values()) { present += e.present; total += e.total; }
+    const studentsCount = studentsAll.size;
+    const percent = total ? (present / total) * 100 : 0;
+    return { days, studentsCount, total, present, percent };
   };
   const inferYearFromRows = (rows: any[]): number | null => {
     for (const r of rows) { const y = Number(r?.year || r?.Year || r?.YEAR); if (y > 2000 && y < 3000) return y; }
@@ -312,8 +344,8 @@ export default function Configuration() {
   }
 
   if (!gradesImportCancelRef.current) {
-    // Guardar resultados
-    LocalStorageManager.setTestGradesForYear(year, updatedGrades, { preferSession: true });
+    // Guardar resultados - USAR LOCALSTORAGE PERMANENTE PARA PERSISTIR ENTRE SESIONES
+    LocalStorageManager.setTestGradesForYear(year, updatedGrades, { preferSession: false });
     try { const key = LocalStorageManager.keyForTestGrades(year); window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(updatedGrades) })); } catch {}
   }
   const elapsed = (performance.now() - startTime).toFixed(0);

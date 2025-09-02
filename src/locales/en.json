@@ -1424,6 +1424,9 @@
     "downloadAssignments": "Download Assignments",
     "uploadAttendance": "Upload Attendance",
     "deleteAttendance": "Delete Attendance",
+    "confirmDeleteAttendanceTitle": "Confirm Attendance Deletion",
+    "confirmDeleteAttendanceDesc": "The attendance for the selected year will be deleted. This action cannot be undone.",
+    "attendanceDeleted": "Attendance deleted for the selected year",
     "configSecurityToolsTitle": "Security Tools",
     "configRegeneratePasswordsTitle": "Regenerate Passwords",
     "configRegeneratePasswordsDesc": "Generate new passwords for all system users",
@@ -1633,5 +1636,7 @@
     "attendanceSummaryStudents": "Students",
     "attendanceSummaryPercent": "Attendance %"
     , "configResetWarningGrades": "Grades (all records)",
-    "configResetWarningAttendance": "Full attendance data"
+    "configResetWarningAttendance": "Full attendance data",
+    "removeFiltersToSeeApproved": "Remove all filters to see approved students",
+    "removeFiltersToSeeFailures": "Remove all filters to see failed students"
 }

@@ -1391,6 +1391,9 @@
     "downloadAssignments": "Descargar Asignaciones",
     "uploadAttendance": "Subir Asistencia",
     "deleteAttendance": "Borrar Asistencia",
+    "confirmDeleteAttendanceTitle": "Confirmar Eliminación de Asistencia",
+    "confirmDeleteAttendanceDesc": "Se eliminará la asistencia del año seleccionado. Esta acción no se puede deshacer.",
+    "attendanceDeleted": "Asistencia eliminada del año seleccionado",
     "configSecurityToolsTitle": "Herramientas de Seguridad",
     "configRegeneratePasswordsTitle": "Regenerar Contraseñas",
     "configRegeneratePasswordsDesc": "Genera nuevas contraseñas para todos los usuarios del sistema",
@@ -1598,6 +1601,8 @@
     "attendanceSummaryYear": "Año",
     "attendanceSummaryDays": "Días",
     "attendanceSummaryStudents": "Estudiantes",
+    "removeFiltersToSeeApproved": "Quita todos los filtros para ver estudiantes aprobados",
+    "removeFiltersToSeeFailures": "Quita todos los filtros para ver estudiantes reprobados",
     "attendanceSummaryPercent": "% Asistencia"
     , "configResetWarningGrades": "Calificaciones (todas las notas)",
     "configResetWarningAttendance": "Asistencia completa"
