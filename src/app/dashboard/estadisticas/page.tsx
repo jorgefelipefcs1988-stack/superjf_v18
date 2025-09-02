@@ -821,7 +821,7 @@ function getTimeWindow(period: Period): TimeWindow {
 }
 
 // KPIs agregados para ADMIN: Estudiantes, Cursos, Profesores, Asistencia
-function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: string; semester?: Exclude<Semester, 'all'>; year?: number }) {
+function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: string; semester?: Exclude<Semester, 'all'>; year?: number; period?: Period }) {
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const onStorage = () => setTick(t => t + 1);
@@ -1384,6 +1384,21 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         });
       }
       
+      // Si hay filtro de período, obtener rango de fechas del período
+      let periodFromTs: number | undefined;
+      let periodToTs: number | undefined;
+      
+      if (filters?.period) {
+        if (filters.period !== 'all') {
+          const periodWindow = getTimeWindow(filters.period);
+          if (periodWindow.from) {
+            periodFromTs = periodWindow.from;
+            periodToTs = Date.now(); // hasta ahora
+          }
+        }
+        // Si period === 'all', no aplicamos filtro de tiempo adicional (ya cubierto por semestre/año)
+      }
+      
       (attendance || []).forEach(rec => {
         // Detectar año de la fecha ISO string directamente
         const dateStr = rec?.date;
@@ -1401,6 +1416,14 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
             recTimestamp = new Date(dateStr).getTime();
             if (semesterFromTs && semesterToTs) {
               if (recTimestamp < semesterFromTs || recTimestamp > semesterToTs) return; // fuera del rango del semestre
+            }
+          }
+          
+          // Para filtro de período, también necesitamos el timestamp
+          if (filters?.period && filters.period !== 'all') {
+            if (!recTimestamp) recTimestamp = new Date(dateStr).getTime();
+            if (periodFromTs && periodToTs) {
+              if (recTimestamp < periodFromTs || recTimestamp > periodToTs) return; // fuera del rango del período
             }
           }
         } else {
@@ -2462,6 +2485,7 @@ export default function TeacherStatisticsPage() {
     sectionId: adminSection !== 'all' ? adminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
     semester: semester !== 'all' ? semester : undefined,
     year: selectedYear,
+    period: period,
   });
 
   // Insights dinámicos basados en los KPIs y filtros actuales
@@ -3453,7 +3477,7 @@ export default function TeacherStatisticsPage() {
           </CardContent>
         </Card>
 
-        {(adminSection === 'all' && subjectFilter === 'all') || semester !== 'all' || selectedLevel !== 'all' || adminCourse !== 'all' || adminSection !== 'all' ? (
+        {(adminSection === 'all' && subjectFilter === 'all') || semester !== 'all' || selectedLevel !== 'all' || adminCourse !== 'all' || adminSection !== 'all' || period ? (
           <Card className="select-none" title={
             (() => {
               let courseName = '';
@@ -3487,24 +3511,32 @@ export default function TeacherStatisticsPage() {
               
               const levelText = selectedLevel === 'basica' ? 'Básica' : selectedLevel === 'media' ? 'Media' : '';
               const semesterText = semester !== 'all' ? semester : '';
+              const periodText = period === '7d' ? 'últimos 7 días' : period === '30d' ? 'últimos 30 días' : period === '90d' ? 'últimos 90 días' : period === 'all' ? 'período completo' : '';
               
               if (adminSection !== 'all') {
                 // Hay filtro de sección específica
+                if (period !== 'all' && periodText) return `Asistencia ${sectionName} - ${periodText} (días lectivos)`;
                 if (semesterText) return `Asistencia ${semesterText} - ${sectionName} (días lectivos del semestre)`;
                 return `Asistencia anual - ${sectionName} (días lectivos del calendario)`;
               } else if (adminCourse !== 'all') {
                 // Hay filtro de curso específico
+                if (period !== 'all' && periodText) return `Asistencia ${courseName} - ${periodText} (días lectivos)`;
                 if (semesterText) return `Asistencia ${semesterText} - ${courseName} (días lectivos del semestre)`;
                 return `Asistencia anual - ${courseName} (días lectivos del calendario)`;
               } else if (selectedLevel !== 'all') {
                 // Hay filtro de nivel pero no curso
+                if (period !== 'all' && periodText) return `Asistencia nivel ${levelText} - ${periodText} (días lectivos)`;
                 if (semesterText) return `Asistencia ${semesterText} nivel ${levelText} (días lectivos del semestre)`;
                 return `Asistencia anual nivel ${levelText} (días lectivos del calendario)`;
               } else if (semesterText) {
                 // Solo hay filtro de semestre
+                if (period !== 'all' && periodText) return `Asistencia ${semesterText} - ${periodText} (días lectivos)`;
                 return `Asistencia ${semesterText} (todos los estudiantes, días lectivos del semestre)`;
+              } else if (period !== 'all' && periodText) {
+                // Solo hay filtro de período
+                return `Asistencia general - ${periodText} (días lectivos del calendario)`;
               } else {
-                // Sin filtros específicos
+                // Sin filtros específicos o período "Todo"
                 return "Asistencia anual general (todos los estudiantes, días lectivos del calendario)";
               }
             })()
@@ -3604,7 +3636,7 @@ export default function TeacherStatisticsPage() {
   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4" data-section>
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvedStudents', 'Estudiantes aprobados')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvedStudents', 'Estudiantes Aprobados')}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="text-5xl font-extrabold text-emerald-400">{(user?.role === 'admin' ? studentAgg.approvedCount : (stats.approvedCount ?? 0))}</div>
@@ -3616,7 +3648,7 @@ export default function TeacherStatisticsPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('failedStudents', 'Estudiantes reprobados')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('failedStudents', 'Estudiantes Reprobados')}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="text-5xl font-extrabold text-blue-400">{(user?.role === 'admin' ? studentAgg.failedCount : (stats.failedCount ?? 0))}</div>
@@ -3628,7 +3660,7 @@ export default function TeacherStatisticsPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('avgAllStudents', 'Promedio de todos los estudiantes')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('avgAllStudents', 'Promedio Todos Estudiantes')}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="text-5xl font-extrabold text-blue-300">
@@ -3644,7 +3676,7 @@ export default function TeacherStatisticsPage() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">{t('topStudentAvg', 'Promedio de estudiante destacado')}</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{t('topStudentAvg', 'Promedio Estudiantes Destacados')}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="text-5xl font-extrabold text-fuchsia-300">

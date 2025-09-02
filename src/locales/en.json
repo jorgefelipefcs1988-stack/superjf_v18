@@ -1627,5 +1627,11 @@
     "configUploadAttendanceShort": "Upload Excel",
     "configDownloadStudentsTemplate": "Download Students"
     , "configAttendanceTitle": "Attendance %",
-    "configAttendanceRecords": "present / total"
+    "configAttendanceRecords": "present / total",
+    "attendanceSummaryYear": "Year",
+    "attendanceSummaryDays": "Days",
+    "attendanceSummaryStudents": "Students",
+    "attendanceSummaryPercent": "Attendance %"
+    , "configResetWarningGrades": "Grades (all records)",
+    "configResetWarningAttendance": "Full attendance data"
 }

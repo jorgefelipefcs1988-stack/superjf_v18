@@ -942,7 +942,48 @@ export class LocalStorageManager {
       const key = this.keyWithYear(this.KEYS.TEST_GRADES, year);
       const raw = this.getLargeItem(key);
       if (raw) {
-        try { const arr = JSON.parse(raw); return Array.isArray(arr) ? arr : []; } catch { return []; }
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed;
+          // Compact v1: { fmt: 'test-grades-compact-v1', fields, rows }
+          if (parsed && parsed.fmt === 'test-grades-compact-v1' && Array.isArray(parsed.fields) && Array.isArray(parsed.rows)) {
+            const idx: Record<string, number> = {};
+            (parsed.fields as string[]).forEach((f: string, i: number) => { idx[f] = i; });
+            return (parsed.rows as any[]).map(r => ({
+              id: r[idx.id],
+              testId: r[idx.testId],
+              studentId: r[idx.studentId],
+              score: r[idx.score],
+              courseId: r[idx.courseId],
+              sectionId: r[idx.sectionId] || null,
+              subjectId: r[idx.subjectId] || null,
+              gradedAt: r[idx.gradedAt],
+            }));
+          }
+          // Compact v2: { fmt:'test-grades-compact-v2', tests:[], students:[], subjects:[], rows:[[ti,si,suI,score,gradedAt?]] }
+          if (parsed && parsed.fmt === 'test-grades-compact-v2' && Array.isArray(parsed.tests) && Array.isArray(parsed.students) && Array.isArray(parsed.rows)) {
+            const tests: any[] = parsed.tests; // each test entry could be [testId, courseId, sectionId, subjectId, gradedAtBase?]
+            const students: any[] = parsed.students; // studentId list
+            const rows: Array<any[]> = parsed.rows;
+            const out: any[] = [];
+            for (const row of rows) {
+              const [ti, si, score, gradedAt, subjIdx] = row; // legacy simple layout
+              const tMeta = tests[ti] || [];
+              out.push({
+                id: `${tMeta[0]}-${students[si]}`,
+                testId: tMeta[0],
+                studentId: students[si],
+                score,
+                courseId: tMeta[1],
+                sectionId: tMeta[2] || null,
+                subjectId: (typeof subjIdx === 'number' && parsed.subjects?.[subjIdx]) || tMeta[3] || null,
+                gradedAt: gradedAt || tMeta[4] || Date.now(),
+              });
+            }
+            return out;
+          }
+          return [];
+        } catch { return []; }
       }
       // Fallback: legacy global key
       try {
@@ -955,9 +996,60 @@ export class LocalStorageManager {
 
   static setTestGradesForYear(year: number, grades: any[], options?: { preferSession?: boolean }) {
     const key = this.keyWithYear(this.KEYS.TEST_GRADES, year);
-    const value = JSON.stringify(Array.isArray(grades) ? grades : []);
-    if (options?.preferSession) this.setLargeItemPreferSession(key, value);
-    else this.setLargeItem(key, value);
+    const arr = Array.isArray(grades) ? grades : [];
+    const attemptStore = (val: string, preferSession?: boolean) => {
+      if (preferSession) this.setLargeItemPreferSession(key, val); else this.setLargeItem(key, val);
+    };
+    // 1) Intento directo (array completo)
+    const rawFull = JSON.stringify(arr);
+    try {
+      attemptStore(rawFull, options?.preferSession);
+      return;
+    } catch (e1) {
+      // 2) Formato compacto v1 (fields/rows)
+      try {
+        const fields = ['id','testId','studentId','score','courseId','sectionId','subjectId','gradedAt'];
+        const rows = arr.map(g => [
+          g.id ?? `${g.testId}-${g.studentId}`,
+          g.testId ?? '',
+          g.studentId ?? '',
+            typeof g.score === 'number' ? Number(g.score) : (Number(g.score) || 0),
+          g.courseId ?? '',
+          g.sectionId ?? '',
+          g.subjectId ?? '',
+          g.gradedAt ?? Date.now()
+        ]);
+        const compactV1 = { fmt: 'test-grades-compact-v1', fields, rows };
+        const rawV1 = JSON.stringify(compactV1);
+        attemptStore(rawV1, options?.preferSession);
+        return;
+      } catch (e2) {
+        // 3) Formato súper compacto v2 con diccionarios de tests y students
+        try {
+          const testMap = new Map<string, number>();
+          const tests: any[] = [];
+          const studentMap = new Map<string, number>();
+          const students: string[] = [];
+          const rows: any[] = [];
+          for (const g of arr) {
+            const tKey = String(g.testId ?? '');
+            let ti = testMap.get(tKey);
+            if (ti == null) { ti = tests.length; testMap.set(tKey, ti); tests.push([tKey, g.courseId ?? '', g.sectionId ?? '', g.subjectId ?? '', g.gradedAt ?? Date.now()]); }
+            const sKey = String(g.studentId ?? '');
+            let si = studentMap.get(sKey);
+            if (si == null) { si = students.length; studentMap.set(sKey, si); students.push(sKey); }
+            rows.push([ti, si, typeof g.score === 'number' ? Number(g.score) : (Number(g.score) || 0), g.gradedAt ?? Date.now()]);
+          }
+          const compactV2 = { fmt: 'test-grades-compact-v2', tests, students, rows };
+          const rawV2 = JSON.stringify(compactV2);
+          attemptStore(rawV2, options?.preferSession);
+          return;
+        } catch (e3) {
+          // Último recurso: lanzar error original
+          throw e1;
+        }
+      }
+    }
   }
 
   static clearTestGradesForYear(year: number) {

@@ -697,10 +697,10 @@
     "course": "Curso",
     "level": "Nivel",
     "section": "Sección",
-    "approvedStudents": "Estudiantes aprobados",
-    "failedStudents": "Estudiantes reprobados",
-    "avgAllStudents": "Promedio de todos los estudiantes",
-    "topStudentAvg": "Promedio de estudiante destacado",
+    "approvedStudents": "Estudiantes Aprobados",
+    "failedStudents": "Estudiantes Reprobados",
+    "avgAllStudents": "Promedio Todos Estudiantes",
+    "topStudentAvg": "Promedio Estudiantes Destacados",
     "courseComparison": "Comparación de Cursos",
     "statisticsExportPrefix": "estadisticas",
     "all": "Todos",
@@ -1594,5 +1594,11 @@
     "configUploadAttendanceShort": "Subir Excel",
     "configDownloadStudentsTemplate": "Descargar Estudiantes"
     , "configAttendanceTitle": "Asistencia %",
-    "configAttendanceRecords": "presentes / total"
+    "configAttendanceRecords": "presentes / total",
+    "attendanceSummaryYear": "Año",
+    "attendanceSummaryDays": "Días",
+    "attendanceSummaryStudents": "Estudiantes",
+    "attendanceSummaryPercent": "% Asistencia"
+    , "configResetWarningGrades": "Calificaciones (todas las notas)",
+    "configResetWarningAttendance": "Asistencia completa"
 }
