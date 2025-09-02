@@ -1066,10 +1066,11 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         if (filters?.courseId && cid !== String(filters.courseId)) return;
         if (filters?.level && !matchLevelCourse(cid)) return;
         if (allowedCourseIds.size && !allowedCourseIds.has(cid)) return;
-        if (filters?.semester) {
-          const when = parseWhen(ta);
-          if (!matchSemester(when)) return;
-        }
+  // Nota: Las asignaciones de profesores se consideran válidas para todo el año.
+  // Antes se filtraban por semestre usando la fecha de creación, lo que causaba
+  // que al seleccionar 1er semestre (S1) desapareciera el total si las
+  // asignaciones fueron creadas en S2. Se elimina el filtro temporal para
+  // contar siempre a los profesores asignados dentro del año/filtros de curso.
         matchedTeachers.add(teacherKey);
       });
       teachersCount = matchedTeachers.size;
@@ -1170,59 +1171,124 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       return { courseId, sectionId };
     };
 
-    let present = 0, total = 0;
+    // --- Cálculo de asistencia (normalizado por días hábiles transcurridos del semestre/año) ---
+  let daysPresent = 0; // días con al menos un presente (para posible uso futuro)
+  let daysElapsed = 0;   // días hábiles transcurridos (para porcentaje)
+  let daysPeriodTotal = 0; // días hábiles totales del periodo completo
+
+    // Determinar ventana (semestre si se filtró, sino año completo)
+    const yearRef = filters?.year || new Date().getFullYear();
+    const resolveWindow = (): { start: Date; end: Date } => {
+      const today = new Date();
+      if (filters?.semester) {
+        try {
+          const rawYear = localStorage.getItem(`smart-student-semesters-${yearRef}`);
+          const rawGeneric = localStorage.getItem('smart-student-semesters');
+          const cfg = rawYear ? JSON.parse(rawYear) : (rawGeneric ? JSON.parse(rawGeneric) : null);
+          const parseYmd = (s?:string): Date | null => { if(!s) return null; const [Y,M,D]=s.split('-').map(Number); if(!Y||!M||!D) return null; const d=new Date(Y,(M||1)-1,D||1); return isNaN(d.getTime())?null:d; };
+          const node = filters.semester === 'S1' ? cfg?.first : cfg?.second;
+          const fallbackStart = filters.semester === 'S1' ? new Date(yearRef,0,1) : new Date(yearRef,6,1);
+            const fallbackEnd = filters.semester === 'S1' ? new Date(yearRef,5,30) : new Date(yearRef,11,31);
+          const start = parseYmd(node?.start) || fallbackStart;
+          const end = parseYmd(node?.end) || fallbackEnd;
+          return { start, end: end < start ? fallbackEnd : end };
+        } catch {
+          return filters.semester === 'S1'
+            ? { start: new Date(yearRef,0,1), end: new Date(yearRef,5,30) }
+            : { start: new Date(yearRef,6,1), end: new Date(yearRef,11,31) };
+        }
+      }
+      // Año completo si no hay semestre
+      return { start: new Date(yearRef,0,1), end: new Date(yearRef,11,31) };
+    };
+    const windowRange = resolveWindow();
+    // Limitar end a hoy para días transcurridos
+    const today = new Date();
+    const effectiveEnd = windowRange.end > today ? today : windowRange.end;
+    // Contar días hábiles transcurridos (lun-vie)
+    for (let d = new Date(windowRange.start); d <= effectiveEnd; d.setDate(d.getDate()+1)) {
+      const dow = d.getDay();
+      if (dow === 0 || dow === 6) continue;
+      daysElapsed++;
+    }
+    // Calcular días hábiles totales del periodo completo (sin cortar en hoy)
+    for (let d = new Date(windowRange.start); d <= windowRange.end; d.setDate(d.getDate()+1)) {
+      const dow = d.getDay();
+      if (dow === 0 || dow === 6) continue;
+      daysPeriodTotal++;
+    }
+  // Alias backward compatibility: algunos renders memorizados pueden referirse aún a daysTotal
+  // Evita ReferenceError si queda alguna referencia en closures antiguos.
+  // @ts-ignore
+  const daysTotal = daysElapsed;
+
+    interface DayStat { presentIds: Set<string>; aggregateMax: number; }
+    const dayStats: Record<string, DayStat> = {};
+    const getDayStat = (t:number): DayStat => {
+      const dayKey = new Date(t).toISOString().slice(0,10);
+      if (!dayStats[dayKey]) dayStats[dayKey] = { presentIds: new Set<string>(), aggregateMax: 0 };
+      return dayStats[dayKey];
+    };
+
+    // Recorrer registros aplicando filtros y semestre
     attendance.forEach((rec:any) => {
       if (!rec) return;
       const t = parseWhen(rec);
-      if (!matchSemester(t)) return;
+      if (!t) return;
+      if (t < windowRange.start.getTime() || t > windowRange.end.getTime()) return; // fuera del rango
+      if (filters?.semester && !matchSemester(t)) return;
       const { courseId, sectionId } = extendedParse(rec);
       if (filters?.level && !matchLevelCourse(courseId)) return;
       if (!matchCourse(courseId)) return;
       if (!matchSection(sectionId)) return;
+      const ds = getDayStat(t);
 
-      // 1) Registros agregados con contadores
+      // Caso 1: registro agregado (sin lista individual)
       if (typeof rec.presentCount === 'number' && typeof rec.totalCount === 'number' && rec.totalCount > 0) {
-        total += rec.totalCount;
-        present += Math.min(rec.presentCount, rec.totalCount);
+        ds.aggregateMax = Math.max(ds.aggregateMax, Math.min(rec.presentCount, rec.totalCount));
         return;
       }
-      // 2) Listas explícitas de estudiantes
+      // Caso 2: listas de estudiantes
       if (Array.isArray(rec.presentStudents) || Array.isArray(rec.presentStudentUsernames) || Array.isArray(rec.students)) {
-        const presentList = (rec.presentStudents || rec.presentStudentUsernames || []).map((x:any)=>String(x?.username||x).toLowerCase());
-        let totalStudents = 0;
+        const explicitPresent = new Set<string>((rec.presentStudents || rec.presentStudentUsernames || []).map((x:any)=>String(x?.username||x).toLowerCase()));
         if (Array.isArray(rec.students) && rec.students.length) {
-          totalStudents = rec.students.length;
-          if (presentList.length === 0) {
-            rec.students.forEach((s:any)=>{
-              const flag = extractPresent(s);
-              if (flag === true) presentList.push(String(s.username||s.id||'').toLowerCase());
-            });
-          }
+          rec.students.forEach((s:any)=>{
+            const flag = extractPresent(s);
+            if (flag === true) explicitPresent.add(String(s.username||s.id||'').toLowerCase());
+          });
         }
-        if (!totalStudents) {
-          const absentList = (rec.absentStudents || rec.absentStudentUsernames || []).map((x:any)=>String(x?.username||x).toLowerCase());
-          totalStudents = new Set([...presentList, ...absentList]).size;
-        }
-        if (totalStudents > 0) {
-          total += totalStudents;
-            present += Math.min(presentList.length, totalStudents);
-          return;
-        }
+        explicitPresent.forEach(id => ds.presentIds.add(id));
+        return;
       }
-      // 3) Registro individual
+      // Caso 3: registro individual
       const p = extractPresent(rec);
-      if (p === undefined) return;
-      total += 1;
-      if (p) present += 1;
+      if (p === true) {
+        const sid = String(rec.studentUsername || rec.studentId || rec.username || rec.user || '').toLowerCase();
+        if (sid) ds.presentIds.add(sid);
+      }
     });
+
+    // Calcular presentes acumulados únicos por día (max entre individuales y agregado)
+    let sumPresentAcrossDays = 0;
+    Object.keys(dayStats).forEach(dayKey => {
+      const st = dayStats[dayKey];
+      const count = Math.max(st.presentIds.size, st.aggregateMax);
+      if (count > 0) daysPresent++;
+      sumPresentAcrossDays += count;
+    });
+
+    // Estudiantes esperados (ya calculado arriba como studentsCount) multiplicado por días hábiles transcurridos
+    const expectedStudentsPerDay = studentsCount > 0 ? studentsCount : 0;
+  const expectedTotalPresence = expectedStudentsPerDay * daysElapsed;
+  const attendancePct = expectedTotalPresence > 0 ? (sumPresentAcrossDays / expectedTotalPresence) * 100 : 0;
+  const avgDaysAttendedPerStudent = studentsCount > 0 ? (sumPresentAcrossDays / studentsCount) : 0;
     if (typeof window !== 'undefined' && !((window as any).__attDbg)) {
       (window as any).__attDbg = true;
       try {
-        console.debug('[Asistencia][Diagnóstico] Registros totales:', attendance.length, 'Filtrados usados:', total, 'Presentes:', present, 'Filtros:', filters);
+  console.debug('[Asistencia][Diagnóstico] daysElapsed(hábiles transcurridos):', daysElapsed, 'daysPresent:', daysPresent, 'studentsCount:', studentsCount, 'sumPresentAcrossDays:', sumPresentAcrossDays, 'expectedTotalPresence:', expectedTotalPresence, 'attendancePct:', attendancePct.toFixed(2), 'filtros:', filters);
       } catch {}
     }
-    const attendancePct = total > 0 ? (present / total) * 100 : 0;
-    if (total === 0 && typeof window !== 'undefined') {
+    if (expectedTotalPresence === 0 && typeof window !== 'undefined') {
       try {
         const sample = attendance.slice(0,5).map(r=>({
           date:r.date,
@@ -1233,7 +1299,7 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
           courseId:r.courseId||r.course,
           sectionId:r.sectionId||r.section
         }));
-        console.warn('[Asistencia][AdminKPIs] attendancePct=0 diagnóstico', { filtros: filters, registros: attendance.length, muestra: sample });
+        console.warn('[Asistencia][AdminKPIs] attendancePct=0 sin base esperada', { filtros: filters, registros: attendance.length, muestra: sample });
       } catch {}
     }
 
@@ -1276,7 +1342,11 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       coursesCount,
       sectionsCount,
       teachersCount,
-      attendancePct,
+  attendancePct,
+  attendanceAvgDaysPerStudent: avgDaysAttendedPerStudent,
+  attendanceDaysPresent: daysPresent,
+  attendanceDaysTotal: daysElapsed,
+  attendanceDaysPeriodTotal: daysPeriodTotal,
       _tick: tick,
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3235,7 +3305,14 @@ export default function TeacherStatisticsPage() {
             </div>
             <div>
               <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{`${dynamicKPIs.attendancePct.toFixed(2)}%`}</div>
-              <div className="text-[11px] tracking-wide text-muted-foreground uppercase">{t('cardAttendanceTitle','Asistencia')}</div>
+              <div className="text-[11px] tracking-wide text-muted-foreground uppercase flex flex-col leading-tight">
+                <span>{t('cardAttendanceTitle','Asistencia')}</span>
+                {typeof dynamicKPIs.attendanceDaysPeriodTotal === 'number' && (
+                  <span className="text-[10px] font-normal normal-case text-emerald-600 dark:text-emerald-300/80">
+                    {dynamicKPIs.attendanceDaysPeriodTotal} días periodo
+                  </span>
+                )}
+              </div>
             </div>
           </CardContent>
         </Card>
