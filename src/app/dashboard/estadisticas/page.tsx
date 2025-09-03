@@ -2363,43 +2363,151 @@ export default function TeacherStatisticsPage() {
     );
   }, [semester, selectedLevel, adminCourse, adminSection, subjectFilter, period]);
 
+  // Nuevo: detectar si el ÚNICO filtro activo es el semestre (requerimiento: mostrar métricas variando por semestre)
+  const onlySemesterFilterActive = useMemo(() => {
+    return (
+      semester !== 'all' &&
+      selectedLevel === 'all' &&
+      adminCourse === 'all' &&
+      adminSection === 'all' &&
+      subjectFilter === 'all' &&
+      period === 'all'
+    );
+  }, [semester, selectedLevel, adminCourse, adminSection, subjectFilter, period]);
+
+  // Filtros permitidos para mostrar KPIs (ninguno, semestre, nivel, curso, sección o cualquier combinación de estos).
+  const kpiAllowedFiltersOnly = useMemo(() => {
+    const periodAllowed = (period === 'all') || (selectedYear === 2025 && ['7d','30d','90d'].includes(period as any));
+    return (
+      subjectFilter === 'all' &&
+      periodAllowed
+    );
+  }, [subjectFilter, period, selectedYear]);
+
   // Agregados por estudiante según filtros (para KPIs solicitados)
   const studentAgg = useMemo(() => {
     try {
-      // Solo calcular estudiantes aprobados cuando NO hay filtros activos
-      if (hasActiveFilters) {
-        return { 
-          overallAvgPct: undefined, 
-          approvedCount: 0, 
-          failedCount: 0, 
-          standoutAvgPct: undefined, 
-          totalStudents: 0, 
-          standoutCount: 0, 
+  // Caso 1: existen filtros que no están dentro del conjunto permitido (solo semestre y/o nivel)
+  if (hasActiveFilters && !kpiAllowedFiltersOnly) {
+        return {
+          overallAvgPct: undefined,
+          approvedCount: 0,
+          failedCount: 0,
+          standoutAvgPct: undefined,
+          totalStudents: 0,
+          standoutCount: 0,
           standoutIsFallbackTop: false,
-          hasFilters: true 
+          hasFilters: true
         };
       }
 
-      // Sin filtros: usar las calificaciones de carga masiva del año seleccionado
-      // Estas calificaciones ya son porcentajes 0-100 y representan el total anual
+      // Sin otros filtros (o solo semestre): usar las calificaciones de carga masiva del año seleccionado
       const testGrades = LocalStorageManager.getTestGradesForYear(selectedYear);
-      
       if (!testGrades || testGrades.length === 0) {
-        return { 
-          overallAvgPct: undefined, 
-          approvedCount: 0, 
-          failedCount: 0, 
-          standoutAvgPct: undefined, 
-          totalStudents: 0, 
-          standoutCount: 0, 
+        return {
+          overallAvgPct: undefined,
+          approvedCount: 0,
+          failedCount: 0,
+          standoutAvgPct: undefined,
+          totalStudents: 0,
+          standoutCount: 0,
           standoutIsFallbackTop: false,
-          hasFilters: false 
+          hasFilters: false
         };
       }
 
-      // Agrupar calificaciones por estudiante y calcular promedio anual
+  // Filtrado por semestre (si está activo y los filtros son permitidos)
+      let filteredGrades = testGrades as any[];
+  if (kpiAllowedFiltersOnly && semester !== 'all') {
+        try {
+          const year = selectedYear;
+          let fromTs: number | undefined;
+          let toTs: number | undefined;
+          const semestersKey = `smart-student-semesters-${year}`;
+          const semestersRaw = localStorage.getItem(semestersKey) || localStorage.getItem('smart-student-semesters');
+          if (semestersRaw) {
+            const semesters = JSON.parse(semestersRaw);
+            const semData = semesters[semester];
+            if (semData?.from && semData?.to) {
+              fromTs = new Date(semData.from).getTime();
+              toTs = new Date(semData.to).getTime();
+            }
+          }
+          if (!fromTs) { // Fallback
+            if (semester === 'S1') { fromTs = new Date(year,0,1).getTime(); toTs = new Date(year,5,30).getTime(); }
+            else if (semester === 'S2') { fromTs = new Date(year,6,1).getTime(); toTs = new Date(year,11,31).getTime(); }
+          }
+          if (fromTs && toTs) {
+            filteredGrades = testGrades.filter(g => {
+              const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : undefined);
+              if (!ts) return true;
+              return ts >= fromTs! && ts <= toTs!;
+            });
+          }
+        } catch {}
+      }
+
+      // Filtrado por nivel (si está activo y los filtros son permitidos)
+      if (kpiAllowedFiltersOnly && selectedLevel !== 'all') {
+        try {
+          const y = selectedYear;
+          const adminKey = y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses';
+            const userKey = y ? `smart-student-courses-${y}` : 'smart-student-courses';
+          const courses = [
+            ...JSON.parse(localStorage.getItem(adminKey) || '[]'),
+            ...JSON.parse(localStorage.getItem(userKey) || '[]')
+          ];
+          const valid = new Set(
+            courses
+              .filter((c: any) => (c?.level === selectedLevel) && (c.id || c.courseId))
+              .map((c: any) => String(c.id || c.courseId))
+          );
+          if (valid.size) {
+            filteredGrades = filteredGrades.filter(g => valid.has(String(g.courseId)));
+          } else {
+            // Si no hay cursos del nivel seleccionado, devolver métricas vacías
+            return {
+              overallAvgPct: undefined,
+              approvedCount: 0,
+              failedCount: 0,
+              standoutAvgPct: undefined,
+              totalStudents: 0,
+              standoutCount: 0,
+              standoutIsFallbackTop: false,
+              hasFilters: hasActiveFilters && !kpiAllowedFiltersOnly
+            } as any;
+          }
+        } catch {}
+      }
+
+      // Filtrado por curso (si está activo y permitido)
+      if (kpiAllowedFiltersOnly && adminCourse !== 'all') {
+        filteredGrades = filteredGrades.filter(g => String(g.courseId) === String(adminCourse));
+      }
+
+      // Filtrado por sección (si está activa y permitida)
+      if (kpiAllowedFiltersOnly && adminSection !== 'all') {
+        filteredGrades = filteredGrades.filter(g => String(g.sectionId) === String(adminSection));
+      }
+
+      // Filtrado por periodo (solo año 2025 y periodos permitidos 7d/30d/90d)
+      if (kpiAllowedFiltersOnly && selectedYear === 2025 && period !== 'all' && ['7d','30d','90d'].includes(period as any)) {
+        try {
+          const now = Date.now();
+          const daysMap: Record<string, number> = { '7d': 7, '30d': 30, '90d': 90 };
+          const days = daysMap[period] || 0;
+          const fromTs = now - days * 24 * 60 * 60 * 1000;
+          filteredGrades = filteredGrades.filter(g => {
+            const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : undefined);
+            if (!ts) return false; // si no hay fecha, excluir para precisión temporal
+            return ts >= fromTs && ts <= now;
+          });
+        } catch {}
+      }
+
+      // Agrupar calificaciones por estudiante
       const byStudent: Record<string, { sum: number; n: number }> = {};
-      testGrades.forEach((grade: any) => {
+      filteredGrades.forEach((grade: any) => {
         const studentKey = String(grade.studentId || grade.studentUsername || '');
         const score = typeof grade.score === 'number' ? grade.score : undefined;
         
@@ -2432,9 +2540,9 @@ export default function TeacherStatisticsPage() {
         failedCount, 
         standoutAvgPct, 
         totalStudents: finalAvgs.length, 
-        standoutCount: standout.length, 
+        standoutCount: standout.length,
         standoutIsFallbackTop,
-        hasFilters: false 
+  hasFilters: hasActiveFilters && !kpiAllowedFiltersOnly 
       } as {
         overallAvgPct?: number; 
         approvedCount: number; 
@@ -2452,9 +2560,9 @@ export default function TeacherStatisticsPage() {
         failedCount: 0, 
         standoutAvgPct: undefined, 
         totalStudents: 0, 
-        standoutCount: 0, 
+        standoutCount: 0,
         standoutIsFallbackTop: false,
-        hasFilters: hasActiveFilters 
+    hasFilters: hasActiveFilters && !kpiAllowedFiltersOnly 
       } as {
         overallAvgPct?: number; 
         approvedCount: number; 
@@ -2466,7 +2574,7 @@ export default function TeacherStatisticsPage() {
         hasFilters: boolean;
       };
     }
-  }, [hasActiveFilters, selectedYear, user?.role]);
+  }, [hasActiveFilters, kpiAllowedFiltersOnly, semester, selectedLevel, adminCourse, adminSection, period, selectedYear, user?.role]);
 
   // KPIs dinámicos para profesor según filtros activos
   const dynamicKPIs = useAdminKPIs({
@@ -3629,16 +3737,19 @@ export default function TeacherStatisticsPage() {
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('approvedStudents', 'Estudiantes Aprobados')}</CardTitle>
           </CardHeader>
           <CardContent>
-            {user?.role === 'admin' && hasActiveFilters ? (
+            {user?.role === 'admin' && hasActiveFilters && !kpiAllowedFiltersOnly ? (
               <div className="text-center py-4">
                 <div className="text-2xl font-bold text-muted-foreground">—</div>
                 <div className="text-xs text-muted-foreground mt-1">{t('removeFiltersToSeeApproved', 'Quita todos los filtros para ver estudiantes aprobados')}</div>
               </div>
             ) : (
               <>
-                <div className="text-5xl font-extrabold text-emerald-400">{(user?.role === 'admin' ? studentAgg.approvedCount : (stats.approvedCount ?? 0))}</div>
-                {user?.role === 'admin' && !hasActiveFilters && (
-                  <div className="mt-1 text-xs text-muted-foreground">≥ {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}</div>
+                {(() => {
+                  const approvedVal = (user?.role === 'admin' ? studentAgg.approvedCount : (stats.approvedCount ?? 0));
+                  return <div className="text-5xl font-extrabold text-emerald-400">{approvedVal > 0 ? approvedVal : '—'}</div>;
+                })()}
+                {user?.role === 'admin' && kpiAllowedFiltersOnly && (
+                  <div className="mt-1 text-xs text-muted-foreground">≥ {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}{semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem')}` : ''}{selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}{adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}{adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}{period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}</div>
                 )}
               </>
             )}
@@ -3650,16 +3761,19 @@ export default function TeacherStatisticsPage() {
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('failedStudents', 'Estudiantes Reprobados')}</CardTitle>
           </CardHeader>
           <CardContent>
-            {user?.role === 'admin' && hasActiveFilters ? (
+            {user?.role === 'admin' && hasActiveFilters && !kpiAllowedFiltersOnly ? (
               <div className="text-center py-4">
                 <div className="text-2xl font-bold text-muted-foreground">—</div>
                 <div className="text-xs text-muted-foreground mt-1">{t('removeFiltersToSeeFailures', 'Quita todos los filtros para ver estudiantes reprobados')}</div>
               </div>
             ) : (
               <>
-                <div className="text-5xl font-extrabold text-blue-400">{(user?.role === 'admin' ? studentAgg.failedCount : (stats.failedCount ?? 0))}</div>
-                {user?.role === 'admin' && !hasActiveFilters && (
-                  <div className="mt-1 text-xs text-muted-foreground">&lt; {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}</div>
+                {(() => {
+                  const failedVal = (user?.role === 'admin' ? studentAgg.failedCount : (stats.failedCount ?? 0));
+                  return <div className="text-5xl font-extrabold text-blue-400">{failedVal > 0 ? failedVal : '—'}</div>;
+                })()}
+                {user?.role === 'admin' && kpiAllowedFiltersOnly && (
+                  <div className="mt-1 text-xs text-muted-foreground">&lt; {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}{semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem')}` : ''}{selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}{adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}{adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}{period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}</div>
                 )}
               </>
             )}
@@ -3676,8 +3790,15 @@ export default function TeacherStatisticsPage() {
                 ? (typeof studentAgg.overallAvgPct === 'number' ? `${studentAgg.overallAvgPct.toFixed(1)}%` : '—')
                 : (typeof stats.avgScore20 === 'number' ? `${(stats.avgScore20*5).toFixed(1)}%` : '—')}
             </div>
-            {user?.role === 'admin' && (
-              <div className="mt-1 text-xs text-muted-foreground">{t('overallAverageTotalPrefix','Promedio General • Total:')} {studentAgg.totalStudents}</div>
+            {user?.role === 'admin' && kpiAllowedFiltersOnly && (
+              <div className="mt-1 text-xs text-muted-foreground">
+                {t('overallAverageTotalPrefix','Promedio General • Total:')} {studentAgg.totalStudents}
+                {semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}
+                {selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}
+                {adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}
+                {adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}
+                {period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}
+              </div>
             )}
           </CardContent>
         </Card>
@@ -3692,11 +3813,11 @@ export default function TeacherStatisticsPage() {
                 ? (typeof studentAgg.standoutAvgPct === 'number' ? `${studentAgg.standoutAvgPct.toFixed(1)}%` : '—')
                 : (typeof stats.topStudentAvg20 === 'number' ? `${(stats.topStudentAvg20*5).toFixed(1)}%` : '—')}
             </div>
-            {user?.role === 'admin' && (
+            {user?.role === 'admin' && kpiAllowedFiltersOnly && (
               <div className="mt-1 text-xs text-muted-foreground">
                 {studentAgg && (studentAgg as any).standoutIsFallbackTop
-                  ? t('bestAvailableAvgNoStandouts','Mejor promedio disponible • Sin destacados ≥ 90%')
-                  : `${t('gte90','≥ 90%')} • ${t('standouts','Destacados')}: ${studentAgg.standoutCount}`}
+                  ? `${t('bestAvailableAvgNoStandouts','Mejor promedio disponible • Sin destacados ≥ 90%')}${semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}${selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}${adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}${adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}${period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}`
+                  : `${t('gte90','≥ 90%')} • ${t('standouts','Destacados')}: ${studentAgg.standoutCount}${semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}${selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}${adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}${adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}${period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}`}
               </div>
             )}
           </CardContent>
