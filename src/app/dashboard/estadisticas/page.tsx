@@ -3748,9 +3748,22 @@ export default function TeacherStatisticsPage() {
                   const approvedVal = (user?.role === 'admin' ? studentAgg.approvedCount : (stats.approvedCount ?? 0));
                   return <div className="text-5xl font-extrabold text-emerald-400">{approvedVal > 0 ? approvedVal : '—'}</div>;
                 })()}
-                {user?.role === 'admin' && kpiAllowedFiltersOnly && (
-                  <div className="mt-1 text-xs text-muted-foreground">≥ {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}{semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem')}` : ''}{selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}{adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}{adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}{period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}</div>
-                )}
+                {user?.role === 'admin' && kpiAllowedFiltersOnly && (()=>{
+                  const filterParts: string[] = [];
+                  if (semester !== 'all') filterParts.push(semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem'));
+                  if (selectedLevel !== 'all') filterParts.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                  if (adminCourse !== 'all') filterParts.push((adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso'));
+                  if (adminSection !== 'all') filterParts.push((adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección '));
+                  if (period !== 'all' && selectedYear === 2025) filterParts.push(period);
+                  return (
+                    <div className="mt-1 text-xs text-muted-foreground leading-snug">
+                      <div className="whitespace-nowrap overflow-hidden text-ellipsis">≥ {getGradingConfig().passPercent ?? 60}% • {t('total','Total')}: {studentAgg.totalStudents}</div>
+                      {filterParts.length > 0 && (
+                        <div className="whitespace-nowrap overflow-hidden text-ellipsis">{filterParts.join(' • ')}</div>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </CardContent>
@@ -3772,9 +3785,22 @@ export default function TeacherStatisticsPage() {
                   const failedVal = (user?.role === 'admin' ? studentAgg.failedCount : (stats.failedCount ?? 0));
                   return <div className="text-5xl font-extrabold text-blue-400">{failedVal > 0 ? failedVal : '—'}</div>;
                 })()}
-                {user?.role === 'admin' && kpiAllowedFiltersOnly && (
-                  <div className="mt-1 text-xs text-muted-foreground">&lt; {getGradingConfig().passPercent ?? 60}% • Total: {studentAgg.totalStudents}{semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem')}` : ''}{selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}{adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}{adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}{period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}</div>
-                )}
+                {user?.role === 'admin' && kpiAllowedFiltersOnly && (()=>{
+                  const filterParts: string[] = [];
+                  if (semester !== 'all') filterParts.push(semester === 'S1' ? t('firstSemester','1er Sem') : t('secondSemester','2do Sem'));
+                  if (selectedLevel !== 'all') filterParts.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                  if (adminCourse !== 'all') filterParts.push((adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso'));
+                  if (adminSection !== 'all') filterParts.push((adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección '));
+                  if (period !== 'all' && selectedYear === 2025) filterParts.push(period);
+                  return (
+                    <div className="mt-1 text-xs text-muted-foreground leading-snug">
+                      <div className="whitespace-nowrap overflow-hidden text-ellipsis">&lt; {getGradingConfig().passPercent ?? 60}% • {t('total','Total')}: {studentAgg.totalStudents}</div>
+                      {filterParts.length > 0 && (
+                        <div className="whitespace-nowrap overflow-hidden text-ellipsis">{filterParts.join(' • ')}</div>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </CardContent>
@@ -3790,16 +3816,22 @@ export default function TeacherStatisticsPage() {
                 ? (typeof studentAgg.overallAvgPct === 'number' ? `${studentAgg.overallAvgPct.toFixed(1)}%` : '—')
                 : (typeof stats.avgScore20 === 'number' ? `${(stats.avgScore20*5).toFixed(1)}%` : '—')}
             </div>
-            {user?.role === 'admin' && kpiAllowedFiltersOnly && (
-              <div className="mt-1 text-xs text-muted-foreground">
-                {t('overallAverageTotalPrefix','Promedio General • Total:')} {studentAgg.totalStudents}
-                {semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}
-                {selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}
-                {adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}
-                {adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}
-                {period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}
-              </div>
-            )}
+            {user?.role === 'admin' && kpiAllowedFiltersOnly && (()=>{
+              const filterParts: string[] = [];
+              if (semester !== 'all') filterParts.push(semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre'));
+              if (selectedLevel !== 'all') filterParts.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+              if (adminCourse !== 'all') filterParts.push((adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso'));
+              if (adminSection !== 'all') filterParts.push((adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección '));
+              if (period !== 'all' && selectedYear === 2025) filterParts.push(period);
+              return (
+                <div className="mt-1 text-xs text-muted-foreground leading-snug">
+                  <div className="whitespace-nowrap overflow-hidden text-ellipsis">{t('overallAverageTotalPrefix','Promedio General • Total:')} {studentAgg.totalStudents}</div>
+                  {filterParts.length > 0 && (
+                    <div className="whitespace-nowrap overflow-hidden text-ellipsis">{filterParts.join(' • ')}</div>
+                  )}
+                </div>
+              );
+            })()}
           </CardContent>
         </Card>
 
@@ -3813,13 +3845,25 @@ export default function TeacherStatisticsPage() {
                 ? (typeof studentAgg.standoutAvgPct === 'number' ? `${studentAgg.standoutAvgPct.toFixed(1)}%` : '—')
                 : (typeof stats.topStudentAvg20 === 'number' ? `${(stats.topStudentAvg20*5).toFixed(1)}%` : '—')}
             </div>
-            {user?.role === 'admin' && kpiAllowedFiltersOnly && (
-              <div className="mt-1 text-xs text-muted-foreground">
-                {studentAgg && (studentAgg as any).standoutIsFallbackTop
-                  ? `${t('bestAvailableAvgNoStandouts','Mejor promedio disponible • Sin destacados ≥ 90%')}${semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}${selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}${adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}${adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}${period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}`
-                  : `${t('gte90','≥ 90%')} • ${t('standouts','Destacados')}: ${studentAgg.standoutCount}${semester !== 'all' ? ` • ${semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre')}` : ''}${selectedLevel !== 'all' ? ` • ${selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media')}` : ''}${adminCourse !== 'all' ? ` • ${(adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso')}` : ''}${adminSection !== 'all' ? ` • ${(adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección ')}` : ''}${period !== 'all' && selectedYear === 2025 ? ` • ${period}` : ''}`}
-              </div>
-            )}
+            {user?.role === 'admin' && kpiAllowedFiltersOnly && (()=>{
+              const filterParts: string[] = [];
+              if (semester !== 'all') filterParts.push(semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre'));
+              if (selectedLevel !== 'all') filterParts.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+              if (adminCourse !== 'all') filterParts.push((adminCourses.find(c=> c.id === adminCourse)?.label) || t('course','Curso'));
+              if (adminSection !== 'all') filterParts.push((adminSections.find(s=> s.id === adminSection)?.label || t('section','Sección')).replace(/.*\bSecci[óo]n\s*/i,'Sección '));
+              if (period !== 'all' && selectedYear === 2025) filterParts.push(period);
+              const baseLine = studentAgg && (studentAgg as any).standoutIsFallbackTop
+                ? t('bestAvailableAvgNoStandouts','Mejor promedio disponible • Sin destacados ≥ 90%')
+                : `${t('gte90','≥ 90%')} • ${t('standouts','Destacados')}: ${studentAgg.standoutCount}`;
+              return (
+                <div className="mt-1 text-xs text-muted-foreground leading-snug">
+                  <div className="whitespace-nowrap overflow-hidden text-ellipsis">{baseLine}</div>
+                  {filterParts.length > 0 && (
+                    <div className="whitespace-nowrap overflow-hidden text-ellipsis">{filterParts.join(' • ')}</div>
+                  )}
+                </div>
+              );
+            })()}
           </CardContent>
         </Card>
       </div>
