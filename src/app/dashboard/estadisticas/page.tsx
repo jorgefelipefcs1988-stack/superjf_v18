@@ -14,6 +14,7 @@ import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import TrendChart from '@/components/charts/TrendChart';
 import { toPercentFromConfigured, isApprovedByPercent, getGradingConfig } from '@/lib/grading';
+import { LocalStorageManager } from '@/lib/education-utils';
 
 // Subcomponentes locales para "Notas por Fecha": navegación por año y render en porcentaje
 function YearNavigator({ year, onChange, minYear, maxYear }: { year: number; onChange: (y: number) => void; minYear: number; maxYear: number }) {
@@ -2365,17 +2366,6 @@ export default function TeacherStatisticsPage() {
   // Agregados por estudiante según filtros (para KPIs solicitados)
   const studentAgg = useMemo(() => {
     try {
-      const submissions: any[] = JSON.parse(localStorage.getItem('smart-student-submissions') || '[]');
-      const y = selectedYear;
-      const allCourses: any[] = [
-        ...JSON.parse(localStorage.getItem(y ? `smart-student-admin-courses-${y}` : 'smart-student-admin-courses') || '[]'),
-        ...JSON.parse(localStorage.getItem(y ? `smart-student-courses-${y}` : 'smart-student-courses') || '[]')
-      ];
-      const allSections: any[] = [
-        ...JSON.parse(localStorage.getItem(y ? `smart-student-admin-sections-${y}` : 'smart-student-admin-sections') || '[]'),
-        ...JSON.parse(localStorage.getItem(y ? `smart-student-sections-${y}` : 'smart-student-sections') || '[]')
-      ];
-
       // Solo calcular estudiantes aprobados cuando NO hay filtros activos
       if (hasActiveFilters) {
         return { 
@@ -2390,42 +2380,37 @@ export default function TeacherStatisticsPage() {
         };
       }
 
-      const levelByCourseId: Record<string, Level | undefined> = {};
-      allCourses.forEach((c: any) => { if (c?.id) levelByCourseId[String(c.id)] = c.level as Level | undefined; });
+      // Sin filtros: usar las calificaciones de carga masiva del año seleccionado
+      // Estas calificaciones ya son porcentajes 0-100 y representan el total anual
+      const testGrades = LocalStorageManager.getTestGradesForYear(selectedYear);
+      
+      if (!testGrades || testGrades.length === 0) {
+        return { 
+          overallAvgPct: undefined, 
+          approvedCount: 0, 
+          failedCount: 0, 
+          standoutAvgPct: undefined, 
+          totalStudents: 0, 
+          standoutCount: 0, 
+          standoutIsFallbackTop: false,
+          hasFilters: false 
+        };
+      }
 
-      // Sin filtros: procesar TODAS las calificaciones del año seleccionado
-      // Para obtener el conteo real de estudiantes aprobados/reprobados
-      const withinYear = (x: any) => {
-        const t = parseWhen(x);
-        if (!t) return false;
-        const year = new Date(t).getFullYear();
-        return year === selectedYear;
-      };
-
-      // Normalizar a 0-100 (centralizado)
-      const norm100 = (s: any) => {
-        const raw = (typeof s.grade === 'number' ? s.grade : (typeof s.score === 'number' ? s.score : undefined));
-        return toPercentFromConfigured(typeof raw === 'number' ? raw : undefined);
-      };
-
-      // Filtrar solo por año (sin otros filtros ya que hasActiveFilters = false)
-      const filteredSubs = submissions.filter(s => {
-        if (!withinYear(s)) return false;
-        const v = norm100(s);
-        return typeof v === 'number' && isFinite(v);
-      });
-
-      // Agrupar por estudiante y promediar
+      // Agrupar calificaciones por estudiante y calcular promedio anual
       const byStudent: Record<string, { sum: number; n: number }> = {};
-      filteredSubs.forEach(s => {
-        const key = String(s.studentUsername || s.studentId || s.userId || '');
-        const v = norm100(s) as number | undefined;
-        if (!key || typeof v !== 'number') return;
-        if (!byStudent[key]) byStudent[key] = { sum: 0, n: 0 };
-        byStudent[key].sum += v; byStudent[key].n += 1;
+      testGrades.forEach((grade: any) => {
+        const studentKey = String(grade.studentId || grade.studentUsername || '');
+        const score = typeof grade.score === 'number' ? grade.score : undefined;
+        
+        if (!studentKey || typeof score !== 'number' || !isFinite(score)) return;
+        
+        if (!byStudent[studentKey]) byStudent[studentKey] = { sum: 0, n: 0 };
+        byStudent[studentKey].sum += score;
+        byStudent[studentKey].n += 1;
       });
 
-      // Sin fallback sintético: si no hay datos, simplemente retornará conteos en 0
+      // Calcular promedios finales por estudiante
       const finalAvgs = Object.values(byStudent).map(x => x.sum / x.n).filter(v => typeof v === 'number' && isFinite(v)) as number[];
       const overallAvgPct = finalAvgs.length ? (finalAvgs.reduce((a,b)=>a+b,0) / finalAvgs.length) : undefined;
       const approvedCount = finalAvgs.filter(v => isApprovedByPercent(v)).length;

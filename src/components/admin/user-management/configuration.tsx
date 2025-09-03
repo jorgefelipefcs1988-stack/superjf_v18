@@ -524,6 +524,37 @@ export default function Configuration() {
     };
   }, [selectedYear]);
 
+  // Recalcular estadísticas del sistema cuando cambien datos relevantes
+  useEffect(() => {
+    const updateStats = () => {
+      try {
+        setSystemStats(getSystemStatistics());
+      } catch (error) {
+        console.warn('Error recalculando estadísticas del sistema:', error);
+      }
+    };
+
+    // Escuchar eventos de cambio de datos
+    const onDataChanged = () => updateStats();
+    
+    try { window.addEventListener('attendanceChanged', onDataChanged); } catch {}
+    try { window.addEventListener('dataImported', onDataChanged); } catch {}
+    try { window.addEventListener('coursesChanged', onDataChanged); } catch {}
+    try { window.addEventListener('sectionsChanged', onDataChanged); } catch {}
+    try { window.addEventListener('usersChanged', onDataChanged); } catch {}
+    
+    // Recalcular inmediatamente
+    updateStats();
+    
+    return () => {
+      try { window.removeEventListener('attendanceChanged', onDataChanged); } catch {}
+      try { window.removeEventListener('dataImported', onDataChanged); } catch {}
+      try { window.removeEventListener('coursesChanged', onDataChanged); } catch {}
+      try { window.removeEventListener('sectionsChanged', onDataChanged); } catch {}
+      try { window.removeEventListener('usersChanged', onDataChanged); } catch {}
+    };
+  }, [selectedYear, attendanceCount, gradeCount, calendarTick]);
+
   // ✅ NUEVO: Cargar scripts de corrección dinámica automáticamente
   useEffect(() => {
     const cargarScriptsCorrecion = async () => {
@@ -793,7 +824,20 @@ export default function Configuration() {
 
   // Asistencia (global, filtrada por año)
     let attendanceAll = LocalStorageManager.getAttendanceForYear(selectedYear);
-  let attSummary = { days: 0, studentsCount: 0, total: attendanceAll.length, present: attendanceAll.filter((a: any)=>a.present).length, percent: 0 } as any;
+  let attSummary = { days: 0, studentsCount: 0, total: attendanceAll.length, present: attendanceAll.filter((a: any)=> (a.present === true || a.status === 'present')).length, percent: 0 } as any;
+  
+    // Debug adicional para verificar estructura de datos de asistencia
+    if (attendanceAll.length > 0) {
+      console.log('[DEBUG ESTRUCTURA ASISTENCIA]', {
+        totalRecords: attendanceAll.length,
+        sampleRecord: attendanceAll[0],
+  presentValues: attendanceAll.slice(0, 10).map((a: any) => ({ present: a.present, type: typeof a.present })),
+        presentCount: attendanceAll.filter((a: any) => a.present === true).length,
+        presentStringTrue: attendanceAll.filter((a: any) => a.present === 'true').length,
+        presentString1: attendanceAll.filter((a: any) => a.present === '1').length,
+        presentNumber1: attendanceAll.filter((a: any) => a.present === 1).length,
+      });
+    }
       if (!attSummary.total) {
         const sum = LocalStorageManager.getAttendanceSummary(selectedYear);
         if (sum) {
@@ -826,6 +870,20 @@ export default function Configuration() {
       const assignedStudentsCount = students.filter((s: any) => s.courseId && s.sectionId).length;
       const capacity = availableDays * assignedStudentsCount;
       const calendarAwarePercent = capacity > 0 ? Math.round((attSummary.present / capacity) * 100) : 0;
+
+      // Debug temporal para verificar valores de asistencia
+      console.log('[DEBUG ASISTENCIA]', {
+        selectedYear,
+        attendanceAllLength: attendanceAll.length,
+        attSummaryTotal: attSummary.total,
+        attSummaryPresent: attSummary.present,
+        availableDays,
+        assignedStudentsCount,
+        capacity,
+        calendarAwarePercent,
+        studentsTotal: students.length,
+        sampleAttendance: attendanceAll.slice(0, 3)
+      });
 
       return {
         totalUsers: students.length + teachers.length + administrators.length,
@@ -863,6 +921,9 @@ export default function Configuration() {
       };
     }
   };
+
+  // Estado reactivo para estadísticas del sistema (después de la definición de getSystemStatistics)
+  const [systemStats, setSystemStats] = useState(() => getSystemStatistics());
 
   // ✅ Helper: obtener todas las configuraciones del Calendario Admin desde localStorage
   const getAllAdminCalendarConfigs = () => {
@@ -1301,7 +1362,7 @@ export default function Configuration() {
             const y = Number(yearStr);
             if (!Number.isFinite(y)) return;
             // Si viene compacto, guardarlo directo; si viene expandido (array), comprimir con setAttendanceForYear
-    const preferSession = true; // Siempre preferir sessionStorage para evitar límite de cuota en años masivos
+    const preferSession = false; // Usar localStorage para persistencia permanente de datos importados
     if (Array.isArray(rowsOrCompact)) LocalStorageManager.setAttendanceForYear(y, rowsOrCompact, { preferSession });
     else LocalStorageManager.setAttendanceCompactForYear(y, rowsOrCompact, { preferSession });
           });
@@ -2417,6 +2478,7 @@ export default function Configuration() {
               sectionId: section.id,
               studentId: student.id,
               status,
+              present: status === 'present',
               comment: comment || undefined,
               createdAt: dupIndex >= 0 ? attendance[dupIndex].createdAt : new Date().toISOString(),
               updatedAt: new Date().toISOString()
@@ -2489,7 +2551,7 @@ export default function Configuration() {
             try {
               const yearFromData = inferYearFromRows(rows) || selectedYear;
               const ofYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-              const total = ofYear.length; const present = ofYear.filter(r=>r.present).length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
+              const total = ofYear.length; const present = ofYear.filter(r=> r.present === true || r.status === 'present').length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
               LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present });
             } catch {}
           }
@@ -2497,7 +2559,7 @@ export default function Configuration() {
           // Calcular y persistir resumen de asistencia basado en Calendario
           const yearFromData = inferYearFromRows(rows) || selectedYear;
           const ofYear = LocalStorageManager.getAttendanceForYear(yearFromData);
-          let total = ofYear.length; let present = ofYear.filter((r: any)=>r.present).length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
+          let total = ofYear.length; let present = ofYear.filter((r: any)=> r.present === true || r.status === 'present').length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
           try { LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present }); } catch {}
           if (!total) {
             const sum = LocalStorageManager.getAttendanceSummary(yearFromData);
@@ -2533,7 +2595,7 @@ export default function Configuration() {
           try {
             const yearFromData = inferYearFromRows(rows) || selectedYear;
             const ofYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-            const total = ofYear.length; const present = ofYear.filter(r=>r.present).length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
+              const total = ofYear.length; const present = ofYear.filter(r=> r.present === true || r.status === 'present').length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
             LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present });
           } catch {}
         }
@@ -2541,7 +2603,7 @@ export default function Configuration() {
   // Calcular y persistir resumen de asistencia basado en Calendario
   const yearFromData = inferYearFromRows(rows) || selectedYear;
   const ofYear = LocalStorageManager.getAttendanceForYear(yearFromData);
-  let total = ofYear.length; let present = ofYear.filter((r: any)=>r.present).length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
+  let total = ofYear.length; let present = ofYear.filter((r: any)=> r.present === true || r.status === 'present').length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
   try { LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present }); } catch {}
   if (!total) {
     const sum = LocalStorageManager.getAttendanceSummary(yearFromData);
@@ -3403,9 +3465,9 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar las configuraciones del calendario admin:', e);
       }
 
-      // ✅ NUEVO: Eliminar colecciones por año (YYYY) para cursos, secciones, materias, usuarios y asignaciones
+      // ✅ NUEVO: Eliminar colecciones por año (YYYY) para cursos, secciones, materias, usuarios, asignaciones y calificaciones
       try {
-        const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments))-\d{4}$/;
+        const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments|test-grades))-\d{4}$/;
         const toRemoveYear: string[] = [];
         // Recolectar claves base por año y sus artefactos chunked
         for (let i = 0; i < localStorage.length; i++) {
@@ -3413,17 +3475,43 @@ export default function Configuration() {
           if (!k) continue;
           if (yearKeysPattern.test(k)) {
             toRemoveYear.push(k);
-            // También considerar posibles sufijos de chunking
-            const parts = [`${k}__parts`, `${k}__where`];
+            // También considerar posibles sufijos de chunking y sharding
+            const parts = [`${k}__parts`, `${k}__where`, `${k}__meta`];
             parts.forEach(p => { if (localStorage.getItem(p) !== null) toRemoveYear.push(p); });
+            // Sufijos de chunking clásico (__part_N)
             let idx = 0;
             while (localStorage.getItem(`${k}__part_${idx}`) !== null) {
               toRemoveYear.push(`${k}__part_${idx}`);
               idx++;
             }
+            // Sufijos de sharding (__shard_N)
+            idx = 0;
+            while (localStorage.getItem(`${k}__shard_${idx}`) !== null) {
+              toRemoveYear.push(`${k}__shard_${idx}`);
+              idx++;
+            }
           }
         }
         toRemoveYear.forEach(k => { try { localStorage.removeItem(k); } catch {} });
+        
+        // También limpiar sessionStorage para calificaciones por año
+        const sessionKeysToRemove: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (!k) continue;
+          if (yearKeysPattern.test(k) || k.includes('test-grades')) {
+            sessionKeysToRemove.push(k);
+            // También sus metadatos y shards
+            const parts = [`${k}__meta`, `${k}__parts`, `${k}__where`];
+            parts.forEach(p => { if (sessionStorage.getItem(p) !== null) sessionKeysToRemove.push(p); });
+            let idx = 0;
+            while (sessionStorage.getItem(`${k}__shard_${idx}`) !== null) {
+              sessionKeysToRemove.push(`${k}__shard_${idx}`);
+              idx++;
+            }
+          }
+        }
+        sessionKeysToRemove.forEach(k => { try { sessionStorage.removeItem(k); } catch {} });
       } catch (e) {
         console.warn('No se pudieron limpiar las claves por año:', e);
       }
@@ -3460,6 +3548,68 @@ export default function Configuration() {
         }
       } catch (e) {
         console.warn('No se pudieron limpiar artefactos chunked:', e);
+      }
+
+      // LIMPIEZA EXHAUSTIVA: Eliminar TODAS las claves que contengan test-grades, calificaciones o cualquier resto
+      try {
+        const allKeysToRemove: string[] = [];
+        
+        // Recopilar todas las claves de localStorage que contengan patrones relacionados
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          
+          // Eliminar cualquier clave que contenga test-grades, grades, attendance, etc.
+          if (k.includes('test-grades') || 
+              k.includes('smart-student-grades') ||
+              k.includes('smart-student-attendance') ||
+              k.includes('smart-student-') ||
+              k.includes('admin-selected-') ||
+              k.includes('smart-config') ||
+              k.includes('smart-') ||
+              k.startsWith('smart-student-')) {
+            allKeysToRemove.push(k);
+          }
+        }
+        
+        // Eliminar todas las claves encontradas
+        allKeysToRemove.forEach(k => {
+          try { 
+            localStorage.removeItem(k); 
+            console.log(`Eliminada clave: ${k}`);
+          } catch (e) { 
+            console.warn(`No se pudo eliminar ${k}:`, e); 
+          }
+        });
+        
+        // También limpiar sessionStorage completamente de claves relacionadas
+        const sessionKeysToRemove: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (!k) continue;
+          
+          if (k.includes('smart-student-') || 
+              k.includes('test-grades') || 
+              k.includes('admin-') ||
+              k.includes('stats-') ||
+              k.includes('smart-')) {
+            sessionKeysToRemove.push(k);
+          }
+        }
+        
+        sessionKeysToRemove.forEach(k => {
+          try { 
+            sessionStorage.removeItem(k); 
+            console.log(`Eliminada clave sessionStorage: ${k}`);
+          } catch (e) { 
+            console.warn(`No se pudo eliminar de sessionStorage ${k}:`, e); 
+          }
+        });
+        
+        console.log(`Limpieza exhaustiva completada: ${allKeysToRemove.length} claves de localStorage y ${sessionKeysToRemove.length} de sessionStorage eliminadas`);
+        
+      } catch (e) {
+        console.warn('Error en limpieza exhaustiva:', e);
       }
 
       toast({
@@ -3841,7 +3991,7 @@ export default function Configuration() {
     }
   };
 
-  const stats = getSystemStatistics();
+  const stats = systemStats;
 
   return (
     <div className="space-y-6">
@@ -3967,6 +4117,20 @@ export default function Configuration() {
             </div>
           </CardContent>
         </Card>
+      </div>
+
+      {/* Botón temporal de debug para asistencia */}
+      <div className="mb-4">
+        <Button 
+          onClick={() => {
+            console.log('=== RECALCULANDO ESTADÍSTICAS ===');
+            setSystemStats(getSystemStatistics());
+          }}
+          variant="outline"
+          size="sm"
+        >
+          🔍 Debug Asistencia (Temporal)
+        </Button>
       </div>
 
       {/* System Configuration */}
