@@ -549,17 +549,23 @@ function AttendanceTrendCard({
   teacherUsername,
   filters,
   titleSummary,
+  blocked,
+  year,
 }: {
   period: Period;
   teacherUsername: string;
   filters: { semester?: Exclude<Semester,'all'>; courseId?: string; sectionId?: string; level?: Level };
   titleSummary?: string;
+  blocked?: boolean;
+  year: number;
 }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
     const v = translate(key);
     return v === key ? (fallback ?? key) : v;
   };
+  // Filtro visual: serie de Presentes o Ausentes (solo afecta representación, no bloquea el gráfico)
+  const [viewMode, setViewMode] = useState<'present'|'absent'>('present');
   // Rango de fechas (por semestre si está definido; si no, período)
   const timeWindow = getTimeWindow(period);
   const [fromTs, toTs] = useMemo(() => {
@@ -582,10 +588,16 @@ function AttendanceTrendCard({
         }
       }
     } catch {}
+    // Año pasado: rango fijo al año completo seleccionado
+    if (year < new Date().getFullYear()) {
+      const startYear = new Date(year, 0, 1).getTime();
+      const endYear = new Date(year, 11, 31, 23,59,59,999).getTime();
+      return [startYear, endYear] as [number, number];
+    }
     const f = timeWindow.from ?? (Date.now() - days(30));
     return [f, Date.now()] as [number, number];
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [period, JSON.stringify(filters)]);
+  }, [period, JSON.stringify(filters), year]);
 
   // Configuración de calendario por año
   type VacationRange = { start?: string; end?: string };
@@ -600,7 +612,8 @@ function AttendanceTrendCard({
       return def;
     } catch { return def; }
   };
-  const keyOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  // Clave de día usando UTC para evitar desfasajes por zona horaria (consistente entre registros y calendario)
+  const keyOf = (d: Date) => d.toISOString().slice(0,10);
   const inRangeLocal = (date: Date, range?: VacationRange) => {
     if (!range?.start || !range?.end) return false;
     const parseYmdLocal = (ymd: string) => {
@@ -614,7 +627,7 @@ function AttendanceTrendCard({
     return t>=min && t<=max;
   };
 
-  // Días válidos según Calendario: hábiles (L-V) excluyendo vacaciones/feriados
+  // Días válidos según Calendario: hábiles (L-V) excluyendo vacaciones/feriados (claves en UTC)
   const validDays: Date[] = useMemo(() => {
     const out: Date[] = [];
     const d = new Date(fromTs);
@@ -622,8 +635,8 @@ function AttendanceTrendCard({
     const end = new Date(toTs);
     end.setHours(0,0,0,0);
     while (d <= end) {
-      const cfg = getCalCfg(d.getFullYear());
-      const dow = d.getDay();
+  const cfg = getCalCfg(d.getUTCFullYear());
+  const dow = d.getUTCDay(); // usar UTC para consistencia
       const weekday = dow>=1 && dow<=5; // L-V
       const holiday = cfg.holidays.includes(keyOf(d));
       const summer = inRangeLocal(d, cfg.summer);
@@ -634,154 +647,212 @@ function AttendanceTrendCard({
     return out;
   }, [fromTs, toTs]);
 
-  // Serie temporal: porcentaje de presencia por día (0-100) SOLO en días válidos del Calendario
-  const { series, labels } = useMemo(() => {
+  const isPastYear = year < new Date().getFullYear();
+  // Serie temporal:
+  //  - Año actual: presentes absolutos por día (solo días lectivos con registros reales)
+  //  - Años pasados: promedio de presentes por día agregado a nivel mensual (sin fallback)
+  const { presentSeries, absentSeries, labels, mode } = useMemo(() => {
+    if (blocked) return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' };
     try {
-      const att = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]');
-      const dayMs = days(1);
-      const buckets: { from: number; to: number; date: Date }[] = validDays.map(d => ({ from: d.getTime(), to: d.getTime()+dayMs, date: d }));
+      // 1. Cargar registros (multi-formato) usando claves estándar.
+      let raw: any[] = [];
+      try { const { LocalStorageManager } = require('@/lib/education-utils'); raw = LocalStorageManager.getAttendance() || []; } catch { raw = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]'); }
+      if (!Array.isArray(raw)) return { presentSeries: [], absentSeries: [], labels: [] };
 
-      const isInBucket = (ts: number, b: { from: number; to: number }) => ts >= b.from && ts < b.to;
-      const parseDateAny = (s: any): number => {
-        if (!s) return 0;
-        if (typeof s === 'number') return s; // epoch ms
-        if (typeof s === 'string') {
-          // Si ya es ISO o similar, Date.parse
-          if (s.includes('T') || s.includes(':') || s.includes('/')) {
-            const t = Date.parse(s);
-            return Number.isNaN(t) ? 0 : t;
-          }
-          // Formato YYYY-MM-DD
-          const parts = s.split('-').map(Number);
-          const Y = parts[0]; const M = parts[1]; const D = parts[2];
-          if (Y && M && D) return new Date(Y, (M || 1) - 1, D || 1).getTime();
-          const t = Date.parse(s);
-          return Number.isNaN(t) ? 0 : t;
+      const parseTs = (r: any): number => {
+        const v = r.timestamp || r.date || r.when || r.createdAt || r.updatedAt;
+        if (!v) return 0;
+        if (typeof v === 'number') return v;
+        if (typeof v === 'string') {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return new Date(v + 'T00:00:00').getTime();
+          const t = Date.parse(v); return Number.isNaN(t) ? 0 : t;
         }
         return 0;
       };
 
-      const filtered = (att as any[]).filter(a => {
-        // Profesor (si viene en registro)
-        if (teacherUsername && a.teacherUsername && a.teacherUsername !== teacherUsername) return false;
-        // Curso / Sección desde filtros superiores
-        const cs = a.course || a.courseSectionId;
-        const cid = String(a.courseId || (typeof cs === 'string' ? cs.split('-').slice(0,-1).join('-') : ''));
-        const sid = String(a.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
+      // 2. Filtrar por rango + curso/ sección
+      const filtered = raw.filter(r => {
+        const ts = parseTs(r); if (!ts || ts < fromTs || ts > toTs) return false;
+        const cs = r.course || r.courseSectionId;
+        const cid = String(r.courseId || (typeof cs === 'string' ? cs.split('-').slice(0, -1).join('-') : ''));
+        const sid = String(r.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
         if (filters?.courseId && cid !== String(filters.courseId)) return false;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
-        // Tiempo dentro del rango seleccionado (fromTs..toTs)
-        const t = a.timestamp ? (typeof a.timestamp === 'number' ? a.timestamp : Date.parse(a.timestamp)) : parseDateAny(a.date);
-        if (Number.isNaN(t)) return false;
-        return t >= fromTs && t <= toTs;
+        return true;
       });
 
-      const seriesVals: number[] = [];
-      const labelsStr: string[] = [];
+      // 3. Index por día (YYYY-MM-DD) solo si corresponde a día lectivo válido
+  const keyOfDay = (d: Date) => d.toISOString().slice(0,10);
+      const validSet = new Set(validDays.map(d => keyOfDay(d)));
+      const mapDay = new Map<string, any[]>();
+      filtered.forEach(r => {
+        const ts = parseTs(r); if (!ts) return;
+  const d = new Date(ts); // sin normalizar horas; clave UTC elimina desfase
+        const k = keyOfDay(d);
+        if (!validSet.has(k)) return; // excluir días fuera del calendario
+        if (!mapDay.has(k)) mapDay.set(k, []);
+        mapDay.get(k)!.push(r);
+      });
 
-      buckets.forEach(b => {
-        const dayRecs = filtered.filter(a => {
-          const t = a.timestamp ? (typeof a.timestamp === 'number' ? a.timestamp : Date.parse(a.timestamp)) : parseDateAny(a.date);
-          return isInBucket(t, b);
+      const activeKeys = Array.from(mapDay.keys()).sort();
+      // Total de estudiantes (para porcentaje year actual y cálculo de ausentes)
+      let studentBase = 0;
+      try { const users = JSON.parse(localStorage.getItem('smart-student-users')||'[]'); if (Array.isArray(users)) studentBase = users.filter((u:any)=>u?.role==='student').length; } catch {}
+
+      if (isPastYear) {
+        // Agregación mensual (todos los meses que tengan al menos un día lectivo en el calendario del rango seleccionado).
+        const monthAgg: Record<string,{present:number; days:number}> = {};
+        const monthSet = new Set<string>();
+        validDays.forEach(d => {
+          const yy = d.getFullYear();
+          const mm = String(d.getMonth()+1).padStart(2,'0');
+          const mKey = `${yy}-${mm}`;
+          monthSet.add(mKey);
+          if(!monthAgg[mKey]) monthAgg[mKey] = { present:0, days:0 };
+          const dayKey = `${yy}-${mm}-${String(d.getDate()).padStart(2,'0')}`;
+          if (!mapDay.has(dayKey)) return; // sin registros ese día
+          const recs = mapDay.get(dayKey)!;
+          const presentIds = new Set<string>();
+          let maxCount = 0;
+          recs.forEach(r => {
+            if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
+              r.presentStudents.forEach((ps: any) => {
+                const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+                if (pid) presentIds.add(pid);
+              });
+              if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
+            } else if (r.status === 'present' || r.present === true) {
+              const pid = String(r.studentId || r.studentUsername || r.username || '').toLowerCase();
+              if (pid) presentIds.add(pid);
+            }
+            if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
+          });
+          let present = presentIds.size; if (maxCount > present) present = maxCount;
+          monthAgg[mKey].present += present;
+          monthAgg[mKey].days += 1;
         });
-        const total = dayRecs.length;
-        const present = dayRecs.filter(a => a.status === 'present').length;
-        const pct = total > 0 ? Math.round((present / total) * 100) : 0;
-        seriesVals.push(pct);
-        const d = new Date(b.from);
-        labelsStr.push(`${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}`);
-      });
-
-      // Fallback demo: si no hay datos o todos 0, generar histórico aleatorio estable
-      const hasSignal = seriesVals.some(v => v > 0);
-      if (!hasSignal) {
-  const seed = (teacherUsername || 'demo') + '|' + String(fromTs) + '|' + String(toTs) + '|' + JSON.stringify(filters || {});
-        let h = 2166136261;
-        for (let i = 0; i < seed.length; i++) { h ^= seed.charCodeAt(i); h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24); }
-        const rnd = () => {
-          // xorshift32 simple
-          h ^= h << 13; h ^= h >>> 17; h ^= h << 5; return ((h >>> 0) % 1000) / 1000;
-        };
-        const synth: number[] = [];
-        let base = 82 + Math.round(rnd() * 10); // 82-92%
-        for (let i = 0; i < buckets.length; i++) {
-          const drift = (rnd() - 0.5) * 4; // +-2%
-          base = Math.max(60, Math.min(98, base + drift));
-          // ocasionales bajones
-          const shock = rnd() < 0.06 ? -10 - rnd() * 10 : 0;
-          const val = Math.round(Math.max(40, Math.min(99, base + shock)));
-          synth.push(val);
-        }
-        return { series: synth, labels: labelsStr };
+        const monthNamesShortES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+        const monthNamesShortEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+        const names = language === 'en' ? monthNamesShortEN : monthNamesShortES;
+        const keys = Array.from(monthSet).sort();
+        const presentVals:number[] = []; const absentVals:number[] = []; const labelsStr:string[] = [];
+        keys.forEach(key => { const [y,m] = key.split('-').map(Number); const agg = monthAgg[key];
+          const pres = agg.present;
+          const abs = (studentBase>0) ? Math.max(0, (agg.days * studentBase) - pres) : 0;
+          presentVals.push(pres); absentVals.push(abs); labelsStr.push(`${names[(m||1)-1]} ${String(y).slice(-2)}`); });
+        return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'monthly' };
       }
-      return { series: seriesVals, labels: labelsStr };
-    } catch {
-      return { series: [], labels: [] };
-    }
-  }, [period, teacherUsername, fromTs, toTs, JSON.stringify(filters), validDays.length]);
+      // Diario (año actual)
+      const presentVals: number[] = []; const absentVals: number[] = []; const labelsStr: string[] = [];
+      activeKeys.forEach(k => {
+        const recs = mapDay.get(k)!;
+        const presentIds = new Set<string>();
+        let maxCount = 0;
+        recs.forEach(r => {
+          if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
+            r.presentStudents.forEach((ps: any) => {
+              const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+              if (pid) presentIds.add(pid);
+            });
+            if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
+          } else if (r.status === 'present' || r.present === true) {
+            const pid = String(r.studentId || r.studentUsername || r.username || '').toLowerCase();
+            if (pid) presentIds.add(pid);
+          }
+          if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
+        });
+        let present = presentIds.size; if (maxCount > present) present = maxCount;
+  const [Y,M,D] = k.split('-');
+  labelsStr.push(`${D}/${M}`); // DD/MM real (UTC)
+        if (studentBase>0) {
+          const presPct = Number(((present / studentBase) * 100).toFixed(1));
+          presentVals.push(presPct);
+          const absPct = Number((100 - presPct).toFixed(1));
+          absentVals.push(Math.max(0, absPct));
+        } else {
+          presentVals.push(present);
+          absentVals.push(0);
+        }
+      });
+      return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' };
+    } catch { return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' }; }
+  }, [teacherUsername, fromTs, toTs, JSON.stringify(filters), validDays.length, language, isPastYear, blocked]);
 
   // Meses visibles en el rango (para footer)
   const monthNamesES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
   const monthNamesEN = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const monthsShown = useMemo(() => {
-    // Contar días válidos por mes dentro del rango
+    // Contar únicamente días con registros (series) por mes
     const counts: Record<string, number> = {};
-    validDays.forEach(d => {
-      const key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+    labels.forEach((lab, idx) => {
+      // lab = DD/MM -> inferir año desde rango fromTs
+      const d = presentSeries[idx];
+      const date = new Date(fromTs); // aproximar año
+      const [, MM] = lab.split('/');
+      const key = `${date.getFullYear()}-${MM}`;
       counts[key] = (counts[key] || 0) + 1;
     });
     const keys = Object.keys(counts).sort();
-    const total = validDays.length || 1;
+    const total = labels.length || 1;
     const names = language === 'en' ? monthNamesEN : monthNamesES;
     const segments = keys.map(key => {
-      const [y,m] = key.split('-').map(Number);
+      const [y,m] = key.split('-');
       const widthPct = (counts[key] / total) * 100;
-      return { key, label: `${names[(m||1)-1]} ${y}`, widthPct };
+      return { key, label: `${names[Number(m)-1]} ${y}`, widthPct };
     });
-    // Posición del día actual dentro del rango (si aplica)
-    let todayPct: number | undefined;
-    if (validDays.length > 0) {
-      const today = new Date(); today.setHours(0,0,0,0);
-      const idx = validDays.findIndex(d => d.getTime() === today.getTime());
-      const pos = idx >= 0 ? idx : -1;
-      if (pos >= 0 && total > 1) todayPct = (pos / (total - 1)) * 100;
-    }
-    return { segments, todayPct };
-  }, [validDays, language]);
+    return { segments, todayPct: undefined as number | undefined };
+  }, [labels, presentSeries, fromTs, language]);
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center justify-between">
-          <span>
-            {
-              titleSummary
-                ? `${t('cardAttendanceTitle','Asistencia')} - ${titleSummary}`
-                : t('attendanceOverTime','Asistencia en el tiempo')
-            }
-          </span>
+          <span>{`${t('cardAttendanceTitle','Asistencia')} - ${year}${titleSummary ? ' • ' + titleSummary : ''}`}</span>
         </CardTitle>
       </CardHeader>
       <CardContent>
-        {series.length > 0 ? (
-          <TrendChart data={series} labels={labels} color={'#34D399'} height={200} />
+        {blocked ? (
+          <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('removeFiltersToSeeAttendance','Quita todos los filtros para ver la asistencia diaria')}</p>
+    ) : presentSeries.length > 0 ? (
+          <TrendChart
+      data={viewMode==='present' ? presentSeries : absentSeries}
+      labels={labels}
+      color={viewMode==='present' ? '#34D399' : '#F87171'}
+            height={200}
+            valueFormat={(v)=> isPastYear ? String(v) : `${v.toFixed(1)}%`}
+            percentGrid={!isPastYear}
+            yAxis={!isPastYear}
+          />
         ) : (
           <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
         )}
-        {/* Meses mostrados (pie) alineados al eje X del gráfico */}
-        <div className="mt-3 relative select-none">
-          {/* Marcador del día actual, si cae dentro del rango */}
-          {typeof monthsShown.todayPct === 'number' && (
-            <div className="absolute top-0 bottom-0 w-px bg-emerald-400/70" style={{ left: `${monthsShown.todayPct}%` }} />
-          )}
-          <div className="flex text-[11px] text-muted-foreground">
-            {monthsShown.segments.map(seg => (
-              <div key={seg.key} style={{ width: `${seg.widthPct}%` }} className="border-r border-zinc-300 dark:border-zinc-700 text-center px-1">
-                <span>{seg.label}</span>
-              </div>
-            ))}
-          </div>
+        {/* Toggle Presentes/Ausentes */}
+        <div className="mt-3 flex gap-2">
+      {(['present','absent'] as const).map(modeOpt => (
+            <button
+              key={modeOpt}
+              type="button"
+              onClick={()=>setViewMode(modeOpt)}
+        className={`px-3 py-1 rounded-md text-xs font-medium transition border ${viewMode===modeOpt ? (modeOpt==='present' ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-red-600 text-white border-red-500') : 'bg-muted/30 border-border hover:bg-muted/50'}`}
+            >
+              {modeOpt==='present' ? t('presentes','Presentes') : t('ausentes','Ausentes')}
+            </button>
+          ))}
         </div>
+        {mode === 'daily' && (
+          <div className="mt-3 relative select-none">
+            {typeof monthsShown.todayPct === 'number' && (
+              <div className="absolute top-0 bottom-0 w-px bg-emerald-400/70" style={{ left: `${monthsShown.todayPct}%` }} />
+            )}
+            <div className="flex text-[11px] text-muted-foreground">
+              {monthsShown.segments.map(seg => (
+                <div key={seg.key} style={{ width: `${seg.widthPct}%` }} className="border-r border-zinc-300 dark:border-zinc-700 text-center px-1">
+                  <span>{seg.label}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );
@@ -3245,7 +3316,14 @@ export default function TeacherStatisticsPage() {
                 return (
                   <button
                     key={p}
-                    onClick={() => !disabled && setPeriod(p)}
+                    onClick={() => {
+                      if (disabled) return;
+                      if (p !== 'all' && period === p) {
+                        setPeriod('all');
+                      } else {
+                        setPeriod(p);
+                      }
+                    }}
                     disabled={disabled}
                     className={`text-[11px] px-2 py-0.5 rounded border transition ${period === p ? 'bg-rose-600 text-white border-transparent' : 'bg-transparent text-rose-700 dark:text-rose-200 border-rose-300 dark:border-rose-700'} ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:bg-rose-100 dark:hover:bg-rose-800/40'}`}
                     title={disabled ? t('onlyCurrentYear','Solo disponible para año actual') : (p === 'all' ? t('allTime', 'Todo') : p)}
@@ -3880,35 +3958,62 @@ export default function TeacherStatisticsPage() {
             sectionId: adminSection !== 'all' ? adminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
             level: selectedLevel !== 'all' ? selectedLevel : undefined,
           }}
+          blocked={hasActiveFilters}
+          year={selectedYear}
           titleSummary={(() => {
-            const parts: string[] = [];
-            if (semester !== 'all') parts.push(semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre'));
-            if (semester !== 'all') parts.push(semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre'));
-            if (subjectFilter !== 'all') parts.push(t('subject','Asignatura'));
-            // Intentar obtener etiqueta de curso y sección
-            let label = '';
+            // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
+            const bullets: string[] = [];
+            const semStr = semester !== 'all' ? (semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre')) : '';
+            if (semStr) bullets.push(semStr.replace(' Semestre',' Sem'));
+
+            // Resolver etiquetas curso y sección
+            let courseLabel = '';
             if (adminCourse !== 'all') {
               try {
-                const courses = [...JSON.parse(localStorage.getItem('smart-student-admin-courses')||'[]'), ...JSON.parse(localStorage.getItem('smart-student-courses')||'[]')];
-                const c = courses.find((x:any)=> String(x?.id) === String(adminCourse));
-                label = c?.fullName || c?.displayName || c?.longName || c?.label || c?.gradeName || c?.name || String(adminCourse);
+                const courses = [
+                  ...JSON.parse(localStorage.getItem(`smart-student-admin-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-courses')||'[]'),
+                  ...JSON.parse(localStorage.getItem(`smart-student-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-courses')||'[]')
+                ];
+                const c = courses.find((x:any)=> String(x?.id||x?.courseId) === String(adminCourse));
+                courseLabel = c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || '';
               } catch {}
             } else if (selectedCourse !== 'all') {
               const tc = teacherCourses.find(t=> t.id === selectedCourse);
-              label = tc?.label || label;
+              courseLabel = tc?.label || '';
             }
-            if (label) parts.push(label);
+
+            // Obtener sección (sin palabra sección) y anexarla directo al curso
+            let secSuffix = '';
             if (adminSection !== 'all') {
               try {
-                const sections = [...JSON.parse(localStorage.getItem('smart-student-admin-sections')||'[]'), ...JSON.parse(localStorage.getItem('smart-student-sections')||'[]')];
+                const sections = [
+                  ...JSON.parse(localStorage.getItem(`smart-student-admin-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-sections')||'[]'),
+                  ...JSON.parse(localStorage.getItem(`smart-student-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-sections')||'[]')
+                ];
                 const s = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(adminSection));
-                const secName = (s?.fullName || s?.displayName || s?.longName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
-                if (secName) parts.push(secName);
+                const secName = (s?.shortName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
+                if (secName) secSuffix = secName;
               } catch {}
-            } else if (selectedCourse !== 'all') {
-              // selectedCourse ya incluye sección en la etiqueta
             }
-            return parts.join(' ');
+
+            // Nivel solo si NO hay curso o el label no contiene 'básic'/'media'
+            if (!courseLabel && selectedLevel !== 'all') {
+              bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+            } else if (courseLabel) {
+              const lower = courseLabel.toLowerCase();
+              if (selectedLevel !== 'all' && !/básic|basic|medio|media/.test(lower)) {
+                bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+              }
+            }
+
+            if (courseLabel) {
+              bullets.push(`${courseLabel}${secSuffix ? ` ${secSuffix}` : ''}`.trim());
+            }
+
+            // Periodo (2025) al final si aplica
+            if (period !== 'all' && selectedYear === 2025) bullets.push(period);
+
+            return bullets.join(' • ');
           })()}
         />
 
