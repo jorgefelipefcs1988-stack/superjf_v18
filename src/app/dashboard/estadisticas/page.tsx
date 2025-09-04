@@ -906,6 +906,31 @@ function AttendanceTrendCard({
       };
 
       // 2. Filtrar por rango + curso/ sección
+      // Preparar mapa courseId -> level para poder filtrar por nivel (básica / media)
+      const courseLevelMap: Record<string,string> = (() => {
+        const map: Record<string,string> = {};
+        try {
+          // Intentar usar LocalStorageManager por año específico
+          try {
+            const { LocalStorageManager } = require('@/lib/education-utils');
+            const yearCourses = LocalStorageManager.getCoursesForYear?.(year) || [];
+            yearCourses.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+            if (Object.keys(map).length === 0) {
+              const legacy = JSON.parse(localStorage.getItem('smart-student-courses')||'[]');
+              if (Array.isArray(legacy)) legacy.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+            }
+          } catch {
+            const yearKey = `smart-student-courses-${year}`;
+            const arrYear = JSON.parse(localStorage.getItem(yearKey)||'[]');
+            if (Array.isArray(arrYear)) arrYear.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+            if (Object.keys(map).length === 0) {
+              const legacy = JSON.parse(localStorage.getItem('smart-student-courses')||'[]');
+              if (Array.isArray(legacy)) legacy.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+            }
+          }
+        } catch { /* ignore */ }
+        return map;
+      })();
       const filtered = raw.filter(r => {
         const ts = parseTs(r); if (!ts || ts < fromTs || ts > toTs) return false;
         const cs = r.course || r.courseSectionId;
@@ -913,6 +938,11 @@ function AttendanceTrendCard({
         const sid = String(r.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
         if (filters?.courseId && cid !== String(filters.courseId)) return false;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
+        if (filters?.level) {
+          if (!cid) return false;
+            const lvl = courseLevelMap[cid];
+            if (lvl !== filters.level) return false;
+        }
         return true;
       });
 
