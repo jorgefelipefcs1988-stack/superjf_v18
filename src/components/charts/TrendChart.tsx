@@ -13,6 +13,7 @@ type TrendChartProps = {
   valueFormat?: (v: number) => string;
   percentGrid?: boolean; // draw horizontal grid at 0..100 step 20 and fix scale to 0..100
   yAxis?: boolean; // draw a left y-axis with 0..100 labels (used with percentGrid)
+  highlightLastValue?: boolean; // show label near last numeric point
 };
 
 function useResizeObserver<T extends HTMLElement>() {
@@ -51,7 +52,7 @@ function catmullRom2bezier(points: [number, number][], closed = false): string {
   return d.join(" ");
 }
 
-export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis }: TrendChartProps) {
+export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis, highlightLastValue }: TrendChartProps) {
   const { ref, rect } = useResizeObserver<HTMLDivElement>();
   const width = rect?.width ?? 0;
   const numeric = data.map(v => (typeof v === 'number' && isFinite(v) ? v : null)).filter(v => v != null) as number[];
@@ -165,6 +166,32 @@ export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))"
         {linePaths.map((lp, i) => lp && (
           <path key={i} d={lp} fill="none" stroke={color} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" />
         ))}
+
+        {/* Static last value label */}
+        {highlightLastValue && (() => {
+          let lastIdx = -1;
+          for (let i = data.length - 1; i >= 0; i--) {
+            if (typeof data[i] === 'number' && isFinite(data[i] as number)) { lastIdx = i; break; }
+          }
+          if (lastIdx === -1) return null;
+          const v = data[lastIdx] as number;
+          const x = xOf(lastIdx);
+          const y = yOf(v);
+          const label = valueFormat ? valueFormat(v) : String(v);
+          const approxWidth = label.length * 6 + 10; // crude text width estimation
+          // Position box so it doesn't overflow right edge
+          const boxX = Math.min(x - 5, padding.l + w - approxWidth);
+          const boxY = y - 24; // above point
+          return (
+            <g className="pointer-events-none" key="last-value">
+              <circle cx={x} cy={y} r={4} fill="#fff" stroke={color} strokeWidth={2} />
+              <g>
+                <rect x={boxX} y={boxY} width={approxWidth} height={18} rx={4} fill="var(--background, #111827)" fillOpacity={0.85} stroke={color} strokeOpacity={0.4} />
+                <text x={boxX + approxWidth / 2} y={boxY + 12} fontSize={11} textAnchor="middle" fontWeight={600} fill={color}>{label}</text>
+              </g>
+            </g>
+          );
+        })()}
         {/* Hover crosshair and dot */}
         {hover && (
           <g>

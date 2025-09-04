@@ -853,14 +853,54 @@ export default function Configuration() {
         if (noUsers && noStudentAssignments) {
           // Mostrar 0% y limpiar posibles artefactos huérfanos de asistencia de ese año
           attSummary = { days: 0, studentsCount: 0, total: 0, present: 0, percent: 0 } as any;
+          // Limpieza profunda de asistencia (todas las representaciones)
           try {
-            LocalStorageManager.clearAttendanceForYear(selectedYear);
-          } catch {}
-          try {
-            localStorage.removeItem(`smart-student-attendance-summary-${selectedYear}`);
-          } catch {}
-          try {
-            sessionStorage.removeItem(`smart-student-attendance-summary-${selectedYear}`);
+            const deepClearAttendanceYear = (year: number) => {
+              const yearKey = `smart-student-attendance-${year}`;
+              const summaryKey = `smart-student-attendance-summary-${year}`;
+              const globalKey = 'smart-student-attendance';
+              // 1. Clave per-year y artefactos chunked/shards
+              const removeArtifacts = (baseKey: string) => {
+                try { localStorage.removeItem(baseKey); } catch {}
+                const suffixes = ['__parts','__where','__meta'];
+                suffixes.forEach(s => { try { localStorage.removeItem(baseKey + s); } catch {} });
+                let idx = 0; // part shards
+                while (localStorage.getItem(`${baseKey}__part_${idx}`) !== null) { try { localStorage.removeItem(`${baseKey}__part_${idx}`); } catch {}; idx++; }
+                idx = 0; // shard style
+                while (localStorage.getItem(`${baseKey}__shard_${idx}`) !== null) { try { localStorage.removeItem(`${baseKey}__shard_${idx}`); } catch {}; idx++; }
+              };
+              removeArtifacts(yearKey);
+              // 2. Clave compacta (exceptions-v1/v2) puede residir dentro de yearKey o global; asegurar ambos
+              try { LocalStorageManager.clearAttendanceForYear(year); } catch {}
+              // 3. Resumen local & session
+              try { localStorage.removeItem(summaryKey); } catch {}
+              try { sessionStorage.removeItem(summaryKey); } catch {}
+              // 4. Si la asistencia global incluye filas de otros años, reescribir filtrando
+              try {
+                const globalRaw = localStorage.getItem(globalKey);
+                if (globalRaw) {
+                  try {
+                    const arr = JSON.parse(globalRaw);
+                    if (Array.isArray(arr)) {
+                      const filtered = arr.filter((r:any)=> Number(r.year) !== Number(year));
+                      if (filtered.length === 0) localStorage.removeItem(globalKey); else localStorage.setItem(globalKey, JSON.stringify(filtered));
+                    }
+                  } catch { /* ignore corrupt */ }
+                }
+              } catch {}
+              // 5. Cualquier clave residual que contenga el patrón attendance-year en nombre extendido
+              try {
+                const pattern = new RegExp(`^smart-student-attendance-${year}(__|$)`);
+                const toRemove: string[] = [];
+                for (let i=0;i<localStorage.length;i++) {
+                  const k = localStorage.key(i); if (!k) continue; if (pattern.test(k)) toRemove.push(k);
+                }
+                toRemove.forEach(k=> { try { localStorage.removeItem(k); } catch {} });
+              } catch {}
+              // 6. Disparar evento
+              try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'deep-clear', year } })); } catch {}
+            };
+            deepClearAttendanceYear(selectedYear);
           } catch {}
         }
       } catch {}

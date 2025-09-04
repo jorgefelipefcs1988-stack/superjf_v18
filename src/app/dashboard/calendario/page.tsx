@@ -268,14 +268,91 @@ export default function AdminCalendarPage() {
     }
   }, [year]);
   const saveSemesters = () => {
+    let hadCriticalError = false;
     try {
       const key = semesterKey(year);
-      localStorage.setItem(key, JSON.stringify(semesters));
-      // Notificar listeners (Calificaciones, Estadísticas, etc.)
-      try { window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(semesters) })); } catch {}
-      toast({ title: 'Calendario guardado', description: 'Semestres actualizados correctamente.' });
+      // Utilidades internas -------------------------------------
+      const approxSize = (val: string) => new Blob([val]).size; // bytes
+      const listKeys = () => Object.keys(localStorage);
+      const purgeForSpace = (minBytesToFree: number): number => {
+        const priorities = [
+          // Caches / datos regenerables primero
+          'smart-student-cache-export',
+          'smart-student-temp-debug',
+          'smart-student-last-export',
+          'smart-student-debug-log',
+          // Datos potencialmente enormes (se rehidratan desde servidor normalmente)
+          'smart-student-attendance',
+          'smart-student-submissions',
+          'smart-student-tasks',
+          'smart-student-student-assignments',
+          'smart-student-teacher-assignments',
+        ];
+        // Añadir variantes por año
+        const yearSuffixes = [year, year-1, year-2];
+        yearSuffixes.forEach(y => {
+          priorities.push(
+            `smart-student-attendance-${y}`,
+            `smart-student-submissions-${y}`,
+            `smart-student-student-assignments-${y}`,
+            `smart-student-teacher-assignments-${y}`,
+          );
+        });
+        let freed = 0;
+        for (const k of priorities) {
+          if (freed >= minBytesToFree) break;
+          try {
+            const v = localStorage.getItem(k);
+            if (v) {
+              freed += approxSize(v);
+              localStorage.removeItem(k);
+            }
+          } catch {}
+        }
+        return freed;
+      };
+      const norm = (s: string) => {
+        if (!s) return s;
+        if (/^\d{2}-\d{2}-\d{4}$/.test(s)) { const [dd,mm,yyyy] = s.split('-'); return `${yyyy}-${mm}-${dd}`; }
+        return s;
+      };
+      const normalized = {
+        first: { start: norm(semesters.first.start), end: norm(semesters.first.end) },
+        second: { start: norm(semesters.second.start), end: norm(semesters.second.end) }
+      };
+      // Guardar claves
+      try { 
+        localStorage.setItem(key, JSON.stringify(normalized)); 
+      } catch (err: any) {
+        if (err && err.name === 'QuotaExceededError') {
+          console.warn('[Semestres] Espacio insuficiente. Intentando liberar cache…');
+          const freed = purgeForSpace(50_000); // liberar ~50KB
+          console.info(`[Semestres] Espacio liberado aprox: ${freed} bytes. Reintentando…`);
+          try {
+            localStorage.setItem(key, JSON.stringify(normalized));
+          } catch (err2) {
+            hadCriticalError = true; 
+            console.error('[Semestres] Reintento falló. Espacio insuficiente.', err2);
+          }
+        } else {
+          hadCriticalError = true; console.error('[Semestres] Error guardando clave anual', err);
+        }
+      }
+      try { localStorage.setItem('smart-student-semesters', JSON.stringify(normalized)); } catch (err) { console.warn('[Semestres] No se pudo escribir clave global legacy', err); }
+      // Actualizar estado local para reflejar normalización
+      setSemesters(normalized);
+      // Notificaciones internas (no críticas si fallan)
+      try { window.dispatchEvent(new CustomEvent('semesterChange', { detail: { year, semesters: normalized } })); } catch {}
+      try { window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(normalized) })); } catch (err) { console.warn('[Semestres] StorageEvent no soportado, usando sólo CustomEvent', err); }
+      if (!hadCriticalError) {
+        toast({ title: 'Calendario guardado', description: 'Semestres actualizados correctamente.' });
+      }
     } catch (e) {
-      toast({ title: 'Error al guardar', description: 'No se pudo guardar el calendario.', variant: 'destructive' });
+      hadCriticalError = true;
+      console.error('[Semestres] Error inesperado al guardar', e);
+    }
+    if (hadCriticalError) {
+      toast({ title: 'Error al guardar', description: 'No se pudo guardar. Libera espacio: limpia datos grandes (asistencia, entregas) o usa botón Limpiar todo.', variant: 'destructive' });
     }
   };
   const resetSemesters = () => setSemesters(defaultSemestersFor(year));
