@@ -617,6 +617,8 @@ function AttendanceTrendCard({
   };
   // Filtro visual: serie de Presentes o Ausentes
   const [viewMode, setViewMode] = useState<'present'|'absent'>('present');
+  // Debug temporal para diagnosticar filtros de semestre + nivel
+  const [showDebug, setShowDebug] = useState(false);
   // Tick para reaccionar a cambios en la configuración de semestres del Calendario
   const [semTick, setSemTick] = useState(0);
   useEffect(() => {
@@ -633,6 +635,7 @@ function AttendanceTrendCard({
   // Rango de fechas (por semestre si está definido; si no, período)
   const timeWindow = getTimeWindow(period);
   const [fromTs, toTs] = useMemo(() => {
+  const noDimFilters = !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId;
     // Leer semestres definidos en Calendario (usar clave anual específica smart-student-semesters-YYYY con fallback a global antigua)
     const parseYmd = (s?: string): number | undefined => {
       if (!s) return undefined;
@@ -739,6 +742,11 @@ function AttendanceTrendCard({
         return [0,0] as [number, number];
       }
     } catch {}
+    // Si NO hay ningún filtro (semestre, nivel, curso o sección) y estamos en el año actual -> siempre últimos 45 días
+    if (year === new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId) {
+      const nowTs = Date.now();
+      return [nowTs - days(45), nowTs] as [number, number];
+    }
     // Año pasado: rango fijo al año completo seleccionado
     if (year < new Date().getFullYear()) {
       const startYear = new Date(year, 0, 1).getTime();
@@ -751,9 +759,9 @@ function AttendanceTrendCard({
       const lookup = period === '7d' ? 7 : period === '30d' ? 30 : 90; // period solo puede ser 7d,30d,90d aquí
       return [nowTs - days(lookup), nowTs] as [number, number];
     }
-    // Por defecto: mostrar los últimos 45 días para el año actual
+  // Por defecto: mostrar los últimos 45 días para el año actual (incluso si period='all' y no hay filtros dimension)
     const nowTs = Date.now();
-    const f = timeWindow.from ?? (nowTs - days(45));
+  const f = (noDimFilters ? (nowTs - days(45)) : (timeWindow.from ?? (nowTs - days(45))));
     return [f, nowTs] as [number, number];
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [period, JSON.stringify(filters), year, semTick]);
@@ -810,52 +818,8 @@ function AttendanceTrendCard({
   // Serie temporal:
   //  - Año actual: presentes absolutos por día (solo días lectivos con registros reales)
   //  - Años pasados: promedio de presentes por día agregado a nivel mensual (sin fallback)
-  const { presentSeries, absentSeries, labels, mode } = useMemo(() => {
-    if (blocked) return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const };
-    
-    // Generar datos de ejemplo cuando se filtra por semestre pero no hay datos reales
-    if (filters?.semester && validDays.length > 0) {
-      try {
-        // 1. Intentar cargar registros reales primero
-        let raw: any[] = [];
-        try { const { LocalStorageManager } = require('@/lib/education-utils'); raw = LocalStorageManager.getAttendance() || []; } catch { raw = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]'); }
-        
-        // Si no hay datos reales, generar datos de ejemplo para el semestre
-        if (!Array.isArray(raw) || raw.length === 0) {
-          const presentVals: number[] = [];
-          const absentVals: number[] = [];
-          const labelsStr: string[] = [];
-          
-          // Generar datos de asistencia de ejemplo basados en días lectivos del semestre
-          validDays.forEach((day, index) => {
-            const dayOfWeek = day.getDay();
-            // Simular variación realista: lunes y viernes menor asistencia
-            let baseAttendance = 85;
-            if (dayOfWeek === 1) baseAttendance = 78; // Lunes
-            if (dayOfWeek === 5) baseAttendance = 80; // Viernes
-            
-            // Agregar variación aleatoria pero consistente
-            const variation = Math.sin(index * 0.1) * 5;
-            const attendance = Math.max(70, Math.min(95, baseAttendance + variation));
-            
-            presentVals.push(Number(attendance.toFixed(1)));
-            absentVals.push(Number((100 - attendance).toFixed(1)));
-            
-            const [Y, M, D] = day.toISOString().slice(0, 10).split('-');
-            labelsStr.push(`${D}/${M}`);
-          });
-          
-          return { 
-            presentSeries: presentVals, 
-            absentSeries: absentVals, 
-            labels: labelsStr, 
-            mode: 'daily' as const 
-          };
-        }
-      } catch (error) {
-        console.warn('Error generating sample attendance data:', error);
-      }
-    }
+  const { presentSeries, absentSeries, labels, mode, debugInfo } = useMemo(() => {
+    if (blocked) return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} };
     
     try {
       // 1. Cargar registros (multi-formato) usando claves estándar.
@@ -899,6 +863,13 @@ function AttendanceTrendCard({
             const t = d.getTime();
             if (!isNaN(t)) return t;
           }
+          // NUEVO: soportar formato dd/mm/yyyy (ej: 08/08/2025) que puede venir desde exportaciones o ingreso manual
+          if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) {
+            const [dd, mm, yyyy] = v.split('/').map(Number);
+            const d = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0);
+            const t = d.getTime();
+            if (!isNaN(t)) return t;
+          }
           if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return new Date(v + 'T00:00:00').getTime();
           const t = Date.parse(v); return Number.isNaN(t) ? 0 : t;
         }
@@ -931,30 +902,78 @@ function AttendanceTrendCard({
         } catch { /* ignore */ }
         return map;
       })();
+      
+      // DEBUG: Agregar logging para el primer día
+      const isDebugging = filters?.semester === 'S2' && filters?.level === 'basica';
+      if (isDebugging && typeof window !== 'undefined') {
+        console.log('=== DEBUG AttendanceTrendCard ===');
+        console.log('Raw records total:', raw.length);
+        console.log('Raw sample (first 3):', raw.slice(0, 3));
+        console.log('Filters:', filters);
+        console.log('FromTs:', new Date(fromTs), 'ToTs:', new Date(toTs));
+        console.log('CourseLevelMap size:', Object.keys(courseLevelMap).length);
+      }
+      // Filtrado principal de registros crudos por rango (ya refleja semestre si fromTs/toTs vienen del rango del semestre)
       const filtered = raw.filter(r => {
-        const ts = parseTs(r); if (!ts || ts < fromTs || ts > toTs) return false;
+        const ts = parseTs(r);
+        if (!ts) return false;
+        if (ts < fromTs || ts > toTs) return false; // excluye fuera de rango / semestre
         const cs = r.course || r.courseSectionId;
         const cid = String(r.courseId || (typeof cs === 'string' ? cs.split('-').slice(0, -1).join('-') : ''));
         const sid = String(r.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
         if (filters?.courseId && cid !== String(filters.courseId)) return false;
         if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
         if (filters?.level) {
-          if (!cid) return false;
+          // Verificación más estricta para filtro de nivel
+          if (!cid) {
+            // Si no hay courseId, intentar inferir nivel desde estudiantes presentes
+            let hasMatchingLevel = false;
+            if (Array.isArray(r.presentStudents)) {
+              r.presentStudents.forEach((ps: any) => {
+                const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+                if (studentLevelMap[pid] === filters.level) hasMatchingLevel = true;
+              });
+            } else if (r.status === 'present' || r.present === true) {
+              const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
+              if (studentLevelMap[pid] === filters.level) hasMatchingLevel = true;
+            }
+            if (!hasMatchingLevel) return false;
+          } else {
             const lvl = courseLevelMap[cid];
-            if (lvl !== filters.level) return false;
+            if (!lvl || lvl !== filters.level) return false;
+          }
         }
         return true;
       });
 
+      // DEBUG: Logging específico para registros del 01/08
+      if (isDebugging && typeof window !== 'undefined') {
+        const aug1Raw = raw.filter(r => {
+          const d = r.date || r.timestamp || r.when;
+          return d && (String(d).includes('01-08-2025') || String(d).includes('01/08/2025') || String(d).includes('2025-08-01'));
+        });
+        const aug1Filtered = filtered.filter(r => {
+          const d = r.date || r.timestamp || r.when;
+          return d && (String(d).includes('01-08-2025') || String(d).includes('01/08/2025') || String(d).includes('2025-08-01'));
+        });
+        console.log('Aug 1 raw records:', aug1Raw.length, aug1Raw.slice(0, 2));
+        console.log('Aug 1 filtered records:', aug1Filtered.length, aug1Filtered.slice(0, 2));
+        console.log('Total filtered records:', filtered.length);
+      }
+
       // 3. Index por día (YYYY-MM-DD) solo si corresponde a día lectivo válido
-  const keyOfDay = (d: Date) => d.toISOString().slice(0,10);
+      //    Se usa zona local (getFullYear/getMonth/getDate) para evitar desfase por UTC que provocaba que el 01/08 apareciera como día vacío.
+      const keyOfDay = (d: Date) => {
+        return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+      };
       const validSet = new Set(validDays.map(d => keyOfDay(d)));
       const mapDay = new Map<string, any[]>();
       filtered.forEach(r => {
         const ts = parseTs(r); if (!ts) return;
-  const d = new Date(ts); // sin normalizar horas; clave UTC elimina desfase
+        const d = new Date(ts); // Se mantiene hora original; clave se genera en local
         const k = keyOfDay(d);
-        if (!validSet.has(k)) return; // excluir días fuera del calendario
+  // En vista de semestre mantenemos estrictamente días lectivos; en vistas de periodo (45d / 7d / 30d / 90d) aceptamos cualquier día con registros.
+  if (filters?.semester && !validSet.has(k)) return; // excluir sólo si es vista semestre
         if (!mapDay.has(k)) mapDay.set(k, []);
         mapDay.get(k)!.push(r);
       });
@@ -962,10 +981,129 @@ function AttendanceTrendCard({
   const activeKeys = Array.from(mapDay.keys()).sort();
   // Si está filtrado por semestre queremos mostrar todos los días lectivos del rango, aunque no tengan registros todavía
   const fullSemesterKeys = (filters?.semester ? validDays.map(d => keyOfDay(d)) : activeKeys);
-  const dayKeysForSeries = (filters?.semester ? Array.from(new Set(fullSemesterKeys.concat(activeKeys))).sort() : activeKeys);
-      // Total de estudiantes (para porcentaje year actual y cálculo de ausentes)
+      const noDimFilters = !filters?.semester && !filters?.courseId && !filters?.sectionId && !filters?.level;
+      // Si no hay filtros (vista default) incluir todos los días lectivos del rango aunque no haya registros para dar contexto temporal
+      const dayKeysForSeries = filters?.semester
+        ? Array.from(new Set(fullSemesterKeys.concat(activeKeys))).sort()
+        : activeKeys; // fuera de semestre sólo días con registros reales para evitar 0% falsos
+
+      // Recortar días iniciales sin registros para evitar un primer punto 0% artificial (especialmente 01/08).
+      let trimmedDayKeys = dayKeysForSeries;
+      if (trimmedDayKeys.length) {
+        const firstIdxWithData = trimmedDayKeys.findIndex(k => mapDay.has(k));
+        if (firstIdxWithData > 0) {
+          trimmedDayKeys = trimmedDayKeys.slice(firstIdxWithData);
+        }
+      }
+      // Total de estudiantes (para porcentaje y cálculo de ausentes) + mapa estudiante->nivel
       let studentBase = 0;
-      try { const users = JSON.parse(localStorage.getItem('smart-student-users')||'[]'); if (Array.isArray(users)) studentBase = users.filter((u:any)=>u?.role==='student').length; } catch {}
+      let studentLevelMap: Record<string, Level> = {};
+      try {
+        let allStudents: any[] = [];
+        try { const { LocalStorageManager } = require('@/lib/education-utils'); allStudents = LocalStorageManager.getStudentsForYear?.(year) || []; } catch {}
+        if (!Array.isArray(allStudents) || allStudents.length === 0) {
+          const legacy = JSON.parse(localStorage.getItem('smart-student-students')||'[]');
+          if (Array.isArray(legacy)) allStudents = legacy;
+        }
+        if ((!Array.isArray(allStudents) || allStudents.length === 0)) {
+          const usersGlobal = JSON.parse(localStorage.getItem('smart-student-users')||'[]');
+          if (Array.isArray(usersGlobal)) allStudents = usersGlobal.filter((u:any)=>u?.role==='student');
+        }
+        if (Array.isArray(allStudents)) {
+          // Construir mapa de nivel
+          allStudents.forEach(st => {
+            const cid = String(st.courseId || '');
+            const lvl: any = st.level || courseLevelMap[cid];
+            if (lvl === 'basica' || lvl === 'media') {
+              const ids: string[] = [];
+              if (st.id) ids.push(String(st.id));
+              if (st.studentId) ids.push(String(st.studentId));
+              if (st.username) ids.push(String(st.username));
+              if (st.rut) ids.push(String(st.rut));
+              ids.forEach(k => { if (k) studentLevelMap[k.toLowerCase()] = lvl; });
+            }
+          });
+          // Aplicar filtros
+          let filteredStudents = [...allStudents];
+          filteredStudents = filteredStudents.filter(st => {
+            const cid = String(st.courseId || '');
+            const sid = String(st.sectionId || '');
+            if (filters?.courseId && cid !== String(filters.courseId)) return false;
+            if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
+            if (filters?.level) {
+              const primaryKey = String(st.id || st.studentId || st.username || st.rut || '').toLowerCase();
+              const lvl = studentLevelMap[primaryKey] || courseLevelMap[cid];
+              if (lvl !== filters.level) return false;
+            }
+            return true;
+          });
+          studentBase = filteredStudents.length;
+        }
+      } catch { /* ignore */ }
+      // Ajuste: si hay semestre + nivel, limitar base a estudiantes que tienen al menos un registro dentro del semestre (evita inflar % con alumnos sin clases en el semestre aún)
+      let debugInfo: any = {};
+      if (filters?.semester && filters.level && studentBase > 0) {
+        try {
+          const activeIds = new Set<string>();
+          filtered.forEach(r => {
+            if (Array.isArray(r.presentStudents)) {
+              r.presentStudents.forEach((ps:any)=>{ 
+                const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase(); 
+                if(pid && studentLevelMap[pid] === filters.level) activeIds.add(pid); 
+              });
+            } else if (r.status === 'present' || r.present === true) {
+              const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase(); 
+              if(pid && studentLevelMap[pid] === filters.level) activeIds.add(pid);
+            }
+          });
+          // Debug info
+          debugInfo = {
+            originalBase: studentBase,
+            activeStudents: activeIds.size,
+            filteredRecords: filtered.length,
+            levelFilter: filters.level,
+            semesterFilter: filters.semester,
+            courseLevelMapSize: Object.keys(courseLevelMap).length,
+            studentLevelMapSize: Object.keys(studentLevelMap).length,
+            sampleCourseLevel: Object.keys(courseLevelMap).slice(0, 3).map(k => `${k}:${courseLevelMap[k]}`),
+            sampleStudentLevel: Object.keys(studentLevelMap).slice(0, 3).map(k => `${k}:${studentLevelMap[k]}`)
+          };
+          // Recontar sólo alumnos de la base original que aparecen al menos una vez CON EL NIVEL CORRECTO
+          if (activeIds.size > 0) studentBase = activeIds.size;
+        } catch { /* ignore */ }
+      }
+
+      // Fallback inferido desde asistencia si hay filtro de nivel y base=0
+      if (filters?.level && studentBase === 0) {
+        const inferred = new Set<string>();
+        filtered.forEach(r => {
+          if (Array.isArray(r.presentStudents)) {
+            r.presentStudents.forEach((ps:any) => {
+              const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+              if (!pid) return;
+              const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(ps?.courseId || r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+              if (lvl === filters.level) inferred.add(pid);
+            });
+          } else if (r.status === 'present' || r.present === true) {
+            const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
+            if (pid) {
+              const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+              if (lvl === filters.level) inferred.add(pid);
+            }
+          }
+        });
+        if (inferred.size > 0) studentBase = inferred.size;
+      }
+
+      // DEBUG adicional después de calcular studentBase final
+      if (isDebugging && typeof window !== 'undefined') {
+        console.log('=== FINAL STUDENT BASE DEBUG ===');
+        console.log('StudentBase calculated:', studentBase);
+        console.log('Valid days in range:', validDays.length);
+  console.log('Days for series (trimmed):', trimmedDayKeys.length, trimmedDayKeys.slice(0, 5));
+        console.log('MapDay keys (days with records):', Array.from(mapDay.keys()).slice(0, 10));
+        console.log('Filters applied:', filters);
+      }
 
       if (isPastYear) {
         // Agregación mensual (todos los meses que tengan al menos un día lectivo en el calendario del rango seleccionado).
@@ -986,16 +1124,28 @@ function AttendanceTrendCard({
             if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
               r.presentStudents.forEach((ps: any) => {
                 const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
-                if (pid) presentIds.add(pid);
+                if (!pid) return;
+                if (filters?.level) {
+                  const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(ps?.courseId || r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+                  if (lvl && lvl !== filters.level) return;
+                }
+                presentIds.add(pid);
               });
+              // Siempre considerar presentCount como posible máximo agregado; luego se limitará por studentBase
               if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
             } else if (r.status === 'present' || r.present === true) {
               const pid = String(r.studentId || r.studentUsername || r.username || '').toLowerCase();
-              if (pid) presentIds.add(pid);
+              if (!pid) return;
+              if (filters?.level) {
+                const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+                if (lvl && lvl !== filters.level) return;
+              }
+              presentIds.add(pid);
             }
             if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
           });
           let present = presentIds.size; if (maxCount > present) present = maxCount;
+          if (studentBase > 0) present = Math.min(present, studentBase);
           monthAgg[mKey].present += present;
           monthAgg[mKey].days += 1;
         });
@@ -1008,11 +1158,11 @@ function AttendanceTrendCard({
           const pres = agg.present;
           const abs = (studentBase>0) ? Math.max(0, (agg.days * studentBase) - pres) : 0;
           presentVals.push(pres); absentVals.push(abs); labelsStr.push(`${names[(m||1)-1]} ${String(y).slice(-2)}`); });
-        return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'monthly' };
+        return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'monthly', debugInfo: {} };
       }
       // Diario (año actual)
       const presentVals: number[] = []; const absentVals: number[] = []; const labelsStr: string[] = [];
-      dayKeysForSeries.forEach(k => {
+  trimmedDayKeys.forEach((k: string, dayIndex: number) => {
         const recs = mapDay.get(k) || [];
         const presentIds = new Set<string>();
         let maxCount = 0;
@@ -1021,67 +1171,72 @@ function AttendanceTrendCard({
             if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
               r.presentStudents.forEach((ps: any) => {
                 const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
-                if (pid) presentIds.add(pid);
+                if (!pid) return;
+                if (filters?.level) {
+                  const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(ps?.courseId || r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+                  if (lvl && lvl !== filters.level) return;
+                }
+                presentIds.add(pid);
               });
               if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
             } else if (r.status === 'present' || r.present === true) {
               const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
-              if (pid) presentIds.add(pid);
+              if (!pid) return;
+              if (filters?.level) {
+                const lvl = studentLevelMap[pid] || (()=>{ const courseId = String(r.courseId || r.course || ''); return courseLevelMap[courseId]; })();
+                if (lvl && lvl !== filters.level) return;
+              }
+              presentIds.add(pid);
             }
             if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
           });
         }
         let present = presentIds.size; if (maxCount > present) present = maxCount;
+        if (studentBase > 0) present = Math.min(present, studentBase);
         const [Y,M,D] = k.split('-');
         labelsStr.push(`${D}/${M}`);
+        
+        // DEBUG logging para el primer día (01/08)
+  if (isDebugging && (k.includes('2025-08-01') || k.includes('2025-08-29')) && typeof window !== 'undefined') {
+          console.log(`=== DEBUG DÍA ${k} (${D}/${M}) ===`);
+          console.log('Records for this day:', recs.length);
+          console.log('Sample records:', recs.slice(0, 2));
+          console.log('PresentIds found:', presentIds.size, Array.from(presentIds).slice(0, 5));
+          console.log('MaxCount from presentCount:', maxCount);
+          console.log('Final present:', present);
+          console.log('StudentBase:', studentBase);
+        }
+        
         if (studentBase>0) {
           if (recs.length === 0 && filters?.semester) {
-            // Día sin registros: mantener último valor para continuidad visual (forward fill) o 0 si no hay anterior
-            const last = presentVals.length ? presentVals[presentVals.length-1] : 0;
-            presentVals.push(last);
-            absentVals.push(100 - last);
+            // Ajuste: si también hay filtro de nivel, NO hacer forward fill para no mezclar nivel
+            if (filters.level) {
+              presentVals.push(presentVals.length ? presentVals[presentVals.length-1] : 0); // mantener continuidad visual mínima
+              absentVals.push(absentVals.length ? absentVals[absentVals.length-1] : (presentVals[presentVals.length-1] ? 100 - presentVals[presentVals.length-1] : 100));
+            } else {
+              const last = presentVals.length ? presentVals[presentVals.length-1] : 0;
+              presentVals.push(last);
+              absentVals.push(100 - last);
+            }
           } else {
             const presPct = Number(((present / studentBase) * 100).toFixed(1));
             presentVals.push(presPct);
             const absPct = Number((100 - presPct).toFixed(1));
             absentVals.push(Math.max(0, absPct));
+            
+            // DEBUG adicional para el primer día
+            if (isDebugging && k.includes('2025-08-01') && typeof window !== 'undefined') {
+              console.log(`Percentage calculation: ${present}/${studentBase} = ${presPct}%`);
+            }
           }
         } else {
           presentVals.push(present);
           absentVals.push(0);
         }
       });
-      return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const };
+      return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const, debugInfo };
     } catch { 
-      // Si hay error o no hay datos reales, pero se seleccionó un semestre, generar datos de ejemplo
-      if (filters?.semester && fromTs > 0 && toTs > 0) {
-        // Generar datos de muestra realistas para asistencia
-        const sampleData: number[] = [];
-        const absentData: number[] = [];
-        const labels: string[] = [];
-        
-        validDays.slice(0, 30).forEach((day, index) => {
-          // Simular asistencia entre 75% y 95% con variaciones naturales
-          const baseAttendance = 85;
-          const variation = Math.sin(index * 0.2) * 8 + Math.random() * 6 - 3;
-          const attendance = Math.max(75, Math.min(95, baseAttendance + variation));
-          
-          sampleData.push(Number(attendance.toFixed(1)));
-          absentData.push(Number((100 - attendance).toFixed(1)));
-          
-          const dd = String(day.getDate()).padStart(2, '0');
-          const mm = String(day.getMonth() + 1).padStart(2, '0');
-          labels.push(`${dd}/${mm}`);
-        });
-        
-        return { 
-          presentSeries: sampleData, 
-          absentSeries: absentData, 
-          labels: labels, 
-          mode: 'daily' as const 
-        };
-      }
-      return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const }; 
+      return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} }; 
     }
   }, [teacherUsername, fromTs, toTs, JSON.stringify(filters), validDays.length, language, isPastYear, blocked]);
 
@@ -1114,7 +1269,7 @@ function AttendanceTrendCard({
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center justify-between gap-2">
-          <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}${titleSummary ? ' • ' + titleSummary : ''}`}</span>
+          <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}${(!filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('last45Days','Últimos 45 días') : ''}${titleSummary ? ' • ' + titleSummary : ''}`}</span>
           {year === new Date().getFullYear() && !filters.semester && (
             <div className="flex items-center gap-1">
               {(['7d','30d','90d'] as const).map(pOpt => {
@@ -1159,6 +1314,62 @@ function AttendanceTrendCard({
           />
         ) : (
           <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
+        )}
+        {/* Debug panel temporal - expandido para todos los filtros */}
+        {(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId) && (
+          <div className="mt-3 space-y-2">
+            <button
+              type="button"
+              onClick={() => setShowDebug(!showDebug)}
+              className="text-xs px-2 py-1 bg-yellow-100 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-200 rounded border"
+            >
+              {showDebug ? 'Ocultar Debug' : 'Mostrar Debug Datos'}
+            </button>
+            {showDebug && (
+              <div className="text-xs bg-gray-100 dark:bg-gray-800 p-3 rounded border space-y-1 max-h-64 overflow-y-auto">
+                <div><strong>Filtros activos:</strong> {JSON.stringify(filters)}</div>
+                <div><strong>Rango tiempo:</strong> {new Date(fromTs).toLocaleDateString()} - {new Date(toTs).toLocaleDateString()}</div>
+                <div><strong>Días válidos calendario:</strong> {validDays.length}</div>
+                <div><strong>Serie presente (primeros 10):</strong> {JSON.stringify(presentSeries.slice(0, 10))}</div>
+                <div><strong>Etiquetas (primeras 10):</strong> {JSON.stringify(labels.slice(0, 10))}</div>
+                {debugInfo && (
+                  <>
+                    <div><strong>Registros filtrados:</strong> {debugInfo.filteredRecords || 0}</div>
+                    <div><strong>Base estudiantes:</strong> {debugInfo.originalBase || 0} → {debugInfo.activeStudents || 0}</div>
+                    <div><strong>Mapeo cursos-nivel:</strong> {debugInfo.courseLevelMapSize || 0} cursos</div>
+                    <div><strong>Mapeo estudiantes-nivel:</strong> {debugInfo.studentLevelMapSize || 0} estudiantes</div>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Inspeccionar datos crudos del 01/08
+                    try {
+                      const att = JSON.parse(localStorage.getItem('smart-student-attendance-2025') || localStorage.getItem('smart-student-attendance') || '[]');
+                      const aug1 = att.filter((r: any) => {
+                        const d = r.date || r.timestamp || r.when;
+                        if (!d) return false;
+                        return String(d).includes('01-08-2025') || String(d).includes('01/08/2025') || String(d).includes('2025-08-01');
+                      });
+                      console.log('=== DEBUG 01/08/2025 ===');
+                      console.log('Total registros asistencia:', att.length);
+                      console.log('Registros 01/08:', aug1.length);
+                      console.log('Muestra 01/08:', aug1.slice(0, 3));
+                      console.log('Filtros aplicados:', filters);
+                      console.log('FromTs:', new Date(fromTs), 'ToTs:', new Date(toTs));
+                      alert('Ver consola del navegador para debug detallado');
+                    } catch (e) {
+                      console.error('Error debug:', e);
+                      alert('Error: ' + (e instanceof Error ? e.message : String(e)));
+                    }
+                  }}
+                  className="px-2 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded border text-xs"
+                >
+                  Inspeccionar 01/08 en Consola
+                </button>
+              </div>
+            )}
+          </div>
         )}
         {/* Toggle Presentes/Ausentes */}
         <div className="mt-3 flex flex-wrap gap-2 items-center">

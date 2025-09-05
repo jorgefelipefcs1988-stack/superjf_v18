@@ -204,7 +204,8 @@
             admin.showProgress('Validando contenido del archivo...');
             const validacionArchivo = validarContenidoArchivo(contenidoArchivo);
             if (!validacionArchivo.esValido) {
-                throw new Error('Archivo inválido: ' + validacionArchivo.problemas.join(', '));
+                const causa = validacionArchivo.problemas[0] || 'Formato no reconocido';
+                throw new Error('Archivo inválido • ' + causa + (validacionArchivo.problemas.length>1? ` (+${validacionArchivo.problemas.length-1} más)`:''));
             }
             
             // Paso 3: Crear respaldo antes de importar
@@ -255,6 +256,13 @@
             
         } catch (error) {
             admin.handleError(error, 'importación');
+                        try {
+                            admin.showNotification(
+                                'Formato esperado',
+                                'Incluye claves: users, courses, sections, student-assignments, teacher-assignments',
+                                'destructive'
+                            );
+                        } catch {}
             
             // Intentar restaurar respaldo en caso de error crítico
             try {
@@ -448,10 +456,28 @@
                 problemas.push('Archivo no contiene usuarios');
             }
             
-            return {
-                esValido: problemas.length === 0,
-                problemas
-            };
+            // Validaciones adicionales mínimas para formato esperado
+            if (!datos['smart-student-courses'] || !Array.isArray(datos['smart-student-courses'])) {
+                problemas.push('Faltan cursos (smart-student-courses)');
+            }
+            if (!datos['smart-student-sections'] || !Array.isArray(datos['smart-student-sections'])) {
+                problemas.push('Faltan secciones (smart-student-sections)');
+            }
+            if (!datos['smart-student-student-assignments'] || !Array.isArray(datos['smart-student-student-assignments'])) {
+                problemas.push('Faltan asignaciones de estudiantes (smart-student-student-assignments)');
+            }
+            if (!datos['smart-student-teacher-assignments'] || !Array.isArray(datos['smart-student-teacher-assignments'])) {
+                problemas.push('Faltan asignaciones de profesores (smart-student-teacher-assignments)');
+            }
+            // Si trae metadatos de calendario, validar forma básica
+            if (datos.calendarConfigs && typeof datos.calendarConfigs !== 'object') {
+                problemas.push('calendarConfigs debe ser objeto');
+            }
+            const resultado = { esValido: problemas.length === 0, problemas };
+            if(!resultado.esValido) {
+              console.warn('⚠️ [VALIDACIÓN IMPORTACIÓN] Problemas detectados en archivo:', problemas);
+            }
+            return resultado;
         } catch (error) {
             return {
                 esValido: false,
