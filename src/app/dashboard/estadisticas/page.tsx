@@ -617,8 +617,8 @@ function AttendanceTrendCard({
   };
   // Filtro visual: serie de Presentes o Ausentes
   const [viewMode, setViewMode] = useState<'present'|'absent'>('present');
-  // Debug temporal para diagnosticar filtros de semestre + nivel
-  const [showDebug, setShowDebug] = useState(false);
+  // Filtro de curso interno (si el padre no pasa courseId)
+  const [courseFilterId, setCourseFilterId] = useState<string|undefined>(undefined);
   // Tick para reaccionar a cambios en la configuración de semestres del Calendario
   const [semTick, setSemTick] = useState(0);
   useEffect(() => {
@@ -815,11 +815,36 @@ function AttendanceTrendCard({
   }, [fromTs, toTs]);
 
   const isPastYear = year < new Date().getFullYear();
+
+  // Cursos disponibles cuando no viene courseId externo
+  const availableCourses = useMemo(() => {
+    if (filters?.courseId) return [] as {id:string; label:string; level?:string}[];
+    try {
+      const rawA = JSON.parse(localStorage.getItem(`smart-student-admin-courses-${year}`) || localStorage.getItem('smart-student-admin-courses') || '[]');
+      const rawB = JSON.parse(localStorage.getItem(`smart-student-courses-${year}`) || localStorage.getItem('smart-student-courses') || '[]');
+      const all = [...rawA, ...rawB];
+      const map: Record<string,{id:string; label:string; level?:string}> = {};
+      all.forEach((c:any) => {
+        const id = String(c?.id || c?.courseId || ''); if(!id) return;
+        if (!map[id]) map[id] = { id, label: c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || id, level: c?.level || c?.courseLevel };
+      });
+      let list = Object.values(map).sort((a,b)=> a.label.localeCompare(b.label,'es'));
+      if (filters?.level) list = list.filter(c=> (c.level||'').toLowerCase() === filters.level);
+      return list;
+    } catch { return [] as {id:string; label:string; level?:string}[]; }
+  }, [JSON.stringify(filters), year]);
+
+  const appliedFilters = useMemo(() => {
+    if (filters?.courseId) return filters;
+    if (courseFilterId) return { ...filters, courseId: courseFilterId };
+    return filters;
+  }, [JSON.stringify(filters), courseFilterId]);
   // Serie temporal:
   //  - Año actual: presentes absolutos por día (solo días lectivos con registros reales)
   //  - Años pasados: promedio de presentes por día agregado a nivel mensual (sin fallback)
   const { presentSeries, absentSeries, labels, mode, debugInfo } = useMemo(() => {
-    if (blocked) return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} };
+    const filters = appliedFilters; // sombrear variable para reutilizar lógica existente
+  // Eliminado bloqueo duro: ahora siempre intentamos construir la serie aunque haya filtros combinados (curso, sección, nivel).
     
     try {
       // 1. Cargar registros (multi-formato) usando claves estándar.
@@ -1238,7 +1263,7 @@ function AttendanceTrendCard({
     } catch { 
       return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} }; 
     }
-  }, [teacherUsername, fromTs, toTs, JSON.stringify(filters), validDays.length, language, isPastYear, blocked]);
+  }, [teacherUsername, fromTs, toTs, JSON.stringify(appliedFilters), validDays.length, language, isPastYear, blocked]);
 
   // Meses visibles en el rango (para footer)
   const monthNamesES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
@@ -1297,9 +1322,29 @@ function AttendanceTrendCard({
         </CardTitle>
       </CardHeader>
       <CardContent>
-        {blocked ? (
-          <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('removeFiltersToSeeAttendance','Quita filtros adicionales (curso, sección, nivel) para ver la asistencia')}</p>
-    ) : (fromTs===0 && toTs===0 && filters?.semester) ? (
+        {/* Selector interno de curso (si no viene courseId en filtros y hay más de un curso disponible) */}
+  {!filters.courseId && availableCourses.length > 1 && (
+          <div className="mb-3 flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => setCourseFilterId(undefined)}
+              className={`px-2 py-0.5 rounded text-[10px] border transition ${!courseFilterId ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-transparent text-emerald-700 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-800/40'}`}
+            >{t('allCourses','Todos')}</button>
+            {availableCourses.slice(0,40).map(c => {
+              const active = courseFilterId === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={()=> setCourseFilterId(active ? undefined : c.id)}
+                  className={`px-2 py-0.5 rounded text-[10px] border transition ${active ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-transparent text-emerald-700 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-800/40'}`}
+                  title={c.label}
+                >{c.label}</button>
+              );
+            })}
+          </div>
+        )}
+  {(fromTs===0 && toTs===0 && filters?.semester) ? (
           <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('semesterNotConfigured','Semestre sin fechas configuradas en Calendario')}</p>
         ) : presentSeries.length > 0 ? (
           <TrendChart
@@ -1314,62 +1359,6 @@ function AttendanceTrendCard({
           />
         ) : (
           <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
-        )}
-        {/* Debug panel temporal - expandido para todos los filtros */}
-        {(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId) && (
-          <div className="mt-3 space-y-2">
-            <button
-              type="button"
-              onClick={() => setShowDebug(!showDebug)}
-              className="text-xs px-2 py-1 bg-yellow-100 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-200 rounded border"
-            >
-              {showDebug ? 'Ocultar Debug' : 'Mostrar Debug Datos'}
-            </button>
-            {showDebug && (
-              <div className="text-xs bg-gray-100 dark:bg-gray-800 p-3 rounded border space-y-1 max-h-64 overflow-y-auto">
-                <div><strong>Filtros activos:</strong> {JSON.stringify(filters)}</div>
-                <div><strong>Rango tiempo:</strong> {new Date(fromTs).toLocaleDateString()} - {new Date(toTs).toLocaleDateString()}</div>
-                <div><strong>Días válidos calendario:</strong> {validDays.length}</div>
-                <div><strong>Serie presente (primeros 10):</strong> {JSON.stringify(presentSeries.slice(0, 10))}</div>
-                <div><strong>Etiquetas (primeras 10):</strong> {JSON.stringify(labels.slice(0, 10))}</div>
-                {debugInfo && (
-                  <>
-                    <div><strong>Registros filtrados:</strong> {debugInfo.filteredRecords || 0}</div>
-                    <div><strong>Base estudiantes:</strong> {debugInfo.originalBase || 0} → {debugInfo.activeStudents || 0}</div>
-                    <div><strong>Mapeo cursos-nivel:</strong> {debugInfo.courseLevelMapSize || 0} cursos</div>
-                    <div><strong>Mapeo estudiantes-nivel:</strong> {debugInfo.studentLevelMapSize || 0} estudiantes</div>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    // Inspeccionar datos crudos del 01/08
-                    try {
-                      const att = JSON.parse(localStorage.getItem('smart-student-attendance-2025') || localStorage.getItem('smart-student-attendance') || '[]');
-                      const aug1 = att.filter((r: any) => {
-                        const d = r.date || r.timestamp || r.when;
-                        if (!d) return false;
-                        return String(d).includes('01-08-2025') || String(d).includes('01/08/2025') || String(d).includes('2025-08-01');
-                      });
-                      console.log('=== DEBUG 01/08/2025 ===');
-                      console.log('Total registros asistencia:', att.length);
-                      console.log('Registros 01/08:', aug1.length);
-                      console.log('Muestra 01/08:', aug1.slice(0, 3));
-                      console.log('Filtros aplicados:', filters);
-                      console.log('FromTs:', new Date(fromTs), 'ToTs:', new Date(toTs));
-                      alert('Ver consola del navegador para debug detallado');
-                    } catch (e) {
-                      console.error('Error debug:', e);
-                      alert('Error: ' + (e instanceof Error ? e.message : String(e)));
-                    }
-                  }}
-                  className="px-2 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded border text-xs"
-                >
-                  Inspeccionar 01/08 en Consola
-                </button>
-              </div>
-            )}
-          </div>
         )}
         {/* Toggle Presentes/Ausentes */}
         <div className="mt-3 flex flex-wrap gap-2 items-center">
