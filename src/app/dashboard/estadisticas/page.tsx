@@ -617,8 +617,6 @@ function AttendanceTrendCard({
   };
   // Filtro visual: serie de Presentes o Ausentes
   const [viewMode, setViewMode] = useState<'present'|'absent'>('present');
-  // Filtro de curso interno (si el padre no pasa courseId)
-  const [courseFilterId, setCourseFilterId] = useState<string|undefined>(undefined);
   // Tick para reaccionar a cambios en la configuración de semestres del Calendario
   const [semTick, setSemTick] = useState(0);
   useEffect(() => {
@@ -655,6 +653,26 @@ function AttendanceTrendCard({
       return undefined;
     };
     try {
+      const isCurrentYear = year === new Date().getFullYear();
+      // Para año actual: si hay período 7d/30d/90d, usar esa ventana incluso cuando haya semestre, intersectando con el semestre si está configurado.
+      if (isCurrentYear && period !== 'all') {
+        const nowTs = Date.now();
+        const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
+        const baseStart = nowTs - days(look);
+        if (filters?.semester) {
+          const rng = __getSemesterRange(year, filters.semester);
+          const semStart = rng.start || baseStart;
+          let semEnd = rng.end || nowTs;
+          // Si es S2 en curso, limitar fin a hoy
+          if (filters.semester === 'S2') semEnd = Math.min(semEnd, nowTs);
+          const start = Math.max(semStart, baseStart);
+          const end = Math.min(semEnd, nowTs);
+          if (end >= start) return [start, end] as [number, number];
+          // Si no hay intersección válida, caer al rango base 7d/30d/90d
+        }
+        return [baseStart, nowTs] as [number, number];
+      }
+
       if (filters?.semester) {
         const rng = __getSemesterRange(year, filters.semester);
         if (rng.start && rng.end) {
@@ -753,12 +771,7 @@ function AttendanceTrendCard({
       const endYear = new Date(year, 11, 31, 23,59,59,999).getTime();
       return [startYear, endYear] as [number, number];
     }
-    // Año actual: si usuario selecciona un rango local (dayRange) aplicarlo; si no, usar period global.
-    if (year === new Date().getFullYear() && period !== 'all') {
-      const nowTs = Date.now();
-      const lookup = period === '7d' ? 7 : period === '30d' ? 30 : 90; // period solo puede ser 7d,30d,90d aquí
-      return [nowTs - days(lookup), nowTs] as [number, number];
-    }
+  // Nota: caso año actual con period ya se maneja antes (incluyendo intersección con semestre)
   // Por defecto: mostrar los últimos 45 días para el año actual (incluso si period='all' y no hay filtros dimension)
     const nowTs = Date.now();
   const f = (noDimFilters ? (nowTs - days(45)) : (timeWindow.from ?? (nowTs - days(45))));
@@ -817,28 +830,7 @@ function AttendanceTrendCard({
   const isPastYear = year < new Date().getFullYear();
 
   // Cursos disponibles cuando no viene courseId externo
-  const availableCourses = useMemo(() => {
-    if (filters?.courseId) return [] as {id:string; label:string; level?:string}[];
-    try {
-      const rawA = JSON.parse(localStorage.getItem(`smart-student-admin-courses-${year}`) || localStorage.getItem('smart-student-admin-courses') || '[]');
-      const rawB = JSON.parse(localStorage.getItem(`smart-student-courses-${year}`) || localStorage.getItem('smart-student-courses') || '[]');
-      const all = [...rawA, ...rawB];
-      const map: Record<string,{id:string; label:string; level?:string}> = {};
-      all.forEach((c:any) => {
-        const id = String(c?.id || c?.courseId || ''); if(!id) return;
-        if (!map[id]) map[id] = { id, label: c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || id, level: c?.level || c?.courseLevel };
-      });
-      let list = Object.values(map).sort((a,b)=> a.label.localeCompare(b.label,'es'));
-      if (filters?.level) list = list.filter(c=> (c.level||'').toLowerCase() === filters.level);
-      return list;
-    } catch { return [] as {id:string; label:string; level?:string}[]; }
-  }, [JSON.stringify(filters), year]);
-
-  const appliedFilters = useMemo(() => {
-    if (filters?.courseId) return filters;
-    if (courseFilterId) return { ...filters, courseId: courseFilterId };
-    return filters;
-  }, [JSON.stringify(filters), courseFilterId]);
+  const appliedFilters = useMemo(() => filters, [JSON.stringify(filters)]);
   // Serie temporal:
   //  - Año actual: presentes absolutos por día (solo días lectivos con registros reales)
   //  - Años pasados: promedio de presentes por día agregado a nivel mensual (sin fallback)
@@ -1295,55 +1287,11 @@ function AttendanceTrendCard({
       <CardHeader>
         <CardTitle className="flex items-center justify-between gap-2">
           <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}${(!filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('last45Days','Últimos 45 días') : ''}${titleSummary ? ' • ' + titleSummary : ''}`}</span>
-          {year === new Date().getFullYear() && !filters.semester && (
-            <div className="flex items-center gap-1">
-              {(['7d','30d','90d'] as const).map(pOpt => {
-                const active = period === pOpt;
-                const baseColor = viewMode === 'present' ? 'emerald' : 'red';
-                const activeCls = viewMode === 'present'
-                  ? 'bg-emerald-600 text-white border-transparent'
-                  : 'bg-red-600 text-white border-transparent';
-                const inactiveCls = viewMode === 'present'
-                  ? 'bg-transparent text-emerald-700 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-800/40'
-                  : 'bg-transparent text-red-700 dark:text-red-200 border-red-300 dark:border-red-700 hover:bg-red-100 dark:hover:bg-red-800/40';
-                return (
-                  <button
-                    key={pOpt}
-                    type="button"
-                    onClick={() => onChangePeriod && onChangePeriod(active ? 'all' : pOpt)}
-                    className={`text-[10px] px-2 py-0.5 rounded border transition ${active ? activeCls : inactiveCls}`}
-                    aria-pressed={active}
-                    title={active ? t('clickToReset','Click para restablecer') : t('showLastNDays',`Mostrar últimos ${pOpt.replace('d','')} días`)}
-                  >{pOpt}</button>
-                );
-              })}
-            </div>
-          )}
+          {/* Botones de rango (7d/30d/90d) eliminados por requerimiento */}
         </CardTitle>
       </CardHeader>
       <CardContent>
-        {/* Selector interno de curso (si no viene courseId en filtros y hay más de un curso disponible) */}
-  {!filters.courseId && availableCourses.length > 1 && (
-          <div className="mb-3 flex flex-wrap gap-1">
-            <button
-              type="button"
-              onClick={() => setCourseFilterId(undefined)}
-              className={`px-2 py-0.5 rounded text-[10px] border transition ${!courseFilterId ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-transparent text-emerald-700 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-800/40'}`}
-            >{t('allCourses','Todos')}</button>
-            {availableCourses.slice(0,40).map(c => {
-              const active = courseFilterId === c.id;
-              return (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={()=> setCourseFilterId(active ? undefined : c.id)}
-                  className={`px-2 py-0.5 rounded text-[10px] border transition ${active ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-transparent text-emerald-700 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-800/40'}`}
-                  title={c.label}
-                >{c.label}</button>
-              );
-            })}
-          </div>
-        )}
+  {/* Selector de curso interno eliminado por requerimiento */}
   {(fromTs===0 && toTs===0 && filters?.semester) ? (
           <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('semesterNotConfigured','Semestre sin fechas configuradas en Calendario')}</p>
         ) : presentSeries.length > 0 ? (
@@ -4596,9 +4544,6 @@ export default function TeacherStatisticsPage() {
             <CardTitle>{t('gradesOverTime', 'Notas por Fecha')}</CardTitle>
           </CardHeader>
           <CardContent>
-            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
-            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
-            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
             <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
           </CardContent>
         </Card>
