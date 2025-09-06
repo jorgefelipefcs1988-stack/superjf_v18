@@ -765,11 +765,27 @@ function AttendanceTrendCard({
       const nowTs = Date.now();
       return [nowTs - days(45), nowTs] as [number, number];
     }
-    // Año pasado: rango fijo al año completo seleccionado
+    // Años pasados: permitir period (7d/30d/90d) y semestre.
     if (year < new Date().getFullYear()) {
-      const startYear = new Date(year, 0, 1).getTime();
-      const endYear = new Date(year, 11, 31, 23,59,59,999).getTime();
-      return [startYear, endYear] as [number, number];
+      const yearStart = new Date(year,0,1).getTime();
+      const yearEnd = new Date(year,11,31,23,59,59,999).getTime();
+      let semStart: number | undefined; let semEnd: number | undefined;
+      if (filters?.semester) {
+        const rng = __getSemesterRange(year, filters.semester);
+        if (rng.start && rng.end) { semStart = rng.start; semEnd = rng.end; } else {
+          if (filters.semester === 'S1') { semStart = new Date(year,0,1).getTime(); semEnd = new Date(year,5,30,23,59,59,999).getTime(); }
+          else { semStart = new Date(year,6,1).getTime(); semEnd = new Date(year,11,31,23,59,59,999).getTime(); }
+        }
+      }
+      if (period !== 'all') {
+        const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
+        const anchorEnd = semEnd ?? yearEnd;
+        const baseStart = anchorEnd - days(look);
+        const finalStart = Math.max(baseStart, semStart ?? yearStart);
+        return [finalStart, anchorEnd] as [number, number];
+      }
+      if (filters?.semester && semStart && semEnd) return [semStart, semEnd] as [number, number];
+      return [yearStart, yearEnd] as [number, number];
     }
   // Nota: caso año actual con period ya se maneja antes (incluyendo intersección con semestre)
   // Por defecto: mostrar los últimos 45 días para el año actual (incluso si period='all' y no hay filtros dimension)
@@ -839,35 +855,7 @@ function AttendanceTrendCard({
   // Eliminado bloqueo duro: ahora siempre intentamos construir la serie aunque haya filtros combinados (curso, sección, nivel).
     
     try {
-      // 1. Cargar registros (multi-formato) usando claves estándar.
-      let raw: any[] = [];
-      try { const { LocalStorageManager } = require('@/lib/education-utils'); raw = LocalStorageManager.getAttendance() || []; } catch { raw = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]'); }
-      // NUEVO: si la clave global está vacía intentar cargar asistencia segmentada por año
-      if ((!Array.isArray(raw) || raw.length === 0) && year) {
-        try {
-          // 1) Intentar expansión completa por año (maneja formatos compactos)
-          const { LocalStorageManager } = require('@/lib/education-utils');
-          const perYear = LocalStorageManager.getAttendanceForYear(year) || [];
-          if (Array.isArray(perYear) && perYear.length) {
-            raw = perYear;
-          } else {
-            // 2) Leer directamente la clave per-year si existe
-            const direct = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
-            if (Array.isArray(direct) && direct.length) raw = direct;
-            else {
-              // 3) Contenedor objeto global { "2025": [...] }
-              try {
-                const maybeObj = JSON.parse(localStorage.getItem('smart-student-attendance') || 'null');
-                if (maybeObj && typeof maybeObj === 'object' && !Array.isArray(maybeObj) && Array.isArray(maybeObj[String(year)])) {
-                  raw = maybeObj[String(year)];
-                }
-              } catch { /* ignore */ }
-            }
-          }
-        } catch { /* ignore fallback errors */ }
-      }
-      if (!Array.isArray(raw)) return { presentSeries: [], absentSeries: [], labels: [] };
-
+      // Función para parsear timestamps (definida al inicio)
       const parseTs = (r: any): number => {
         const v = r.timestamp || r.date || r.when || r.createdAt || r.updatedAt;
         if (!v) return 0;
@@ -892,6 +880,60 @@ function AttendanceTrendCard({
         }
         return 0;
       };
+
+      // 1. Cargar registros usando la misma base para todos los años
+      let raw: any[] = [];
+      try {
+        const { LocalStorageManager } = require('@/lib/education-utils');
+        // Usar getAttendanceForYear para TODOS los años (incluido actual) para consistencia
+        raw = LocalStorageManager.getAttendanceForYear(year) || [];
+        
+        // Si no hay datos por año específico, intentar cargar todos y filtrar
+        if (!Array.isArray(raw) || raw.length === 0) {
+          const allAttendance = LocalStorageManager.getAttendance() || [];
+          if (Array.isArray(allAttendance)) {
+            // Filtrar por año
+            raw = allAttendance.filter(r => {
+              const ts = parseTs(r);
+              if (!ts) return false;
+              return new Date(ts).getFullYear() === year;
+            });
+          }
+        }
+      } catch {
+        // Fallback: intentar claves directas
+        try {
+          const direct = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
+          if (Array.isArray(direct) && direct.length) {
+            raw = direct;
+          } else {
+            // Último intento: global y filtrar por año
+            const global = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]');
+            if (Array.isArray(global)) {
+              raw = global.filter(r => {
+                const v = r.timestamp || r.date || r.when;
+                if (!v) return false;
+                try {
+                  let ts = 0;
+                  if (typeof v === 'number') ts = v;
+                  else if (typeof v === 'string') {
+                    if (/^\d{2}-\d{2}-\d{4}$/.test(v)) {
+                      const [dd, mm, yyyy] = v.split('-').map(Number);
+                      ts = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
+                    } else {
+                      ts = Date.parse(v);
+                    }
+                  }
+                  return new Date(ts).getFullYear() === year;
+                } catch {
+                  return false;
+                }
+              });
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      if (!Array.isArray(raw)) return { presentSeries: [], absentSeries: [], labels: [] };
 
       // 2. Filtrar por rango + curso/ sección
       // Preparar mapa courseId -> level para poder filtrar por nivel (básica / media)
@@ -1122,8 +1164,11 @@ function AttendanceTrendCard({
         console.log('Filters applied:', filters);
       }
 
-      if (isPastYear) {
-        // Agregación mensual (todos los meses que tengan al menos un día lectivo en el calendario del rango seleccionado).
+      // Determinar si debemos usar modo mensual (años pasados sin filtros de dimensión) o diario
+  const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
+  const useMonthly = isPastYear && !hasDimFilters && period === 'all';
+      if (useMonthly) {
+        // Agregación mensual en porcentaje (0-100%). Un punto por mes.
         const monthAgg: Record<string,{present:number; days:number}> = {};
         const monthSet = new Set<string>();
         validDays.forEach(d => {
@@ -1148,7 +1193,6 @@ function AttendanceTrendCard({
                 }
                 presentIds.add(pid);
               });
-              // Siempre considerar presentCount como posible máximo agregado; luego se limitará por studentBase
               if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
             } else if (r.status === 'present' || r.present === true) {
               const pid = String(r.studentId || r.studentUsername || r.username || '').toLowerCase();
@@ -1170,12 +1214,15 @@ function AttendanceTrendCard({
         const monthNamesShortEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
         const names = language === 'en' ? monthNamesShortEN : monthNamesShortES;
         const keys = Array.from(monthSet).sort();
-        const presentVals:number[] = []; const absentVals:number[] = []; const labelsStr:string[] = [];
+        const presentPctVals:number[] = []; const absentPctVals:number[] = []; const labelsStr:string[] = [];
         keys.forEach(key => { const [y,m] = key.split('-').map(Number); const agg = monthAgg[key];
-          const pres = agg.present;
-          const abs = (studentBase>0) ? Math.max(0, (agg.days * studentBase) - pres) : 0;
-          presentVals.push(pres); absentVals.push(abs); labelsStr.push(`${names[(m||1)-1]} ${String(y).slice(-2)}`); });
-        return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'monthly', debugInfo: {} };
+          const denom = (agg.days * (studentBase || 0));
+          const pct = denom > 0 ? +( (agg.present / denom) * 100 ).toFixed(1) : 0;
+          presentPctVals.push(pct);
+          absentPctVals.push(Math.max(0, +(100 - pct).toFixed(1)));
+          labelsStr.push(`${names[(m||1)-1]} ${String(y).slice(-2)}`);
+        });
+        return { presentSeries: presentPctVals, absentSeries: absentPctVals, labels: labelsStr, mode: 'monthly' as const, debugInfo: {} };
       }
       // Diario (año actual)
       const presentVals: number[] = []; const absentVals: number[] = []; const labelsStr: string[] = [];
@@ -1251,11 +1298,11 @@ function AttendanceTrendCard({
           absentVals.push(0);
         }
       });
-      return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const, debugInfo };
+  return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const, debugInfo };
     } catch { 
       return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} }; 
     }
-  }, [teacherUsername, fromTs, toTs, JSON.stringify(appliedFilters), validDays.length, language, isPastYear, blocked]);
+  }, [teacherUsername, fromTs, toTs, JSON.stringify(appliedFilters), validDays.length, language, isPastYear, blocked, period]);
 
   // Meses visibles en el rango (para footer)
   const monthNamesES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
@@ -1286,7 +1333,10 @@ function AttendanceTrendCard({
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center justify-between gap-2">
-          <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}${(!filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('last45Days','Últimos 45 días') : ''}${titleSummary ? ' • ' + titleSummary : ''}`}</span>
+          <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}`
+            + `${(year===new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('last45Days','Últimos 45 días') : ''}`
+            + `${(year<new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('monthly','Mensual') : ''}`
+            + `${titleSummary ? ' • ' + titleSummary : ''}`}</span>
           {/* Botones de rango (7d/30d/90d) eliminados por requerimiento */}
         </CardTitle>
       </CardHeader>
@@ -1296,13 +1346,13 @@ function AttendanceTrendCard({
           <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('semesterNotConfigured','Semestre sin fechas configuradas en Calendario')}</p>
         ) : presentSeries.length > 0 ? (
           <TrendChart
-      data={viewMode==='present' ? presentSeries : absentSeries}
-      labels={labels}
-      color={viewMode==='present' ? '#34D399' : '#F87171'}
+            data={viewMode==='present' ? presentSeries : absentSeries}
+            labels={labels}
+            color={viewMode==='present' ? '#34D399' : '#F87171'}
             height={200}
-            valueFormat={(v)=> isPastYear ? String(v) : `${v.toFixed(1)}%`}
-            percentGrid={!isPastYear}
-            yAxis={!isPastYear}
+            valueFormat={(v)=> `${v.toFixed(1)}%`}
+            percentGrid
+            yAxis
             highlightLastValue
           />
         ) : (
@@ -2581,10 +2631,7 @@ export default function TeacherStatisticsPage() {
     } catch {}
   }, [selectedYear]);
 
-  // Si cambia a un año pasado, forzar periodo = 'all'
-  useEffect(() => {
-    if (isPastYear && period !== 'all') setPeriod('all');
-  }, [isPastYear, period]);
+  // (Eliminado) Antes se forzaba period='all' para años pasados. Ahora se permite 7d/30d/90d históricos.
 
   // Escuchar cambios del año global desde otras pestañas
   useEffect(() => {
