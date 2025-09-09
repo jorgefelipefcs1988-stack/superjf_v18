@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { useLanguage } from '@/contexts/language-context';
 import { useAuth } from '@/contexts/auth-context';
 import { useRouter } from 'next/navigation';
@@ -15,6 +15,83 @@ import jsPDF from 'jspdf';
 import TrendChart from '@/components/charts/TrendChart';
 import { toPercentFromConfigured, isApprovedByPercent, getGradingConfig } from '@/lib/grading';
 import { LocalStorageManager } from '@/lib/education-utils';
+
+// Cache global para datos de localStorage
+const dataCache = new Map<string, { data: any; timestamp: number; ttl: number }>();
+const CACHE_TTL = 30000; // 30 segundos
+
+// Cache para funciones de parsing de fechas
+const dateParseCache = new Map<string, number>();
+
+// Función de cache optimizada
+const getCachedData = (key: string, fetcher: () => any, ttl: number = CACHE_TTL) => {
+  const now = Date.now();
+  const cached = dataCache.get(key);
+  
+  if (cached && (now - cached.timestamp) < cached.ttl) {
+    return cached.data;
+  }
+  
+  const data = fetcher();
+  dataCache.set(key, { data, timestamp: now, ttl });
+  return data;
+};
+
+// Función optimizada de parsing de fechas con cache
+const parseTimestampOptimized = (value: any): number => {
+  if (!value) return 0;
+  if (typeof value === 'number') return value;
+  
+  const strValue = String(value);
+  if (dateParseCache.has(strValue)) {
+    return dateParseCache.get(strValue)!;
+  }
+  
+  let result = 0;
+  
+  // dd-mm-yyyy format
+  if (/^\d{2}-\d{2}-\d{4}$/.test(strValue)) {
+    const [dd, mm, yyyy] = strValue.split('-').map(Number);
+    result = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0).getTime();
+  }
+  // dd/mm/yyyy format
+  else if (/^\d{2}\/\d{2}\/\d{4}$/.test(strValue)) {
+    const [dd, mm, yyyy] = strValue.split('/').map(Number);
+    result = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0).getTime();
+  }
+  // yyyy-mm-dd format
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(strValue)) {
+    result = new Date(strValue + 'T00:00:00').getTime();
+  }
+  // Other formats
+  else {
+    const parsed = Date.parse(strValue);
+    result = Number.isNaN(parsed) ? 0 : parsed;
+  }
+  
+  if (result && !isNaN(result)) {
+    dateParseCache.set(strValue, result);
+  }
+  
+  return result;
+};
+
+// Hook de debounce optimizado
+function useDebounce<T>(value: T, delay: number): T {
+  const [debouncedValue, setDebouncedValue] = useState<T>(value);
+  
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedValue(value);
+    }, delay);
+    
+    return () => {
+      clearTimeout(handler);
+    };
+  }, [value, delay]);
+  
+  return debouncedValue;
+}
 // --- Utilidad centralizada para obtener rango de un semestre según configuración Calendario ---
 function __getSemesterRange(year: number, sem: 'S1'|'S2'): { start?: number; end?: number } {
   const keys = [
@@ -447,18 +524,33 @@ function CourseComparisonChart({
     const buckets: { from: number; to: number; date: Date }[] = validDays.map(dt => ({ from: dt.getTime(), to: dt.getTime()+dayMs, date: dt }));
     const isInBucket = (ts: number, b: { from: number; to: number }) => ts >= b.from && ts < b.to;
 
-    // Helpers de datos - USANDO MISMO PATRÓN QUE AttendanceTrendCard
-    const read = (k: string): any[] => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; } };
+    // Helpers de datos - USANDO MISMO PATRÓN QUE AttendanceTrendCard con optimizaciones
+    const read = (k: string): any[] => { 
+      return getCachedData(k, () => {
+        try { 
+          return JSON.parse(localStorage.getItem(k) || '[]'); 
+        } catch { 
+          return []; 
+        }
+      }, CACHE_TTL);
+    };
     
-    // Cargar datos de asistencia usando la misma lógica que AttendanceTrendCard
+    // Cargar datos de asistencia usando la misma lógica que AttendanceTrendCard con cache
     let attendance: any[] = [];
     try { 
-      const { LocalStorageManager } = require('@/lib/education-utils'); 
-      attendance = LocalStorageManager.getAttendanceForYear(year) || []; 
+      const cacheKey = `attendance-${year}`;
+      attendance = getCachedData(cacheKey, () => {
+        try {
+          const { LocalStorageManager } = require('@/lib/education-utils'); 
+          return LocalStorageManager.getAttendanceForYear(year) || []; 
+        } catch {
+          return JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
+        }
+      }, CACHE_TTL);
       
       // DEBUG: Log para verificar datos cargados
       if (typeof window !== 'undefined' && comparisonType === 'asistencia') {
-        console.log('=== DEBUG CourseComparisonChart ===');
+        console.log('=== DEBUG CourseComparisonChart (Optimized) ===');
         console.log('Year:', year);
         console.log('Attendance records total:', attendance.length);
         
@@ -554,30 +646,48 @@ function CourseComparisonChart({
       } catch { /* ignore */ }
     }
     
-    // Usar el año seleccionado como pivote para buscar datos en claves segmentadas
+    // Usar el año seleccionado como pivote para buscar datos en claves segmentadas - CON CACHE
   const yearSuffixes = [year-1, year, year+1];
     // Solo considerar claves por año; sin fallback a legacy
     const collectYearData = (base:string) => {
-      const out:any[] = [];
-      yearSuffixes.forEach(y=>{ try { const arr = JSON.parse(localStorage.getItem(`${base}-${y}`) || '[]'); if (Array.isArray(arr)) out.push(...arr); } catch {} });
-      return out;
+      const cacheKey = `${base}-years-${year}`;
+      return getCachedData(cacheKey, () => {
+        const out:any[] = [];
+        yearSuffixes.forEach(y=>{ 
+          try { 
+            const arr = JSON.parse(localStorage.getItem(`${base}-${y}`) || '[]'); 
+            if (Array.isArray(arr)) out.push(...arr); 
+          } catch {} 
+        });
+        return out;
+      });
     };
+    
     let courses = [...collectYearData('smart-student-admin-courses'), ...collectYearData('smart-student-courses')];
     let sections = [...collectYearData('smart-student-admin-sections'), ...collectYearData('smart-student-sections')];
+    
     // Fallback a claves legacy sin año si no hay datos para el año seleccionado
     if (courses.length === 0) {
-      try {
-        const admin = JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]');
-        const user = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
-        if (Array.isArray(admin) || Array.isArray(user)) courses = [...(admin||[]), ...(user||[])];
-      } catch {}
+      const cacheKey = `legacy-courses`;
+      courses = getCachedData(cacheKey, () => {
+        try {
+          const admin = JSON.parse(localStorage.getItem('smart-student-admin-courses') || '[]');
+          const user = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
+          if (Array.isArray(admin) || Array.isArray(user)) return [...(admin||[]), ...(user||[])];
+          return [];
+        } catch { return []; }
+      });
     }
     if (sections.length === 0) {
-      try {
-        const admin = JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]');
-        const user = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
-        if (Array.isArray(admin) || Array.isArray(user)) sections = [...(admin||[]), ...(user||[])];
-      } catch {}
+      const cacheKey = `legacy-sections`;
+      sections = getCachedData(cacheKey, () => {
+        try {
+          const admin = JSON.parse(localStorage.getItem('smart-student-admin-sections') || '[]');
+          const user = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
+          if (Array.isArray(admin) || Array.isArray(user)) return [...(admin||[]), ...(user||[])];
+          return [];
+        } catch { return []; }
+      });
     }
     // Normalización de nivel para cursos antiguos ("básico", "medio", mayúsculas, etc.)
     const normTxt = (s?: string) => (s||'').toString().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
@@ -636,35 +746,7 @@ function CourseComparisonChart({
       return toPercentFromConfigured(raw);
     };
     const parseDateAny = (s: any): number => {
-      if (!s) return 0;
-      if (typeof s === 'number') return s; // epoch ms
-      if (typeof s === 'string') {
-        // NUEVO: soportar formato dd-mm-yyyy (ej: 22-08-2025) usado por módulo de Gestión de Asistencia
-        if (/^\d{2}-\d{2}-\d{4}$/.test(s)) {
-          const [dd, mm, yyyy] = s.split('-').map(Number);
-          const d = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0);
-          const t = d.getTime();
-          if (!isNaN(t)) return t;
-        }
-        // NUEVO: soportar formato dd/mm/yyyy (ej: 22/08/2025) que puede venir desde exportaciones o ingreso manual
-        if (/^\d{2}\/\d{2}\/\d{4}$/.test(s)) {
-          const [dd, mm, yyyy] = s.split('/').map(Number);
-          const d = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0);
-          const t = d.getTime();
-          if (!isNaN(t)) return t;
-        }
-        // Formato ISO YYYY-MM-DD
-        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(s + 'T00:00:00').getTime();
-        // Otros formatos con hora
-        if (s.includes('T') || s.includes(':') || s.includes('/')) {
-          const t = Date.parse(s); return Number.isNaN(t) ? 0 : t;
-        }
-        // Formato YYYY-MM-DD como fallback
-        const parts = s.split('-').map(Number); const Y=parts[0], M=parts[1], D=parts[2];
-        if (Y && M && D) return new Date(Y,(M||1)-1,D||1).getTime();
-        const t = Date.parse(s); return Number.isNaN(t) ? 0 : t;
-      }
-      return 0;
+      return parseTimestampOptimized(s);
     };
 
     const labels: string[] = buckets.map(b => { const d = new Date(b.from); return `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}`; });
@@ -2719,6 +2801,9 @@ type StatsFilters = {
   semester?: Exclude<Semester, 'all'>; // 'S1' | 'S2'
   // Filtro de asignatura (paridad con Calificaciones)
   subject?: string; // nombre/identificador de asignatura normalizado
+  // Optimización de rendimiento: omitir procesamiento si gráficos están desactivados
+  skipAttendanceProcessing?: boolean;
+  skipComparisonProcessing?: boolean;
 };
 
 interface TimeWindow {
@@ -3637,11 +3722,15 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
       : undefined;
   const avgScore20 = typeof avgScore100 === 'number' ? avgScore100 / 5 : undefined;
 
-    // ASISTENCIA
-    const attendance: any[] = read('smart-student-attendance');
-  const teacherAtt = attendance.filter(a => a.teacherUsername === username).filter(inWindow).filter(matchFilters);
-    const present = teacherAtt.filter(a => a.status === 'present').length;
-    const total = teacherAtt.length;
+    // ASISTENCIA - Omitir procesamiento si el gráfico está desactivado
+    let present = 0;
+    let total = 0;
+    if (!filters?.skipAttendanceProcessing) {
+      const attendance: any[] = read('smart-student-attendance');
+      const teacherAtt = attendance.filter(a => a.teacherUsername === username).filter(inWindow).filter(matchFilters);
+      present = teacherAtt.filter(a => a.status === 'present').length;
+      total = teacherAtt.length;
+    }
 
     // Tendencia por día
     const bucketSize = 1; // días
@@ -3731,70 +3820,73 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
 
     let comparisonDataPct: CompItem[] = [];
 
-  // Base de datos para comparación: si no hay datos del profesor, usar todos
-  const baseSubs = gradedSubs.length > 0 ? gradedSubs : allGradedSubs;
+    // Base de datos para comparación: si no hay datos del profesor, usar todos
+    const baseSubs = gradedSubs.length > 0 ? gradedSubs : allGradedSubs;
 
-  if (filters?.sectionId) {
-      // Caso 5 y 6: una sección -> solo ese curso-sección
-      const sec = getSectionMeta(filters.sectionId);
-      const courseId = sec?.courseId || (sec?.course && (sec.course.id || sec.courseId));
-      const course = getCourseMeta(courseId);
-  const courseLabel = (course?.gradeName || course?.name || t('course','Curso'));
-      const secName = (sec?.fullName || sec?.displayName || sec?.longName || sec?.label || sec?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
-      const label = `${courseLabel} ${secName}`.trim();
-      const subs = baseSubs.filter(s => (csOf(s).sectionId || '') === String(filters.sectionId));
-      const avgPct = avgPctOfSubs(subs);
-      comparisonDataPct = [{ label, avgPct }];
-    } else if (filters?.courseId) {
-      // Caso 4: curso seleccionado -> todas las secciones disponibles
-      const secs = sectionsAll.filter((s: any) => String(s?.courseId || s?.course?.id || s?.courseId) === String(filters.courseId));
-      comparisonDataPct = secs.map((sec: any) => {
-        const secId = String(sec?.id || sec?.sectionId);
+    // DATOS DE COMPARACIÓN - Omitir procesamiento si el gráfico está desactivado
+    if (!filters?.skipComparisonProcessing) {
+      if (filters?.sectionId) {
+        // Caso 5 y 6: una sección -> solo ese curso-sección
+        const sec = getSectionMeta(filters.sectionId);
+        const courseId = sec?.courseId || (sec?.course && (sec.course.id || sec.courseId));
+        const course = getCourseMeta(courseId);
+        const courseLabel = (course?.gradeName || course?.name || t('course','Curso'));
         const secName = (sec?.fullName || sec?.displayName || sec?.longName || sec?.label || sec?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
-        const course = getCourseMeta(filters.courseId);
-  const courseLabel = (course?.gradeName || course?.name || t('course','Curso'));
-        const fullLabel = `${courseLabel} ${secName}`.trim();
-        const subs = baseSubs.filter(s => String(csOf(s).sectionId || '') === secId);
-        return { label: fullLabel, avgPct: avgPctOfSubs(subs) };
-      });
-      // Ordenar por nombre de sección
-      comparisonDataPct.sort((a, b) => a.label.localeCompare(b.label, 'es'));
-      if (comparisonDataPct.length === 0) {
-        // fallback simple
-        comparisonDataPct = [{ label: 'A', avgPct: 82 }, { label: 'B', avgPct: 78 }];
-      }
-    } else if (filters?.level) {
-      // Caso 3: nivel seleccionado -> todos los cursos del nivel (1..8 o 1..4)
-      const range = filters.level === 'basica' ? [...Array(8)].map((_, i) => i + 1) : [...Array(4)].map((_, i) => i + 1);
-      const items: CompItem[] = [];
-      range.forEach(n => {
-        // Leyenda corta: 1ero, 2do, 3ro… (requisito 1)
-        const label = filters.level === 'basica' ? labelForBasica(n, true) : labelForMedia(n, true);
-        // cursos que pertenecen a ese grado
-        const courseIds = coursesAll
-          .filter((c: any) => (c?.level === filters.level) && getCourseGradeNum(c?.id) === n)
-          .map((c: any) => String(c.id));
-        const subs = baseSubs.filter(s => courseIds.includes(String(csOf(s).courseId || '')));
+        const label = `${courseLabel} ${secName}`.trim();
+        const subs = baseSubs.filter(s => (csOf(s).sectionId || '') === String(filters.sectionId));
         const avgPct = avgPctOfSubs(subs);
-        items.push({ label, avgPct });
-      });
-      comparisonDataPct = items;
-    } else {
-      // Caso 2: sin selección -> promedio por nivel (básica vs media)
-      const basicCourseIds = coursesAll.filter((c: any) => c?.level === 'basica').map((c: any) => String(c.id));
-      const highCourseIds = coursesAll.filter((c: any) => c?.level === 'media').map((c: any) => String(c.id));
-      const subsBasica = baseSubs.filter(s => basicCourseIds.includes(String(csOf(s).courseId || '')));
-      const subsMedia = baseSubs.filter(s => highCourseIds.includes(String(csOf(s).courseId || '')));
-      comparisonDataPct = [
-        { label: t('levelBasic','Básica'), avgPct: avgPctOfSubs(subsBasica) },
-        { label: t('levelHigh','Media'), avgPct: avgPctOfSubs(subsMedia) },
-      ];
-      // si ambas están en 0, fallback suave
-      if (comparisonDataPct.every(x => !x.avgPct)) {
+        comparisonDataPct = [{ label, avgPct }];
+      } else if (filters?.courseId) {
+        // Caso 4: curso seleccionado -> todas las secciones disponibles
+        const secs = sectionsAll.filter((s: any) => String(s?.courseId || s?.course?.id || s?.courseId) === String(filters.courseId));
+        comparisonDataPct = secs.map((sec: any) => {
+          const secId = String(sec?.id || sec?.sectionId);
+          const secName = (sec?.fullName || sec?.displayName || sec?.longName || sec?.label || sec?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
+          const course = getCourseMeta(filters.courseId);
+          const courseLabel = (course?.gradeName || course?.name || t('course','Curso'));
+          const fullLabel = `${courseLabel} ${secName}`.trim();
+          const subs = baseSubs.filter(s => String(csOf(s).sectionId || '') === secId);
+          return { label: fullLabel, avgPct: avgPctOfSubs(subs) };
+        });
+        // Ordenar por nombre de sección
+        comparisonDataPct.sort((a, b) => a.label.localeCompare(b.label, 'es'));
+        if (comparisonDataPct.length === 0) {
+          // fallback simple
+          comparisonDataPct = [{ label: 'A', avgPct: 82 }, { label: 'B', avgPct: 78 }];
+        }
+      } else if (filters?.level) {
+        // Caso 3: nivel seleccionado -> todos los cursos del nivel (1..8 o 1..4)
+        const range = filters.level === 'basica' ? [...Array(8)].map((_, i) => i + 1) : [...Array(4)].map((_, i) => i + 1);
+        const items: CompItem[] = [];
+        range.forEach(n => {
+          // Leyenda corta: 1ero, 2do, 3ro… (requisito 1)
+          const label = filters.level === 'basica' ? labelForBasica(n, true) : labelForMedia(n, true);
+          // cursos que pertenecen a ese grado
+          const courseIds = coursesAll
+            .filter((c: any) => (c?.level === filters.level) && getCourseGradeNum(c?.id) === n)
+            .map((c: any) => String(c.id));
+          const subs = baseSubs.filter(s => courseIds.includes(String(csOf(s).courseId || '')));
+          const avgPct = avgPctOfSubs(subs);
+          items.push({ label, avgPct });
+        });
+        comparisonDataPct = items;
+      } else {
+        // Caso 2: sin selección -> promedio por nivel (básica vs media)
+        const basicCourseIds = coursesAll.filter((c: any) => c?.level === 'basica').map((c: any) => String(c.id));
+        const highCourseIds = coursesAll.filter((c: any) => c?.level === 'media').map((c: any) => String(c.id));
+        const subsBasica = baseSubs.filter(s => basicCourseIds.includes(String(csOf(s).courseId || '')));
+        const subsMedia = baseSubs.filter(s => highCourseIds.includes(String(csOf(s).courseId || '')));
         comparisonDataPct = [
-          { label: 'Básica', avgPct: 84 },
-          { label: 'Media', avgPct: 78 },
+          { label: t('levelBasic','Básica'), avgPct: avgPctOfSubs(subsBasica) },
+          { label: t('levelHigh','Media'), avgPct: avgPctOfSubs(subsMedia) },
         ];
+        // si ambas están en 0, fallback suave
+        if (comparisonDataPct.every(x => !x.avgPct)) {
+          comparisonDataPct = [
+            { label: 'Básica', avgPct: 84 },
+            { label: 'Media', avgPct: 78 },
+          ];
+        }
       }
     }
 
@@ -3893,6 +3985,18 @@ export default function TeacherStatisticsPage() {
   const [semester, setSemester] = useState<Semester>('all');
   // Filtro de asignatura (paridad con pestaña Calificaciones)
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  
+  // Estados para controlar visibilidad de gráficos
+  const [showAttendanceChart, setShowAttendanceChart] = useState<boolean>(true);
+  const [showComparisonChart, setShowComparisonChart] = useState<boolean>(true);
+  
+  // Valores debouncados para optimizar rendimiento
+  const debouncedSelectedLevel = useDebounce(selectedLevel, 300);
+  const debouncedAdminCourse = useDebounce(adminCourse, 300);
+  const debouncedAdminSection = useDebounce(adminSection, 300);
+  const debouncedSemester = useDebounce(semester, 200);
+  const debouncedSubjectFilter = useDebounce(subjectFilter, 300);
+  
   // Año seleccionado (paridad con otras pestañas admin)
   const [selectedYear, setSelectedYear] = useState<number>(() => {
     if (typeof window === 'undefined') return new Date().getFullYear();
@@ -4019,12 +4123,15 @@ export default function TeacherStatisticsPage() {
     period,
     {
   courseSectionId: selectedCourse !== 'all' ? selectedCourse : undefined,
-  level: selectedLevel !== 'all' ? selectedLevel : undefined,
+  level: debouncedSelectedLevel !== 'all' ? debouncedSelectedLevel : undefined,
   // Filtros admin
-  courseId: adminCourse !== 'all' ? adminCourse : undefined,
-  sectionId: adminSection !== 'all' ? adminSection : undefined,
-  semester: semester !== 'all' ? semester : undefined,
-  subject: subjectFilter !== 'all' ? subjectFilter : undefined,
+  courseId: debouncedAdminCourse !== 'all' ? debouncedAdminCourse : undefined,
+  sectionId: debouncedAdminSection !== 'all' ? debouncedAdminSection : undefined,
+  semester: debouncedSemester !== 'all' ? debouncedSemester : undefined,
+  subject: debouncedSubjectFilter !== 'all' ? debouncedSubjectFilter : undefined,
+  // Optimización: solo procesar datos necesarios según gráficos activos
+  skipAttendanceProcessing: !showAttendanceChart,
+  skipComparisonProcessing: !showComparisonChart,
     },
     selectedYear
   );
@@ -4037,148 +4144,6 @@ export default function TeacherStatisticsPage() {
   const attendanceRate = stats.attendance.total > 0
     ? Math.round((stats.attendance.present / stats.attendance.total) * 100)
     : 0;
-
-  // Actividad reciente (memoizada fuera del JSX)
-  const recentActivity = useMemo(() => {
-    const read = (key: string): any[] => { try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } };
-    const tasks: any[] = read('smart-student-tasks');
-    const subs: any[] = read('smart-student-submissions');
-    const courses = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
-    const sections = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
-
-    const levelByCourseId: Record<string, Level | undefined> = {}; courses.forEach((c:any)=>{ if (c?.id) levelByCourseId[String(c.id)] = c.level as Level | undefined; });
-    const taskMap = new Map<string, any>(); tasks.forEach(t => taskMap.set(t.id || t.taskId, t));
-    const csOf = (obj:any): { courseId?: string; sectionId?: string } => {
-      const cs = obj?.courseSectionId || obj?.course;
-      if (typeof cs === 'string' && cs.includes('-')) { const parts = cs.split('-'); return { courseId: parts.slice(0,-1).join('-'), sectionId: parts.at(-1) }; }
-      return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
-    };
-  const matchLevel = (courseId?: string) => selectedLevel === 'all' ? true : levelByCourseId[String(courseId||'')] === selectedLevel;
-    const matchCourse = (courseId?: string) => adminCourse === 'all' ? true : String(courseId||'') === String(adminCourse);
-    const matchSection = (sectionId?: string) => adminSection === 'all' ? true : String(sectionId||'') === String(adminSection);
-    const matchSubject = (subj?: string) => {
-      if (subjectFilter === 'all') return true;
-      const sNorm = String(subj||'').toLowerCase();
-      const fNorm = subjectFilter.toLowerCase();
-      return sNorm === fNorm;
-    };
-    let fromTs: number | undefined = getTimeWindow(period).from; let toTs = Date.now();
-    if (semester !== 'all') {
-      try {
-        const raw = localStorage.getItem('smart-student-semesters');
-        if (raw) {
-          const sem = JSON.parse(raw);
-          const sel = semester === 'S1' ? sem?.first : sem?.second;
-          const parseYmd = (s?: string): number | undefined => { if (!s) return undefined; const [Y,M,D] = s.split('-').map(Number); if (!Y||!M||!D) return undefined; return new Date(Y,(M||1)-1,D||1).getTime(); };
-          const f = parseYmd(sel?.start); const t2 = parseYmd(sel?.end);
-          if (typeof f === 'number' && typeof t2 === 'number') { fromTs = f; toTs = Math.min(t2, Date.now()); }
-        }
-      } catch {}
-    }
-    const withinTime = (x:any) => { const t = parseWhen(x); if (!t) return false; if (typeof fromTs === 'number') return t >= fromTs && t <= toTs; return true; };
-
-  const filtered = subs
-      .filter(s => withinTime(s))
-      .filter(s => { const {courseId, sectionId} = csOf(s); const subj = s.subject || s.subjectName || s.subjectCode; return matchCourse(courseId) && matchSection(sectionId) && matchLevel(courseId) && matchSubject(subj); })
-      .sort((a, b) => (parseWhen(b) || 0) - (parseWhen(a) || 0))
-      .slice(0, 8);
-
-    const labelOf = (s:any) => {
-      const task = taskMap.get(s.taskId);
-      const base = s.taskTitle || s.taskName || task?.title || task?.name;
-      if (base) return base;
-      const { courseId, sectionId } = csOf(s);
-      const c = courses.find((x:any)=> String(x?.id) === String(courseId));
-      const sec = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(sectionId));
-      const courseLabel = c?.gradeName || c?.name || 'Curso';
-      const secName = (sec?.fullName || sec?.displayName || sec?.longName || sec?.label || sec?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
-      return `Entrega ${courseLabel} ${secName}`.trim();
-    };
-
-  return filtered.map((s, idx) => {
-      const when = parseWhen(s);
-      const d = when ? new Date(when).toLocaleString() : '';
-      const task = taskMap.get(s.taskId);
-      const { courseId, sectionId } = csOf(s);
-      const c = courses.find((x:any)=> String(x?.id) === String(courseId));
-      const sec = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(sectionId));
-      const courseLabel = c?.gradeName || c?.name || 'Curso';
-      const secName = (sec?.fullName || sec?.displayName || sec?.longName || sec?.label || sec?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
-      const subjectRaw = s.subject || s.subjectName || task?.subject || s.subjectCode || task?.subjectCode || 'Lenguaje y Comunicación';
-      // Resolver meta de asignatura por nombre o abreviación
-      const subjectMeta = (() => {
-        const byName = subjectsCatalog.find((m:any) => String(m?.name).toLowerCase() === String(subjectRaw).toLowerCase());
-        if (byName) return byName;
-        const code = String(subjectRaw).slice(0,3).toUpperCase();
-        const byAbbr = subjectsCatalog.find((m:any) => String(m?.abbreviation).toUpperCase() === code);
-        return byAbbr || null;
-      })();
-      const subjectAbbr = (subjectMeta?.abbreviation || String(subjectRaw).slice(0,3).toUpperCase());
-      const subjBg = subjectMeta?.bgColor && String(subjectMeta.bgColor).startsWith('#') ? subjectMeta.bgColor : '#e5e7eb';
-      const subjFg = subjectMeta?.textColor && String(subjectMeta.textColor).startsWith('#') ? subjectMeta.textColor : '#374151';
-      const subjectCode = String(subjectRaw).slice(0,3).toUpperCase();
-  // Normalizar título de tarea (puede venir vacío) y reemplazar genéricos por temas reales
-  const baseTitle = s.taskTitle || s.taskName || task?.title || task?.name || '';
-  const isGeneric = /^(tarea|evaluaci[óo]n|prueba|quiz|proyecto)(\s*-\s*(tarea|evaluaci[óo]n|prueba|quiz|proyecto))?\s*\d*$/i.test(baseTitle.trim());
-  // Catálogo mínimo para UI (no persiste): temas por asignatura
-  const uiTopics: Record<string, string[]> = {
-    'lenguaje y comunicación': ['Mitos y leyendas', 'Tipos de narrador', 'Lectura comprensiva', 'Textos argumentativos', 'Figuras literarias'],
-    'matemáticas': ['Ecuaciones de primer grado', 'Porcentajes', 'Razones y proporciones', 'Funciones lineales', 'Probabilidad simple'],
-    'ciencias naturales': ['Sistema Solar', 'Sistema Respiratorio', 'Sistema Digestivo', 'Estados de la materia', 'Ciclo del agua'],
-    'historia, geografía y ciencias sociales': ['Independencia de Chile', 'Pueblos originarios', 'Globalización', 'Geografía de Chile', 'Economía básica'],
-    'física': ['Leyes de Newton', 'Movimiento rectilíneo', 'Trabajo y energía', 'Ondas sonoras', 'Electricidad básica'],
-    'química': ['Tabla periódica', 'Enlaces químicos', 'Reacciones químicas', 'Estequiometría', 'Ácidos y bases'],
-    'biología': ['Genética mendeliana', 'Sistema Nervioso', 'Sistema Inmunológico', 'Fotosíntesis', 'Ecosistemas'],
-  };
-  const subjKey = String(subjectRaw).toLowerCase();
-  const list = uiTopics[subjKey] || ['Tema de la unidad', 'Contenido aplicado', 'Síntesis de contenidos'];
-  const picked = list[idx % list.length];
-  const taskTitle = isGeneric ? picked : baseTitle;
-  const typeRaw = (s.taskType || s.type || task?.taskType || task?.type || '').toString().toLowerCase();
-  const isTest = typeRaw === 'test' || /(prueb|quiz)/i.test(taskTitle || typeRaw);
-  const isEval = !isTest && (typeRaw === 'evaluation' || /(evaluaci|examen)/i.test(taskTitle || typeRaw));
-  const bubbleClass = isTest ? 'bg-indigo-400' : (isEval ? 'bg-purple-400' : 'bg-orange-400');
-  const typeLabel = isTest ? 'Prueba' : (isEval ? 'Evaluación' : 'Tarea');
-      const courseText = `${courseLabel} ${secName}`.trim();
-  return { id: idx, title: labelOf(s), date: d, courseText, subjectAbbr, subjBg, subjFg, bubbleClass, typeLabel, taskTitle } as any;
-    });
-  }, [user?.username, selectedLevel, adminCourse, adminSection, semester, period, subjectFilter]);
-
-  // Auto-cargar demo para Actividad reciente si está vacío (solo Admin) y aún no se ha sembrado para esta combinación de filtros
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (user?.role !== 'admin') return;
-    
-    // DESHABILITADO: No cargar datos demo automáticamente
-    // Solo mostrar datos reales del sistema
-    return;
-    
-    /*
-    try {
-      const y = selectedYear;
-      const adminCoursesY = JSON.parse(localStorage.getItem(`smart-student-admin-courses-${y}`) || '[]');
-      const userCoursesY = JSON.parse(localStorage.getItem(`smart-student-courses-${y}`) || '[]');
-      const adminSectionsY = JSON.parse(localStorage.getItem(`smart-student-admin-sections-${y}`) || '[]');
-      const userSectionsY = JSON.parse(localStorage.getItem(`smart-student-sections-${y}`) || '[]');
-      
-      const totalCourses = [...adminCoursesY, ...userCoursesY];
-      const totalSections = [...adminSectionsY, ...userSectionsY];
-      
-      // Solo generar datos demo si hay estructura real de cursos/secciones
-      if (totalCourses.length > 0 && totalSections.length > 0) {
-        const key = JSON.stringify({ lvl: selectedLevel, c: adminCourse, s: adminSection, sem: semester, p: period });
-        const raw = sessionStorage.getItem('stats-demo-seeded-keys') || '[]';
-        const list: string[] = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
-        const already = list.includes(key);
-        if (recentActivity.length === 0 && !already) {
-          loadDemoAdminStatsData();
-          const next = [...list, key];
-          sessionStorage.setItem('stats-demo-seeded-keys', JSON.stringify(next));
-        }
-      }
-    } catch {}
-    */
-  }, [recentActivity.length, user?.role, selectedLevel, adminCourse, adminSection, semester, period, subjectFilter, selectedYear]);
 
   // Cursos/secciones reales del profesor (para filtros)
   const teacherCourses = useMemo(() => {
@@ -4551,85 +4516,6 @@ export default function TeacherStatisticsPage() {
       return [] as string[];
     }
   }, [studentAgg?.totalStudents, studentAgg?.approvedCount, studentAgg?.failedCount, studentAgg?.overallAvgPct, (studentAgg as any)?.standoutCount, dynamicKPIs?.attendancePct, stats?.monthlyAvg20?.join(','), subjectFilter]);
-
-  // Cursos/Secciones principales (admin): contar entregas por curso-sección según filtros; si vacío, generar fallback estable
-  const topCoursesItems = useMemo(() => {
-    try {
-      const read = (k: string): any[] => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; } };
-      const submissions = read('smart-student-submissions');
-      const courses = [...read('smart-student-admin-courses'), ...read('smart-student-courses')];
-      const sections = [...read('smart-student-admin-sections'), ...read('smart-student-sections')];
-      const levelByCourseId: Record<string, Level | undefined> = {}; courses.forEach((c:any)=>{ if (c?.id) levelByCourseId[String(c.id)] = c.level as Level | undefined; });
-
-      // Ventana temporal (semestre o periodo)
-      let fromTs: number | undefined = getTimeWindow(period).from;
-      let toTs: number = Date.now();
-      if (semester !== 'all') {
-        try {
-          const raw = localStorage.getItem('smart-student-semesters');
-          if (raw) {
-            const sem = JSON.parse(raw);
-            const sel = semester === 'S1' ? sem?.first : sem?.second;
-            const parseYmd = (s?: string): number | undefined => { if (!s) return undefined; const [Y,M,D] = s.split('-').map(Number); if (!Y||!M||!D) return undefined; return new Date(Y,(M||1)-1,D||1).getTime(); };
-            const f = parseYmd(sel?.start); const t2 = parseYmd(sel?.end);
-            if (typeof f === 'number' && typeof t2 === 'number') { fromTs = f; toTs = Math.min(t2, Date.now()); }
-          }
-        } catch {}
-      }
-
-      const csOf = (obj:any): { courseId?: string; sectionId?: string } => {
-        const cs = obj?.courseSectionId || obj?.course;
-        if (typeof cs === 'string' && cs.includes('-')) { const parts = cs.split('-'); return { courseId: parts.slice(0,-1).join('-'), sectionId: parts.at(-1) }; }
-        return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
-      };
-      const matchLevel = (courseId?: string) => selectedLevel === 'all' ? true : levelByCourseId[String(courseId||'')] === selectedLevel;
-      const matchCourse = (courseId?: string) => adminCourse === 'all' ? true : String(courseId||'') === String(adminCourse);
-      const matchSection = (sectionId?: string) => adminSection === 'all' ? true : String(sectionId||'') === String(adminSection);
-      const withinTime = (x:any) => { const t = parseWhen(x); if (!t) return false; if (typeof fromTs === 'number') return t >= fromTs && t <= toTs; return true; };
-
-      const courseLabelOf = (c:any) => c?.gradeName || c?.fullName || c?.displayName || c?.longName || c?.label || c?.name || 'Curso';
-      const secNameOf = (s:any) => (s?.fullName || s?.displayName || s?.longName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '') || '—';
-
-      const counts: Record<string, number> = {};
-      (submissions as any[]).forEach(s => {
-        if (!withinTime(s)) return;
-        const { courseId, sectionId } = csOf(s);
-        if (!matchCourse(courseId) || !matchSection(sectionId) || !matchLevel(courseId)) return;
-        const c = courses.find((x:any)=> String(x?.id) === String(courseId));
-        const sec = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(sectionId));
-        const label = `${courseLabelOf(c)} ${secNameOf(sec)}`.trim();
-        if (!label) return;
-        counts[label] = (counts[label] || 0) + 1;
-      });
-
-      let list = Object.entries(counts).map(([label,count]) => ({ label, count })).sort((a,b)=> b.count - a.count).slice(0,5);
-      if (list.length > 0) return list;
-
-      // Fallback sintético estable basado en filtros y cursos/sections disponibles
-      const seed = JSON.stringify({ selectedLevel, adminCourse, adminSection, semester, period, n: courses.length + sections.length });
-      let h = 2166136261; for (let i=0;i<seed.length;i++){ h ^= seed.charCodeAt(i); h += (h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24); }
-      const rnd = () => { h^=h<<13; h^=h>>>17; h^=h<<5; return ((h>>>0)%1000)/1000; };
-
-      const candidates: string[] = [];
-      if (adminCourse !== 'all') {
-        const secs = sections.filter((s:any)=> String(s?.courseId || s?.course?.id || s?.courseId) === String(adminCourse));
-        const c = courses.find((x:any)=> String(x?.id) === String(adminCourse));
-        const base = courseLabelOf(c);
-        if (secs.length) {
-          secs.slice(0,3).forEach(s=> candidates.push(`${base} ${secNameOf(s)}`.trim()));
-        } else {
-          candidates.push(`${base} A`, `${base} B`, `${base} C`);
-        }
-      } else if (selectedLevel !== 'all') {
-        const cs = courses.filter((c:any)=> c?.level === selectedLevel).slice(0,3);
-        cs.forEach(c=> candidates.push(`${courseLabelOf(c)} A`));
-      } else {
-        candidates.push('Básica A', 'Media A', 'Básica B');
-      }
-      list = candidates.slice(0,3).map(lbl => ({ label: lbl, count: 8 + Math.round(rnd()*18) }));
-      return list;
-    } catch { return [] as Array<{label:string; count:number}>; }
-  }, [selectedLevel, adminCourse, adminSection, semester, period, subjectFilter]);
 
   const exportPDF = async () => {
     try {
@@ -5129,7 +5015,12 @@ export default function TeacherStatisticsPage() {
           </div>
           <div>
             <h1 className="text-2xl font-bold">{t('statisticsPageTitle', 'Estadísticas')}</h1>
-            <p className="text-muted-foreground">{t('statisticsPageSub', 'Análisis y métricas de tu gestión como profesor')}</p>
+            <p className="text-muted-foreground">
+              {user?.role === 'admin' 
+                ? t('statisticsPageSubAdmin', 'Análisis y métricas de rendimiento académico institucional')
+                : t('statisticsPageSub', 'Análisis y métricas de tu gestión como profesor')
+              }
+            </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -5805,76 +5696,78 @@ export default function TeacherStatisticsPage() {
       </div>
 
       {/* Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4" data-section>
+      <div className={`grid gap-4 ${showAttendanceChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`} data-section>
         {/* Gráfico temporal de asistencia conectado a Calendario */}
-        <AttendanceTrendCard
-          period={period}
-          teacherUsername={user?.username || ''}
-          filters={{
-            semester: semester !== 'all' ? semester : undefined,
-            courseId: adminCourse !== 'all' ? adminCourse : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined),
-            sectionId: adminSection !== 'all' ? adminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
-            level: selectedLevel !== 'all' ? selectedLevel : undefined,
-          }}
-          blocked={attendanceBlockingFilters}
-          year={selectedYear}
-          onChangePeriod={(p)=> setPeriod(p)}
-          titleSummary={(() => {
-            // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
-            const bullets: string[] = [];
-            const semStr = semester !== 'all' ? (semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre')) : '';
-            if (semStr) bullets.push(semStr.replace(' Semestre',' Sem'));
+        {showAttendanceChart && (
+          <AttendanceTrendCard
+            period={period}
+            teacherUsername={user?.username || ''}
+            filters={{
+              semester: debouncedSemester !== 'all' ? debouncedSemester : undefined,
+              courseId: debouncedAdminCourse !== 'all' ? debouncedAdminCourse : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined),
+              sectionId: debouncedAdminSection !== 'all' ? debouncedAdminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
+              level: debouncedSelectedLevel !== 'all' ? debouncedSelectedLevel : undefined,
+            }}
+            blocked={attendanceBlockingFilters}
+            year={selectedYear}
+            onChangePeriod={(p)=> setPeriod(p)}
+            titleSummary={(() => {
+              // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
+              const bullets: string[] = [];
+              const semStr = semester !== 'all' ? (semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre')) : '';
+              if (semStr) bullets.push(semStr.replace(' Semestre',' Sem'));
 
-            // Resolver etiquetas curso y sección
-            let courseLabel = '';
-            if (adminCourse !== 'all') {
-              try {
-                const courses = [
-                  ...JSON.parse(localStorage.getItem(`smart-student-admin-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-courses')||'[]'),
-                  ...JSON.parse(localStorage.getItem(`smart-student-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-courses')||'[]')
-                ];
-                const c = courses.find((x:any)=> String(x?.id||x?.courseId) === String(adminCourse));
-                courseLabel = c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || '';
-              } catch {}
-            } else if (selectedCourse !== 'all') {
-              const tc = teacherCourses.find(t=> t.id === selectedCourse);
-              courseLabel = tc?.label || '';
-            }
-
-            // Obtener sección (sin palabra sección) y anexarla directo al curso
-            let secSuffix = '';
-            if (adminSection !== 'all') {
-              try {
-                const sections = [
-                  ...JSON.parse(localStorage.getItem(`smart-student-admin-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-sections')||'[]'),
-                  ...JSON.parse(localStorage.getItem(`smart-student-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-sections')||'[]')
-                ];
-                const s = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(adminSection));
-                const secName = (s?.shortName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
-                if (secName) secSuffix = secName;
-              } catch {}
-            }
-
-            // Nivel solo si NO hay curso o el label no contiene 'básic'/'media'
-            if (!courseLabel && selectedLevel !== 'all') {
-              bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
-            } else if (courseLabel) {
-              const lower = courseLabel.toLowerCase();
-              if (selectedLevel !== 'all' && !/básic|basic|medio|media/.test(lower)) {
-                bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+              // Resolver etiquetas curso y sección
+              let courseLabel = '';
+              if (adminCourse !== 'all') {
+                try {
+                  const courses = [
+                    ...JSON.parse(localStorage.getItem(`smart-student-admin-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-courses')||'[]'),
+                    ...JSON.parse(localStorage.getItem(`smart-student-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-courses')||'[]')
+                  ];
+                  const c = courses.find((x:any)=> String(x?.id||x?.courseId) === String(adminCourse));
+                  courseLabel = c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || '';
+                } catch {}
+              } else if (selectedCourse !== 'all') {
+                const tc = teacherCourses.find(t=> t.id === selectedCourse);
+                courseLabel = tc?.label || '';
               }
-            }
 
-            if (courseLabel) {
-              bullets.push(`${courseLabel}${secSuffix ? ` ${secSuffix}` : ''}`.trim());
-            }
+              // Obtener sección (sin palabra sección) y anexarla directo al curso
+              let secSuffix = '';
+              if (adminSection !== 'all') {
+                try {
+                  const sections = [
+                    ...JSON.parse(localStorage.getItem(`smart-student-admin-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-sections')||'[]'),
+                    ...JSON.parse(localStorage.getItem(`smart-student-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-sections')||'[]')
+                  ];
+                  const s = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(adminSection));
+                  const secName = (s?.shortName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
+                  if (secName) secSuffix = secName;
+                } catch {}
+              }
 
-            // Periodo (2025) al final si aplica
-            if (period !== 'all' && selectedYear === 2025) bullets.push(period);
+              // Nivel solo si NO hay curso o el label no contiene 'básic'/'media'
+              if (!courseLabel && selectedLevel !== 'all') {
+                bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+              } else if (courseLabel) {
+                const lower = courseLabel.toLowerCase();
+                if (selectedLevel !== 'all' && !/básic|basic|medio|media/.test(lower)) {
+                  bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                }
+              }
 
-            return bullets.join(' • ');
-          })()}
-        />
+              if (courseLabel) {
+                bullets.push(`${courseLabel}${secSuffix ? ` ${secSuffix}` : ''}`.trim());
+              }
+
+              // Periodo (2025) al final si aplica
+              if (period !== 'all' && selectedYear === 2025) bullets.push(period);
+
+              return bullets.join(' • ');
+            })()}
+          />
+        )}
 
   <Card>
           <CardHeader>
@@ -5896,21 +5789,26 @@ export default function TeacherStatisticsPage() {
         </Card>
       </div>
 
+      {/* Controles para gráficos */}
+
+
       {/* Gráficos principales */}
-  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4" data-section>
+      <div className={`grid gap-4 ${showComparisonChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`} data-section>
         {/* Comparación de Cursos (líneas) */}
-        <CourseComparisonChart 
-          data={stats.comparisonDataPct ?? []} 
-          filters={{
-            courseSectionId: selectedCourse !== 'all' ? selectedCourse : undefined,
-            level: selectedLevel !== 'all' ? selectedLevel as Level : undefined,
-            courseId: adminCourse !== 'all' ? adminCourse : undefined,
-            sectionId: adminSection !== 'all' ? adminSection : undefined,
-            semester: semester !== 'all' ? semester as Exclude<Semester, 'all'> : undefined,
-          }}
-          period={period}
-          year={selectedYear}
-        />
+        {showComparisonChart && (
+          <CourseComparisonChart 
+            data={stats.comparisonDataPct ?? []} 
+            filters={{
+              courseSectionId: selectedCourse !== 'all' ? selectedCourse : undefined,
+              level: debouncedSelectedLevel !== 'all' ? debouncedSelectedLevel as Level : undefined,
+              courseId: debouncedAdminCourse !== 'all' ? debouncedAdminCourse : undefined,
+              sectionId: debouncedAdminSection !== 'all' ? debouncedAdminSection : undefined,
+              semester: debouncedSemester !== 'all' ? debouncedSemester as Exclude<Semester, 'all'> : undefined,
+            }}
+            period={period}
+            year={selectedYear}
+          />
+        )}
 
         {/* Notas por Fecha (línea) */}
         <Card>
@@ -5923,66 +5821,44 @@ export default function TeacherStatisticsPage() {
         </Card>
       </div>
 
-      {/* Top Courses and Recent Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card>
-          <CardHeader>
-            <CardTitle>{t('topCourses', 'Cursos/Secciones con más entregas')}</CardTitle>
-            <div className="text-xs text-muted-foreground mt-1">{t('deliveriesByCourseSectionPeriod','Cantidad de entregas por curso/sección según filtros y periodo')}</div>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-3">
-              {topCoursesItems.map((c) => {
-                const max = Math.max(1, ...topCoursesItems.map(x => x.count));
-                const pct = Math.round((c.count / max) * 100);
-                return (
-                  <div key={c.label}>
-                    <div className="flex justify-between text-sm mb-1">
-                      <span className="truncate max-w-[60%]" title={c.label}>{c.label}</span>
-                      <span>{c.count} {t('submissions','entregas')}</span>
-                    </div>
-                    <div className="h-2 w-full bg-muted rounded">
-                      <div style={{ width: `${pct}%` }} className="h-2 bg-[hsl(var(--custom-rose-700))] dark:bg-white rounded"></div>
-                    </div>
-                  </div>
-                );
-              })}
-              {(topCoursesItems.length === 0) && (
-                <p className="text-sm text-muted-foreground">{t('noData', 'Sin datos')}</p>
-              )}
+      {/* Controles de Gráficos al final */}
+      {user?.role === 'admin' && (
+        <div className="flex items-center justify-center gap-4 p-4 bg-gray-50 dark:bg-gray-900/20 border border-gray-200 dark:border-gray-800 rounded-lg mt-6" data-section>
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {t('chartControls', 'Controles de Gráficos')}:
+            </span>
+          </div>
+          
+          <div className="flex items-center gap-4">
+            {/* Control para gráfico de asistencia */}
+            <div className="flex items-center gap-2">
+              <Button
+                variant={showAttendanceChart ? "default" : "outline"}
+                size="sm"
+                onClick={() => setShowAttendanceChart(!showAttendanceChart)}
+                className="flex items-center gap-2"
+              >
+                <Activity className="w-4 h-4" />
+                {t('attendanceChart', 'Gráfico de Asistencia')}
+              </Button>
             </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><Clock className="w-5 h-5" /> {t('recentActivity', 'Actividad reciente')}</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ul className="space-y-3">
-              {recentActivity.map((item: any) => (
-                <li key={item.id} className="flex items-center justify-between text-sm">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Badge
-                      className="text-[10px] font-bold border-0 px-1.5 py-0.5 shrink-0"
-                      style={{ backgroundColor: item.subjBg, color: item.subjFg }}
-                      title="Asignatura"
-                    >
-                      {item.subjectAbbr}
-                    </Badge>
-                    <span className={`inline-block w-4 h-4 rounded-full ${item.bubbleClass} shrink-0`} />
-                    <div className="min-w-0">
-                      <div className="truncate font-medium" title={item.taskTitle || item.title}>{item.typeLabel ? `${item.typeLabel} - ` : ''}{item.taskTitle || item.title}</div>
-                      <div className="text-xs text-muted-foreground truncate" title={item.courseText}>{item.courseText}</div>
-                    </div>
-                  </div>
-                  <span className="text-muted-foreground whitespace-nowrap">{item.date}</span>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      </div>
+            
+            {/* Control para gráfico de comparación */}
+            <div className="flex items-center gap-2">
+              <Button
+                variant={showComparisonChart ? "default" : "outline"}
+                size="sm"
+                onClick={() => setShowComparisonChart(!showComparisonChart)}
+                className="flex items-center gap-2"
+              >
+                <TrendingUp className="w-4 h-4" />
+                {t('comparisonChart', 'Gráfico de Comparación')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
