@@ -14,6 +14,9 @@ type TrendChartProps = {
   percentGrid?: boolean; // draw horizontal grid at 0..100 step 20 and fix scale to 0..100
   yAxis?: boolean; // draw a left y-axis with 0..100 labels (used with percentGrid)
   highlightLastValue?: boolean; // show label near last numeric point
+  // Custom Y domain for zoom functionality
+  yDomain?: { min: number; max: number };
+  yTicks?: number[];
 };
 
 function useResizeObserver<T extends HTMLElement>() {
@@ -52,11 +55,15 @@ function catmullRom2bezier(points: [number, number][], closed = false): string {
   return d.join(" ");
 }
 
-export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis, highlightLastValue }: TrendChartProps) {
+export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis, highlightLastValue, yDomain, yTicks }: TrendChartProps) {
   const { ref, rect } = useResizeObserver<HTMLDivElement>();
   const width = rect?.width ?? 0;
   const numeric = data.map(v => (typeof v === 'number' && isFinite(v) ? v : null)).filter(v => v != null) as number[];
-  const max = percentGrid ? 100 : Math.max(1, ...(numeric.length ? numeric : [1]));
+  
+  // Use custom domain if provided, otherwise use percentGrid or auto-scale
+  const min = yDomain?.min ?? 0;
+  const max = yDomain?.max ?? (percentGrid ? 100 : Math.max(1, ...(numeric.length ? numeric : [1])));
+  
   const padding = { l: yAxis ? 30 : 8, r: 8, t: 12, b: 18 };
   const w = Math.max(0, width - padding.l - padding.r);
   const h = Math.max(0, height - padding.t - padding.b);
@@ -65,7 +72,7 @@ export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))"
     const stepX = data.length > 1 ? w / (data.length - 1) : w;
     return padding.l + i * stepX;
   };
-  const yOf = (v: number) => padding.t + (1 - v / max) * h;
+  const yOf = (v: number) => padding.t + (1 - (v - min) / (max - min)) * h;
 
   const segments = useMemo(() => {
     if (w <= 0 || h <= 0 || data.length === 0) return [] as [number, number][][];
@@ -137,10 +144,10 @@ export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))"
             <stop offset="100%" stopColor={color} stopOpacity={0.02} />
           </linearGradient>
         </defs>
-        {/* Grid horizontal 0..100 cada 20% (opcional) */}
-        {percentGrid && (
+        {/* Grid horizontal (opcional) */}
+        {(percentGrid || yTicks) && (
           <g>
-            {[0,20,40,60,80,100].map((v,i) => (
+            {(yTicks || [0,20,40,60,80,100]).map((v,i) => (
               <line key={i} x1={padding.l} x2={padding.l + w} y1={yOf(v)} y2={yOf(v)} stroke="currentColor" strokeOpacity={0.15} strokeDasharray="4 4" />
             ))}
           </g>
@@ -150,9 +157,11 @@ export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))"
         {yAxis && (
           <g>
             <line x1={padding.l} x2={padding.l} y1={padding.t} y2={padding.t + h} stroke="currentColor" strokeOpacity={0.25} />
-            {[0,20,40,60,80,100].map((v,i) => (
+            {(yTicks || [0,20,40,60,80,100]).map((v,i) => (
               <g key={i}>
-                <text x={padding.l - 6} y={yOf(v) + 3} fontSize={10} textAnchor="end" fill="currentColor" fillOpacity={0.6}>{v}%</text>
+                <text x={padding.l - 6} y={yOf(v) + 3} fontSize={10} textAnchor="end" fill="currentColor" fillOpacity={0.6}>
+                  {v % 1 === 0 ? `${v}%` : `${v.toFixed(1)}%`}
+                </text>
               </g>
             ))}
           </g>

@@ -88,8 +88,9 @@ export class LocalStorageManager {
     STUDENTS: 'smart-student-students',
     TEACHERS: 'smart-student-teachers',
     ASSIGNMENTS: 'smart-student-assignments',
-  TEST_GRADES: 'smart-student-test-grades',
-  ATTENDANCE: 'smart-student-attendance',
+    TEST_GRADES: 'smart-student-test-grades',
+    ATTENDANCE: 'smart-student-attendance',
+    SUBMISSIONS: 'smart-student-submissions',
     CONFIG: 'smart-student-config',
     TEACHER_ASSIGNMENTS: 'smart-student-teacher-assignments',
     STUDENT_ASSIGNMENTS: 'smart-student-student-assignments'
@@ -904,6 +905,55 @@ export class LocalStorageManager {
 
   static clearAttendanceForYear(year: number) {
     const key = this.keyWithYear(this.KEYS.ATTENDANCE, year);
+    this.removeLargeItem(key);
+  }
+
+  // Submissions por año (para gráfico de comparación de cursos)
+  static getSubmissionsForYear(year: number) {
+    const key = this.keyWithYear(this.KEYS.SUBMISSIONS, year);
+    // 1) Intentar per-year
+    let raw = this.getLargeItem(key);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+    }
+    
+    // 2) Fallback a global y filtrar por año
+    try {
+      const globalSubmissions = this.getLargeItem(this.KEYS.SUBMISSIONS);
+      if (globalSubmissions) {
+        const allSubmissions = JSON.parse(globalSubmissions);
+        if (Array.isArray(allSubmissions)) {
+          return allSubmissions.filter(s => {
+            const createdAt = s.createdAt || s.timestamp || s.when || s.date;
+            if (typeof createdAt === 'number') {
+              return new Date(createdAt).getFullYear() === year;
+            } else if (typeof createdAt === 'string') {
+              if (/^\d{4}-\d{2}-\d{2}/.test(createdAt)) {
+                return new Date(createdAt).getFullYear() === year;
+              } else if (/^\d{2}-\d{2}-\d{4}$/.test(createdAt)) {
+                const [dd,mm,yyyy] = createdAt.split('-').map(Number);
+                return yyyy === year;
+              }
+            }
+            return false;
+          });
+        }
+      }
+    } catch {}
+    
+    return [];
+  }
+
+  static setSubmissionsForYear(year: number, records: any[]) {
+    const key = this.keyWithYear(this.KEYS.SUBMISSIONS, year);
+    this.setLargeItem(key, JSON.stringify(records));
+  }
+
+  static clearSubmissionsForYear(year: number) {
+    const key = this.keyWithYear(this.KEYS.SUBMISSIONS, year);
     this.removeLargeItem(key);
   }
 
