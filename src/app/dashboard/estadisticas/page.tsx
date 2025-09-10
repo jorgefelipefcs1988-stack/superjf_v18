@@ -1752,14 +1752,26 @@ function CourseComparisonChart({
             
             {/* Leyenda mejorada */}
             {dailySeries.length > 0 && (
-              <div className="flex flex-wrap gap-4 justify-center p-3 bg-muted/30 rounded-lg border border-border/20">
+              <div className={`flex gap-3 justify-center p-3 bg-muted/30 rounded-lg border border-border/20 ${
+                dailySeries.length > 6 
+                  ? 'flex-wrap max-h-20 overflow-y-auto' // Layout compacto para muchos elementos
+                  : 'flex-wrap' // Layout normal para pocos elementos
+              }`}>
                 {dailySeries.map((s, idx) => (
-                  <div key={s.label+idx} className="flex items-center gap-2 px-3 py-1 rounded-full bg-background/60 border border-border/30">
+                  <div key={s.label+idx} className={`flex items-center gap-2 rounded-full bg-background/60 border border-border/30 ${
+                    dailySeries.length > 6
+                      ? 'px-2 py-1 text-xs' // Más compacto para muchos elementos
+                      : 'px-3 py-1 text-sm' // Tamaño normal para pocos elementos
+                  }`}>
                     <div 
-                      className="w-3 h-3 rounded-full shadow-sm" 
+                      className={`rounded-full shadow-sm ${
+                        dailySeries.length > 6 ? 'w-2.5 h-2.5' : 'w-3 h-3'
+                      }`}
                       style={{ backgroundColor: colors[idx % colors.length] }} 
                     />
-                    <span className="text-sm font-medium text-foreground/90">{s.label}</span>
+                    <span className={`font-medium text-foreground/90 ${
+                      dailySeries.length > 6 ? 'text-xs' : 'text-sm'
+                    }`}>{s.label}</span>
                   </div>
                 ))}
               </div>
