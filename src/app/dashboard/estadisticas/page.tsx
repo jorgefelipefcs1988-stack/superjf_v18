@@ -892,7 +892,8 @@ function CourseComparisonChart({
       // Procesamiento de asistencia usando la misma lógica que AttendanceTrendCard
       const isPastYear = year < new Date().getFullYear();
       const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
-  const useMonthly = !hasDimFilters && period === 'all';
+      // CORECCIÓN: Permitir vista mensual para filtros de semestre para mejor funcionamiento
+      const useMonthly = (!hasDimFilters && period === 'all') || (filters?.semester && period === 'all');
       
       // DEBUG: Agregar logging para verificar la condición useMonthly
       if (typeof window !== 'undefined' && comparisonType === 'asistencia') {
@@ -963,8 +964,48 @@ function CourseComparisonChart({
         
       // DEBUG: Log datos filtrados  
       if (typeof window !== 'undefined' && comparisonType === 'asistencia') {
+        console.log('=== DEBUG CourseComparisonChart Filtrado ===');
         console.log('Filtered attendance records:', filteredAtt.length);
         console.log('Date range:', new Date(fromTs), 'to', new Date(toTs));
+        console.log('useMonthly:', useMonthly);
+        console.log('hasDimFilters:', hasDimFilters);
+        console.log('Filters applied:', filters);
+        console.log('Scopes generated:', scopes);
+        
+        if (filters?.semester) {
+          console.log(`=== Filtro de Semestre ${filters.semester} Activo ===`);
+          console.log('Rango calculado:', {
+            from: new Date(fromTs).toISOString(),
+            to: new Date(toTs).toISOString()
+          });
+          
+          // Verificar si hay datos en el rango de fechas del semestre
+          const semesterData = filteredAtt.filter(a => {
+            let t = 0;
+            const v = a.timestamp || a.date || a.when;
+            if (typeof v === 'number') {
+              t = v;
+            } else if (typeof v === 'string') {
+              if (/^\d{2}-\d{2}-\d{4}$/.test(v)) {
+                const [dd, mm, yyyy] = v.split('-').map(Number);
+                t = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
+              } else if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) {
+                const [dd, mm, yyyy] = v.split('/').map(Number);
+                t = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
+              } else if (/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+                t = new Date(v + 'T00:00:00').getTime();
+              } else {
+                t = Date.parse(v);
+              }
+            }
+            return t >= fromTs && t <= toTs;
+          });
+          
+          console.log(`Datos en rango de ${filters.semester}:`, semesterData.length);
+          if (semesterData.length > 0) {
+            console.log('Muestra de datos del semestre:', semesterData.slice(0, 3));
+          }
+        }
         
         const aug22Filtered = filteredAtt.filter(a => {
           const d = a.date || a.timestamp || a.when || '';
@@ -974,22 +1015,22 @@ function CourseComparisonChart({
         if (aug22Filtered.length > 0) {
           console.log('Aug 22 filtered records:', aug22Filtered);
         }
-        
-        console.log('Filters applied:', filters);
-        console.log('Scopes generated:', scopes);
       }
         
         if (useMonthly) {
-          // Usar los datos ya cargados específicos del año
-          let monthlyFilteredAtt: any[] = sourceAttendance;
+          // CORRECCIÓN: Usar datos ya filtrados por fecha (incluyendo semestre) en lugar de sourceAttendance
+          let monthlyFilteredAtt: any[] = filteredAtt;
           
-          // Agregación mensual para años pasados - usando la misma lógica que AttendanceTrendCard
+          // Agregación mensual - usando la misma lógica que AttendanceTrendCard
           if (typeof window !== 'undefined') {
             console.log('=== DEBUG: Entering monthly aggregation ===');
-            console.log('Filtered attendance records:', monthlyFilteredAtt.length);
-            console.log('Sample filtered attendance:', monthlyFilteredAtt.slice(0, 3));
+            console.log('Monthly filtered attendance records:', monthlyFilteredAtt.length);
+            console.log('Sample monthly filtered attendance:', monthlyFilteredAtt.slice(0, 3));
             console.log('Valid days:', validDays.length);
             console.log('Buckets:', buckets.length);
+            if (filters?.semester) {
+              console.log(`=== Usando datos filtrados por semestre ${filters.semester} ===`);
+            }
           }
           
           const monthNamesShortES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
@@ -1020,6 +1061,8 @@ function CourseComparisonChart({
               }
             }
             if (!ts) return;
+            // CORRECCIÓN: Verificar que el timestamp esté dentro del rango de fechas (importante para filtros de semestre)
+            if (ts < fromTs || ts > toTs) return;
             const d = new Date(ts);
             const k = keyOfDay(d);
             if (!mapDay.has(k)) mapDay.set(k, []);
@@ -1030,6 +1073,14 @@ function CourseComparisonChart({
             console.log('=== DEBUG: mapDay created ===');
             console.log('mapDay size:', mapDay.size);
             console.log('mapDay keys (first 10):', Array.from(mapDay.keys()).slice(0, 10));
+            if (filters?.semester) {
+              console.log(`=== mapDay para semestre ${filters.semester} ===`);
+              console.log('Días con datos en el semestre:', Array.from(mapDay.keys()).length);
+              console.log('Rango de fechas aplicado:', {
+                desde: new Date(fromTs).toISOString().split('T')[0],
+                hasta: new Date(toTs).toISOString().split('T')[0]
+              });
+            }
           }
           
           // Crear agregación mensual por scope calculando present/total por mes
