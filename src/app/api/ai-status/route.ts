@@ -2,12 +2,12 @@ import { NextResponse } from 'next/server';
 
 export async function GET() {
   try {
-    // Check if API key is configured
-    const apiKey = process.env.GOOGLE_API_KEY;
-    const hasApiKey = apiKey && 
-                     apiKey !== 'your_google_api_key_here' &&
-                     apiKey.length > 0 &&
-                     apiKey.startsWith('AIza'); // Google API keys start with AIza
+    // Aceptar ambas variables: preferir privada, luego la pública
+    const apiKey = process.env.GOOGLE_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+    const hasApiKey = !!(apiKey &&
+      apiKey !== 'your_google_api_key_here' &&
+      apiKey.length > 0 &&
+      /^AIza[\w-]{10,}$/.test(apiKey)); // Validación simple formato clave Google
 
     console.log('🔍 Checking AI status...');
     console.log('📊 API Key configured:', hasApiKey ? 'Yes' : 'No');
@@ -15,19 +15,19 @@ export async function GET() {
     console.log('🎯 Expected key format:', apiKey ? (apiKey.startsWith('AIza') ? 'Valid' : 'Invalid') : 'None');
 
     if (!hasApiKey) {
-      const reason = !apiKey 
-        ? 'Variable GOOGLE_API_KEY no encontrada'
+      const reason = !apiKey
+        ? 'Variables GOOGLE_API_KEY / NEXT_PUBLIC_GOOGLE_API_KEY no encontradas'
         : apiKey === 'your_google_api_key_here'
-        ? 'API key no configurada (valor por defecto)'
-        : !apiKey.startsWith('AIza')
-        ? 'Formato de API key inválido'
-        : 'API key vacía';
+          ? 'API key no configurada (valor por defecto)'
+          : !apiKey.startsWith('AIza')
+            ? 'Formato de API key inválido'
+            : 'API key vacía';
 
       console.log('❌ AI inactive:', reason);
-      return NextResponse.json({ 
-        isActive: false, 
+      return NextResponse.json({
+        isActive: false,
         reason,
-        instructions: 'Configura GOOGLE_API_KEY en .env.local con tu clave de Google AI Studio',
+        instructions: 'Configura GOOGLE_API_KEY (recomendado) o NEXT_PUBLIC_GOOGLE_API_KEY en .env.local y reinicia. Ej: GOOGLE_API_KEY=AIza... ',
         timestamp: new Date().toISOString()
       });
     }
@@ -37,7 +37,7 @@ export async function GET() {
     return NextResponse.json({ 
       isActive: true,
       reason: 'IA configurada y lista para usar',
-      model: 'googleai/gemini-2.0-flash',
+      model: 'gemini-2.0-flash',
       keyLength: apiKey.length,
       timestamp: new Date().toISOString(),
       features: [
@@ -50,13 +50,11 @@ export async function GET() {
 
   } catch (error) {
     console.error('💥 Error checking AI status:', error);
+    // Modo resiliente: considerar activo si existe alguna de las dos claves
+    const anyKey = process.env.GOOGLE_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+    const hasApiKey = !!(anyKey && anyKey !== 'your_google_api_key_here' && anyKey.length > 0);
     
-    // If there's any error, we'll still return active if API key is present
-    const hasApiKey = process.env.GOOGLE_API_KEY && 
-                     process.env.GOOGLE_API_KEY !== 'your_google_api_key_here' &&
-                     process.env.GOOGLE_API_KEY.length > 0;
-    
-    return NextResponse.json({ 
+    return NextResponse.json({
       isActive: hasApiKey,
       reason: hasApiKey ? 'IA configurada (modo de respaldo)' : 'Error de configuración',
       error: error instanceof Error ? error.message : 'Error desconocido',

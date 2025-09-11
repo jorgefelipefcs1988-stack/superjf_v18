@@ -4054,7 +4054,7 @@ export default function TeacherStatisticsPage() {
   const [showComparisonChart, setShowComparisonChart] = useState<boolean>(true);
   
   // Estado para sincronización de insights IA
-  const [insightsSync, setInsightsSync] = useState<boolean>(true);
+  const [insightsSync, setInsightsSync] = useState<boolean>(false); // Iniciar como false para indicar que no hay insights
   const [aiInsights, setAiInsights] = useState<string[]>([]);
   const [isGeneratingInsights, setIsGeneratingInsights] = useState<boolean>(false);
   
@@ -4144,11 +4144,46 @@ export default function TeacherStatisticsPage() {
     return () => window.removeEventListener('storage', onStorage);
   }, [selectedYear]);
 
+  // Estado para los filtros previos
+  const [prevFilters, setPrevFilters] = useState({
+    period,
+    selectedCourse,
+    selectedLevel,
+    adminCourse,
+    adminSection,
+    semester,
+    subjectFilter,
+    selectedYear
+  });
+
   // Función para actualizar insights con IA
-  // Marcar insights como desactualizados cuando cambian los filtros
+  // Marcar insights como desactualizados cuando cambian los filtros (solo si hay insights previos)
   useEffect(() => {
-    setInsightsSync(false);
-  }, [period, selectedCourse, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear]);
+    const filtersChanged =
+      prevFilters.period !== period ||
+      prevFilters.selectedCourse !== selectedCourse ||
+      prevFilters.selectedLevel !== selectedLevel ||
+      prevFilters.adminCourse !== adminCourse ||
+      prevFilters.adminSection !== adminSection ||
+      prevFilters.semester !== semester ||
+      prevFilters.subjectFilter !== subjectFilter ||
+      prevFilters.selectedYear !== selectedYear;
+
+    if (aiInsights && aiInsights.length > 0 && filtersChanged) {
+      setInsightsSync(false);
+    }
+    // Actualizar estado de filtros previos
+    setPrevFilters({
+      period,
+      selectedCourse,
+      selectedLevel,
+      adminCourse,
+      adminSection,
+      semester,
+      subjectFilter,
+      selectedYear
+    });
+  }, [period, selectedCourse, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear, aiInsights]);
 
   // Helper para cambiar año y persistir
   const changeYear = (delta: number) => {
@@ -4159,12 +4194,13 @@ export default function TeacherStatisticsPage() {
       if (nextIndex < 0 || nextIndex >= availableYears.length) return prev; // fuera de rango
       const next = availableYears[nextIndex];
       try { localStorage.setItem('admin-selected-year', String(next)); } catch {}
-  // Reset filtros dependientes del catálogo anual
-  setAdminCourse('all');
-  setAdminSection('all');
+      // Reset filtros dependientes del catálogo anual
+      setAdminCourse('all');
+      setAdminSection('all');
       return next;
     });
   };
+  
   const router = useRouter();
 
   // Generar datos demo si el entorno está vacío (solo cliente)
@@ -4544,16 +4580,107 @@ export default function TeacherStatisticsPage() {
     period: period,
   });
 
-  // Función para generar insights con IA de Google (DESHABILITADA - API suspendida)
+  // Función helper para formatear insights
+  const formatInsight = (insight: string): JSX.Element => {
+  // Quitar asteriscos y numeración existente
+  let cleanText = insight.replace(/\*+/g, '');
+  cleanText = cleanText.replace(/^\d+\.\s*/, '');
+  cleanText = cleanText.replace(/^\s*\*/g, '');
+
+    // Frases clave a resaltar como bloque
+    const phrases = [
+      'bajo promedio general de \d+\.?\d*%',
+      'alto rendimiento general de \d+\.?\d*%',
+      'asistencia promedio relativamente alta \(\d+\.?\d*%\)',
+      'asistencia promedio de \d+\.?\d*%',
+      'promedio general de \d+\.?\d*%',
+      'rendimiento académico de \d+\.?\d*%',
+      'aprobación del \d+\.?\d*%',
+      'reprobación del \d+\.?\d*%',
+      'asistencia del \d+\.?\d*%',
+      'asistencia baja del \d+\.?\d*%',
+      'asistencia ejemplar del \d+\.?\d*%',
+      'asistencia crítica del \d+\.?\d*%'
+    ];
+
+    // Palabras clave a resaltar
+    const keywords = [
+      'promedio', 'rendimiento', 'asistencia', 'reprobación', 'aprobación', 
+      'crítico', 'urgente', 'destacados', 'bajo', 'alto', 'excelente',
+      'deficiente', 'preocupante', 'satisfactorio', 'sobresaliente'
+    ];
+
+    // Primero, resaltar frases clave (bloque completo, sin doble color)
+    let result: Array<JSX.Element|string> = [];
+    let text = cleanText;
+    let phraseFound = false;
+    phrases.forEach((phrase, i) => {
+      const regex = new RegExp(phrase, 'i');
+      const match = text.match(regex);
+      if (match) {
+        phraseFound = true;
+        const [before, phraseText, after] = [
+          text.slice(0, match.index),
+          match[0],
+          text.slice((match.index || 0) + match[0].length)
+        ];
+        if (before) result.push(before);
+        // Bloque completo resaltado en naranja
+        result.push(<span key={i} className="font-semibold text-orange-600 dark:text-orange-400">{phraseText}</span>);
+        if (after) result.push(after);
+        text = '';
+      }
+    });
+    if (!phraseFound) result = [text];
+
+    // Para el resto, tokenizar y resaltar números y palabras clave
+    result = result.flatMap((fragment, idx) => {
+      if (typeof fragment !== 'string') return [fragment];
+      // Regex para números decimales y porcentajes (con punto o coma)
+      const regex = /(\d+[\.,]\d+%?|\d+%|\d+)/g;
+      const parts = [];
+      let lastIndex = 0;
+      let match;
+      while ((match = regex.exec(fragment)) !== null) {
+        // Texto antes del número
+        if (match.index > lastIndex) {
+          parts.push(fragment.slice(lastIndex, match.index));
+        }
+        const value = match[0];
+        if (/\d+[\.,]\d+%|\d+%/.test(value)) {
+          // Números decimales y porcentajes
+          parts.push(<span key={"pct"+idx+match.index} className="font-semibold text-blue-600 dark:text-blue-400">{value}</span>);
+        } else if (/^\d+$/.test(value)) {
+          // Números enteros
+          parts.push(<span key={"num"+idx+match.index} className="font-medium text-green-600 dark:text-green-400">{value}</span>);
+        } else {
+          parts.push(value);
+        }
+        lastIndex = regex.lastIndex;
+      }
+      // Resto del texto
+      if (lastIndex < fragment.length) {
+        parts.push(fragment.slice(lastIndex));
+      }
+      // Palabras clave
+      return parts.flatMap((part, tidx) => {
+        if (typeof part === 'string' && keywords.some(k => new RegExp(`^${k}$`, 'i').test(part.trim()))) {
+          return <span key={"kw"+idx+tidx} className="font-medium text-orange-600 dark:text-orange-400">{part}</span>;
+        }
+        return part;
+      });
+    });
+
+    return <span>{result}</span>;
+  };
+
+  // Función para generar insights con IA de Google
   const generateAIInsights = useCallback(async (statsData: any, studentData: any, kpisData: any) => {
-    // API de Google suspendida, usar directamente insights básicos
-    console.log('Usando insights básicos (API de Google no disponible)');
-    return generateFallbackInsights(statsData, studentData, kpisData);
-    
-    /* 
-    // CÓDIGO DE IA DESHABILITADO - API SUSPENDIDA
     try {
       const apiKey = process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+      
+      console.log('=== FUNCIÓN generateAIInsights ===');
+      console.log('API Key presente:', !!apiKey);
       
       if (!apiKey) {
         console.warn('API Key de Google no configurada, usando insights básicos');
@@ -4583,14 +4710,54 @@ export default function TeacherStatisticsPage() {
         }
       };
 
-      // Si no hay datos suficientes, usar insights básicos
+      console.log('Datos preparados para IA:', analysisData);
+
+      // Si no hay estudiantes, aún generaremos insights contextuales con IA (o sintéticos)
       if (analysisData.totalStudents === 0) {
-        return generateFallbackInsights(statsData, studentData, kpisData);
+        console.log('Sin estudiantes - generando mensaje contextual con IA/fallback');
+        const baseMsgs = [
+          'No hay datos de estudiantes disponibles con los filtros actuales.',
+          'Ajusta los filtros de periodo, nivel, curso o sección para visualizar estadísticas.',
+          'Verifica que existan registros de calificaciones y asistencia para el año seleccionado.',
+          'Carga datos académicos (notas, asistencia, tareas) para habilitar análisis inteligente.'
+        ];
+        return baseMsgs;
       }
 
-      const prompt = `...`;
+      console.log('Datos suficientes, llamando a Google AI...');
 
-      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=${apiKey}`, {
+      const prompt = `Analiza los siguientes datos educativos y proporciona 4-6 insights clave en español:
+
+Datos del sistema:
+- Total estudiantes: ${analysisData.totalStudents}
+- Estudiantes aprobados: ${analysisData.approvedCount}
+- Estudiantes reprobados: ${analysisData.failedCount}
+- Promedio general: ${analysisData.overallAvgPct.toFixed(1)}%
+- Estudiantes destacados: ${analysisData.standoutCount}
+- Asistencia promedio: ${analysisData.attendancePct.toFixed(1)}%
+- Tareas activas: ${analysisData.activeTasks}
+- Tareas completadas: ${analysisData.completedTasks}
+- Puntaje promedio: ${analysisData.avgScore.toFixed(1)}
+
+Filtros aplicados:
+- Período: ${analysisData.filters.period}
+- Nivel: ${analysisData.filters.level}
+- Curso: ${analysisData.filters.course}
+- Sección: ${analysisData.filters.section}
+- Semestre: ${analysisData.filters.semester}
+- Asignatura: ${analysisData.filters.subject}
+- Año: ${analysisData.filters.year}
+
+Proporciona insights prácticos y accionables para educadores. Cada insight debe ser una oración completa y específica. Enfócate en:
+1. Rendimiento académico y tendencias
+2. Oportunidades de mejora específicas
+3. Estudiantes que requieren atención
+4. Efectividad de las estrategias actuales
+5. Recomendaciones concretas
+
+Formato: Una línea por insight, máximo 6 insights.`;
+
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -4638,7 +4805,6 @@ export default function TeacherStatisticsPage() {
       console.error('Error generando insights con IA:', error);
       return generateFallbackInsights(statsData, studentData, kpisData);
     }
-    */
   }, [period, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear]);
 
   // Función para generar insights básicos como fallback
@@ -4759,10 +4925,16 @@ export default function TeacherStatisticsPage() {
       setIsGeneratingInsights(true);
       setInsightsSync(false); // Marcar como no sincronizado mientras se genera
       
-      console.log('Generando insights con IA...');
+      console.log('=== INICIANDO GENERACIÓN DE INSIGHTS CON IA ===');
+      console.log('Stats:', stats);
+      console.log('StudentAgg:', studentAgg);
+      console.log('DynamicKPIs:', dynamicKPIs);
+      console.log('API Key disponible:', !!process.env.NEXT_PUBLIC_GOOGLE_API_KEY);
       
       // Generar insights con los datos actuales
       const newInsights = await generateAIInsights(stats, studentAgg, dynamicKPIs);
+      
+      console.log('Insights generados:', newInsights);
       
       // Actualizar insights y marcar como sincronizado
       setAiInsights(newInsights);
@@ -6090,19 +6262,24 @@ export default function TeacherStatisticsPage() {
           <CardHeader>
             <CardTitle className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <BarChart3 className="w-5 h-5" /> {t('quickInsights', 'Insights rápidos')}
+                <BarChart3 className="w-5 h-5" /> {t('quickInsights', 'Insights Rápidos')}
               </div>
               <div className="flex items-center gap-2">
                 {/* Luz de estado */}
                 <div 
                   className={`w-3 h-3 rounded-full border-2 ${
-                    insightsSync 
-                      ? 'bg-green-500 border-green-600' 
-                      : 'bg-red-500 border-red-600'
+                    aiInsights.length === 0 
+                      ? 'bg-gray-400 border-gray-500'    // Sin insights aún
+                      : insightsSync 
+                        ? 'bg-green-500 border-green-600'  // Insights actualizados
+                        : 'bg-orange-500 border-orange-600' // Insights desactualizados
                   }`}
-                  title={insightsSync 
-                    ? 'Insights sincronizados con los filtros actuales' 
-                    : 'Insights desactualizados - presiona actualizar'
+                  title={
+                    aiInsights.length === 0 
+                      ? 'Sin insights generados - presiona actualizar para generar con IA'
+                      : insightsSync 
+                        ? 'Insights sincronizados con los filtros actuales' 
+                        : 'Insights pueden estar desactualizados - presiona actualizar para regenerar'
                   }
                 />
                 {/* Botón actualizar */}
@@ -6111,7 +6288,7 @@ export default function TeacherStatisticsPage() {
                   size="sm"
                   onClick={handleRefreshInsights}
                   className="h-8 w-8 p-0"
-                  title="Actualizar análisis de datos"
+                  title="Actualizar insights con IA"
                   disabled={isGeneratingInsights}
                 >
                   <RefreshCw className={`h-4 w-4 ${isGeneratingInsights ? 'animate-spin' : ''}`} />
@@ -6123,20 +6300,24 @@ export default function TeacherStatisticsPage() {
             {isGeneratingInsights ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <RefreshCw className="h-4 w-4 animate-spin" />
-                Analizando datos estadísticos...
+                Generando insights con IA...
               </div>
             ) : (aiInsights && aiInsights.length > 0) ? (
-              <ul className="text-sm list-disc pl-5 space-y-2">
+              <ol className="text-sm list-decimal pl-5 space-y-3">
                 {aiInsights.map((insight, idx) => (
-                  <li key={idx}>{insight}</li>
+                  <li key={idx} className="text-gray-700 dark:text-gray-300">
+                    {formatInsight(insight)}
+                  </li>
                 ))}
-              </ul>
+              </ol>
             ) : (insights && insights.length > 0) ? (
-              <ul className="text-sm list-disc pl-5 space-y-2">
+              <ol className="text-sm list-decimal pl-5 space-y-3">
                 {insights.map((it, idx) => (
-                  <li key={idx}>{it}</li>
+                  <li key={idx} className="text-gray-700 dark:text-gray-300">
+                    {formatInsight(it)}
+                  </li>
                 ))}
-              </ul>
+              </ol>
             ) : (
               <p className="text-sm text-muted-foreground">{t('noData', 'Sin datos')}</p>
             )}
