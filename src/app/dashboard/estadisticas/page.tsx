@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { getAllAvailableSubjects } from '@/lib/subjects-colors';
 import { Progress } from '@/components/ui/progress';
-import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut, Layers } from 'lucide-react';
+import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut, Layers, RefreshCw } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import TrendChart from '@/components/charts/TrendChart';
@@ -4053,6 +4053,11 @@ export default function TeacherStatisticsPage() {
   const [showAttendanceChart, setShowAttendanceChart] = useState<boolean>(true);
   const [showComparisonChart, setShowComparisonChart] = useState<boolean>(true);
   
+  // Estado para sincronización de insights IA
+  const [insightsSync, setInsightsSync] = useState<boolean>(true);
+  const [aiInsights, setAiInsights] = useState<string[]>([]);
+  const [isGeneratingInsights, setIsGeneratingInsights] = useState<boolean>(false);
+  
   // Valores debouncados para optimizar rendimiento
   const debouncedSelectedLevel = useDebounce(selectedLevel, 300);
   const debouncedAdminCourse = useDebounce(adminCourse, 300);
@@ -4138,6 +4143,12 @@ export default function TeacherStatisticsPage() {
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, [selectedYear]);
+
+  // Función para actualizar insights con IA
+  // Marcar insights como desactualizados cuando cambian los filtros
+  useEffect(() => {
+    setInsightsSync(false);
+  }, [period, selectedCourse, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear]);
 
   // Helper para cambiar año y persistir
   const changeYear = (delta: number) => {
@@ -4532,6 +4543,249 @@ export default function TeacherStatisticsPage() {
     year: selectedYear,
     period: period,
   });
+
+  // Función para generar insights con IA de Google (DESHABILITADA - API suspendida)
+  const generateAIInsights = useCallback(async (statsData: any, studentData: any, kpisData: any) => {
+    // API de Google suspendida, usar directamente insights básicos
+    console.log('Usando insights básicos (API de Google no disponible)');
+    return generateFallbackInsights(statsData, studentData, kpisData);
+    
+    /* 
+    // CÓDIGO DE IA DESHABILITADO - API SUSPENDIDA
+    try {
+      const apiKey = process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+      
+      if (!apiKey) {
+        console.warn('API Key de Google no configurada, usando insights básicos');
+        return generateFallbackInsights(statsData, studentData, kpisData);
+      }
+
+      // Preparar datos para el análisis
+      const analysisData = {
+        totalStudents: studentData?.totalStudents || 0,
+        approvedCount: studentData?.approvedCount || 0,
+        failedCount: studentData?.failedCount || 0,
+        overallAvgPct: studentData?.overallAvgPct || 0,
+        standoutCount: (studentData as any)?.standoutCount || 0,
+        attendancePct: kpisData?.attendancePct || 0,
+        monthlyTrend: statsData?.monthlyAvg20 || [],
+        activeTasks: statsData?.activeTasks || 0,
+        completedTasks: statsData?.completedTasks || 0,
+        avgScore: statsData?.avgScore20 || 0,
+        filters: {
+          period,
+          level: selectedLevel,
+          course: adminCourse,
+          section: adminSection,
+          semester,
+          subject: subjectFilter,
+          year: selectedYear
+        }
+      };
+
+      // Si no hay datos suficientes, usar insights básicos
+      if (analysisData.totalStudents === 0) {
+        return generateFallbackInsights(statsData, studentData, kpisData);
+      }
+
+      const prompt = `...`;
+
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contents: [{
+            parts: [{
+              text: prompt
+            }]
+          }]
+        })
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error(`Error de API Google (${response.status}):`, errorText);
+        
+        // Si es error 403 o cualquier error de autenticación, usar fallback
+        if (response.status === 403 || response.status === 401) {
+          console.warn('Error de autenticación con Google API, usando insights básicos');
+          return generateFallbackInsights(statsData, studentData, kpisData);
+        }
+        
+        throw new Error(`Error de API: ${response.status}`);
+      }
+
+      const data = await response.json();
+      const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      
+      if (!generatedText) {
+        console.warn('Respuesta vacía de Google API, usando insights básicos');
+        return generateFallbackInsights(statsData, studentData, kpisData);
+      }
+      
+      // Procesar la respuesta para extraer insights individuales
+      const insights = generatedText
+        .split('\n')
+        .map((line: string) => line.trim())
+        .filter((line: string) => line.length > 10 && line.includes('.'))
+        .slice(0, 6); // Máximo 6 insights
+
+      return insights.length > 0 ? insights : generateFallbackInsights(statsData, studentData, kpisData);
+      
+    } catch (error) {
+      console.error('Error generando insights con IA:', error);
+      return generateFallbackInsights(statsData, studentData, kpisData);
+    }
+    */
+  }, [period, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear]);
+
+  // Función para generar insights básicos como fallback
+  const generateFallbackInsights = useCallback((statsData: any, studentData: any, kpisData: any) => {
+    const insights: string[] = [];
+    const total = Number(studentData?.totalStudents || 0);
+    const approved = Number(studentData?.approvedCount || 0);
+    const failed = Number(studentData?.failedCount || 0);
+    const avgPct = Number(studentData?.overallAvgPct || 0);
+    const standouts = Number((studentData as any)?.standoutCount || 0);
+    const attendance = Number(kpisData?.attendancePct || 0);
+    const activeTasks = Number(statsData?.activeTasks || 0);
+    const completedTasks = Number(statsData?.completedTasks || 0);
+
+    if (total === 0) {
+      insights.push('No hay datos de estudiantes disponibles con los filtros actuales.');
+      insights.push('Ajusta los filtros de período, nivel, curso o sección para visualizar estadísticas.');
+      insights.push('Verifica que existan registros de calificaciones para el año seleccionado.');
+      if (period !== 'all') {
+        insights.push('Considera ampliar el período de análisis para obtener más datos.');
+      }
+      return insights;
+    }
+
+    const approvalRate = Math.round((approved / total) * 100);
+    const failureRate = Math.round((failed / total) * 100);
+
+    // Análisis prioritario de rendimiento académico
+    if (approvalRate >= 90) {
+      insights.push(`Rendimiento excepcional: ${approvalRate}% de aprobación indica excelente calidad educativa.`);
+    } else if (approvalRate >= 80) {
+      insights.push(`Buen rendimiento académico con ${approvalRate}% de aprobación, buscar oportunidades de mejora continua.`);
+    } else if (approvalRate >= 70) {
+      insights.push(`Rendimiento moderado del ${approvalRate}% requiere análisis de metodologías de enseñanza y apoyo estudiantil.`);
+    } else if (approvalRate >= 50) {
+      insights.push(`Rendimiento preocupante del ${approvalRate}% necesita intervención inmediata y plan de mejora académica.`);
+    } else {
+      insights.push(`Situación crítica: solo ${approvalRate}% de aprobación requiere revisión completa del programa educativo.`);
+    }
+
+    // Análisis específico de reprobación si es significativa
+    if (failureRate >= 40) {
+      insights.push(`Alerta máxima: ${failureRate}% de reprobación indica problemas sistemicos en el proceso educativo.`);
+    } else if (failureRate >= 25) {
+      insights.push(`Tasa de reprobación elevada del ${failureRate}% requiere identificar causas raíz y estrategias de remediación.`);
+    } else if (failureRate >= 15) {
+      insights.push(`Tasa de reprobación del ${failureRate}% sugiere necesidad de programas de apoyo académico adicionales.`);
+    }
+
+    // Análisis de promedio general
+    if (avgPct >= 90) {
+      insights.push(`Promedio excepcional de ${avgPct.toFixed(1)}% refleja alta calidad en el proceso de enseñanza-aprendizaje.`);
+    } else if (avgPct >= 80) {
+      insights.push(`Promedio sólido de ${avgPct.toFixed(1)}% con potencial para alcanzar niveles de excelencia académica.`);
+    } else if (avgPct >= 70) {
+      insights.push(`Promedio de ${avgPct.toFixed(1)}% indica necesidad de reforzar competencias fundamentales en los estudiantes.`);
+    } else if (avgPct >= 60) {
+      insights.push(`Promedio bajo de ${avgPct.toFixed(1)}% requiere revisión de estrategias pedagógicas y evaluación curricular.`);
+    } else if (avgPct > 0) {
+      insights.push(`Promedio crítico de ${avgPct.toFixed(1)}% demanda intervención urgente y reestructuración del programa académico.`);
+    }
+
+    // Análisis de estudiantes destacados
+    const standoutPercentage = total > 0 ? Math.round((standouts / total) * 100) : 0;
+    if (standouts >= 5 && standoutPercentage >= 20) {
+      insights.push(`Excelente: ${standouts} estudiantes destacados (${standoutPercentage}%) demuestran potencial para programas de excelencia académica.`);
+    } else if (standouts >= 3 && standoutPercentage >= 10) {
+      insights.push(`${standouts} estudiantes destacados (${standoutPercentage}%) muestran oportunidades para mentorías y liderazgo académico.`);
+    } else if (standouts > 0) {
+      insights.push(`${standouts} estudiantes destacados identificados - considerar estrategias para ampliar este grupo de alto rendimiento.`);
+    } else {
+      insights.push('Ausencia de estudiantes con promedio ≥90% indica necesidad de implementar programas de desarrollo del talento académico.');
+    }
+
+    // Análisis de asistencia si está disponible
+    if (attendance > 0) {
+      if (attendance >= 96) {
+        insights.push(`Asistencia ejemplar del ${attendance.toFixed(1)}% contribuye significativamente al alto rendimiento académico.`);
+      } else if (attendance >= 90) {
+        insights.push(`Buena asistencia del ${attendance.toFixed(1)}% facilita el proceso educativo pero puede optimizarse.`);
+      } else if (attendance >= 85) {
+        insights.push(`Asistencia del ${attendance.toFixed(1)}% requiere estrategias para reducir ausentismo y mejorar engagement estudiantil.`);
+      } else if (attendance >= 75) {
+        insights.push(`Asistencia baja del ${attendance.toFixed(1)}% impacta negativamente el rendimiento - implementar seguimiento individualizado.`);
+      } else {
+        insights.push(`Asistencia crítica del ${attendance.toFixed(1)}% es factor determinante en el bajo rendimiento académico observado.`);
+      }
+    }
+
+    // Análisis de gestión de tareas si hay datos
+    if (activeTasks > 0 || completedTasks > 0) {
+      const totalTasks = activeTasks + completedTasks;
+      const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+      
+      if (completionRate >= 85) {
+        insights.push(`Excelente gestión de tareas con ${completionRate}% de completitud (${completedTasks}/${totalTasks} tareas).`);
+      } else if (completionRate >= 70) {
+        insights.push(`Gestión adecuada de tareas al ${completionRate}% - oportunidad de optimizar procesos de seguimiento.`);
+      } else if (completionRate >= 50) {
+        insights.push(`Gestión de tareas al ${completionRate}% requiere mejores estrategias de planificación y seguimiento académico.`);
+      } else if (totalTasks > 0) {
+        insights.push(`Gestión deficiente de tareas al ${completionRate}% impacta el proceso de aprendizaje - revisar metodología.`);
+      }
+    }
+
+    // Recomendaciones según filtros aplicados
+    if (semester !== 'all') {
+      const semesterName = semester === 'S1' ? 'primer' : 'segundo';
+      insights.push(`Análisis del ${semesterName} semestre permite comparación con períodos anteriores para tendencias educativas.`);
+    }
+
+    return insights.slice(0, 6);
+  }, [period, semester]);
+
+  // Función para actualizar insights con IA
+  const handleRefreshInsights = useCallback(async () => {
+    try {
+      setIsGeneratingInsights(true);
+      setInsightsSync(false); // Marcar como no sincronizado mientras se genera
+      
+      console.log('Generando insights con IA...');
+      
+      // Generar insights con los datos actuales
+      const newInsights = await generateAIInsights(stats, studentAgg, dynamicKPIs);
+      
+      // Actualizar insights y marcar como sincronizado
+      setAiInsights(newInsights);
+      setInsightsSync(true);
+      
+    } catch (error) {
+      console.error('Error al actualizar insights:', error);
+      setInsightsSync(false);
+    } finally {
+      setIsGeneratingInsights(false);
+    }
+  }, [generateAIInsights, stats, studentAgg, dynamicKPIs]);
+
+  // Generar insights automáticamente cuando se carguen los datos iniciales
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (studentAgg && dynamicKPIs && stats && aiInsights.length === 0) {
+        handleRefreshInsights();
+      }
+    }, 1000); // Esperar 1 segundo para que se carguen todos los datos
+
+    return () => clearTimeout(timer);
+  }, [studentAgg, dynamicKPIs, stats, aiInsights.length, handleRefreshInsights]);
 
   // Insights dinámicos basados en los KPIs y filtros actuales
   const insights = useMemo(() => {
@@ -5834,12 +6088,50 @@ export default function TeacherStatisticsPage() {
 
   <Card>
           <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BarChart3 className="w-5 h-5" /> {t('quickInsights', 'Insights rápidos')}
+            <CardTitle className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="w-5 h-5" /> {t('quickInsights', 'Insights rápidos')}
+              </div>
+              <div className="flex items-center gap-2">
+                {/* Luz de estado */}
+                <div 
+                  className={`w-3 h-3 rounded-full border-2 ${
+                    insightsSync 
+                      ? 'bg-green-500 border-green-600' 
+                      : 'bg-red-500 border-red-600'
+                  }`}
+                  title={insightsSync 
+                    ? 'Insights sincronizados con los filtros actuales' 
+                    : 'Insights desactualizados - presiona actualizar'
+                  }
+                />
+                {/* Botón actualizar */}
+                <Button 
+                  variant="outline" 
+                  size="sm"
+                  onClick={handleRefreshInsights}
+                  className="h-8 w-8 p-0"
+                  title="Actualizar análisis de datos"
+                  disabled={isGeneratingInsights}
+                >
+                  <RefreshCw className={`h-4 w-4 ${isGeneratingInsights ? 'animate-spin' : ''}`} />
+                </Button>
+              </div>
             </CardTitle>
           </CardHeader>
           <CardContent>
-            {insights && insights.length > 0 ? (
+            {isGeneratingInsights ? (
+              <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Analizando datos estadísticos...
+              </div>
+            ) : (aiInsights && aiInsights.length > 0) ? (
+              <ul className="text-sm list-disc pl-5 space-y-2">
+                {aiInsights.map((insight, idx) => (
+                  <li key={idx}>{insight}</li>
+                ))}
+              </ul>
+            ) : (insights && insights.length > 0) ? (
               <ul className="text-sm list-disc pl-5 space-y-2">
                 {insights.map((it, idx) => (
                   <li key={idx}>{it}</li>
