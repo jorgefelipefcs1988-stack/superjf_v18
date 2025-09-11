@@ -4663,7 +4663,7 @@ export default function TeacherStatisticsPage() {
         parts.push(fragment.slice(lastIndex));
       }
       // Palabras clave
-      return parts.flatMap((part, tidx) => {
+      return parts.map((part: any, tidx: number) => {
         if (typeof part === 'string' && keywords.some(k => new RegExp(`^${k}$`, 'i').test(part.trim()))) {
           return <span key={"kw"+idx+tidx} className="font-medium text-orange-600 dark:text-orange-400">{part}</span>;
         }
@@ -4675,7 +4675,7 @@ export default function TeacherStatisticsPage() {
   };
 
   // Función para generar insights con IA de Google
-  const generateAIInsights = useCallback(async (statsData: any, studentData: any, kpisData: any) => {
+  const generateAIInsights = useCallback(async (statsData: any, studentData: any, kpisData: any, courses: any[] = [], sections: any[] = []) => {
     try {
       const apiKey = process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
       
@@ -4687,6 +4687,29 @@ export default function TeacherStatisticsPage() {
         return generateFallbackInsights(statsData, studentData, kpisData);
       }
 
+      // Buscar nombre legible del curso
+      const selectedCourseData = courses.find((c: any) => String(c?.id || c?.courseId) === String(adminCourse));
+      const courseName = selectedCourseData 
+        ? (selectedCourseData?.label || selectedCourseData?.name || `Curso ${adminCourse}`)
+        : adminCourse === 'all' ? 'Todos los cursos' : `Curso ${adminCourse}`;
+
+      // Buscar nombre legible del nivel
+      const levelName = selectedLevel === 'all' ? 'Todos los niveles' : 
+        selectedLevel === 'basica' ? 'Básica' :
+        selectedLevel === 'media' ? 'Media' : selectedLevel;
+
+      // Buscar nombre legible de la sección
+      const selectedSectionData = sections.find((s: any) => String(s?.id || s?.sectionId) === String(adminSection));
+      const sectionName = adminSection === 'all' ? 'Todas las secciones' : 
+        selectedSectionData ? 
+          (selectedSectionData?.fullName || selectedSectionData?.displayName || selectedSectionData?.longName || selectedSectionData?.label || selectedSectionData?.name || `Sección ${adminSection}`) :
+          `Sección ${adminSection}`;
+
+      // Buscar nombre legible del semestre
+      const semesterName = semester === 'all' ? 'Todo el año' :
+        semester === 'S1' ? 'Primer semestre' :
+        semester === 'S2' ? 'Segundo semestre' : semester;
+
       // Preparar datos para el análisis
       const analysisData = {
         totalStudents: studentData?.totalStudents || 0,
@@ -4696,37 +4719,94 @@ export default function TeacherStatisticsPage() {
         standoutCount: (studentData as any)?.standoutCount || 0,
         attendancePct: kpisData?.attendancePct || 0,
         monthlyTrend: statsData?.monthlyAvg20 || [],
-        activeTasks: statsData?.activeTasks || 0,
-        completedTasks: statsData?.completedTasks || 0,
+        activeTasks: statsData?.tasksCreated || 0,
+        completedTasks: statsData?.gradedSubmissions || 0,
         avgScore: statsData?.avgScore20 || 0,
         filters: {
           period,
-          level: selectedLevel,
-          course: adminCourse,
-          section: adminSection,
-          semester,
-          subject: subjectFilter,
+          level: levelName,
+          course: courseName,
+          section: sectionName,
+          semester: semesterName,
+          subject: subjectFilter || 'Todas las asignaturas',
           year: selectedYear
         }
       };
 
       console.log('Datos preparados para IA:', analysisData);
 
-      // Si no hay estudiantes, aún generaremos insights contextuales con IA (o sintéticos)
-      if (analysisData.totalStudents === 0) {
-        console.log('Sin estudiantes - generando mensaje contextual con IA/fallback');
-        const baseMsgs = [
-          'No hay datos de estudiantes disponibles con los filtros actuales.',
-          'Ajusta los filtros de periodo, nivel, curso o sección para visualizar estadísticas.',
-          'Verifica que existan registros de calificaciones y asistencia para el año seleccionado.',
-          'Carga datos académicos (notas, asistencia, tareas) para habilitar análisis inteligente.'
-        ];
-        return baseMsgs;
+      // Si no hay estudiantes, pero hay datos relevantes en asistencia, comparación de cursos o tendencia mensual, generar insights contextuales
+      const hasAttendance = analysisData.attendancePct > 0;
+      const hasMonthlyTrend = Array.isArray(analysisData.monthlyTrend) && analysisData.monthlyTrend.length > 1;
+      const hasTasks = analysisData.activeTasks > 0 || analysisData.completedTasks > 0;
+      const hasStudentData = analysisData.totalStudents > 0;
+      
+      // Solo generar insights si hay datos significativos para analizar
+      // No generar insights si no hay estudiantes Y tampoco hay datos relevantes de asistencia, tareas o tendencias
+      if (!hasStudentData && !hasAttendance && !hasMonthlyTrend && !hasTasks) {
+        console.log('Sin datos relevantes - retornando array vacío para evitar insights sobre ausencia de datos');
+        return [];
+      }
+      
+      // Tampoco generar insights si todos los valores importantes son 0
+      if (hasStudentData && analysisData.totalStudents === 0 && analysisData.overallAvgPct === 0 && analysisData.attendancePct === 0) {
+        console.log('Datos en cero - retornando array vacío para evitar insights sobre ausencia de datos');
+        return [];
       }
 
       console.log('Datos suficientes, llamando a Google AI...');
 
-      const prompt = `Analiza los siguientes datos educativos y proporciona 4-6 insights clave en español:
+      // Evaluar si los datos son limitados
+      const isLimitedData = !hasStudentData && (hasAttendance || hasMonthlyTrend || hasTasks);
+      const dataScope = isLimitedData ? 'LIMITED_DATA' : 'COMPLETE_DATA';
+
+      const lang = typeof window !== 'undefined' && (localStorage.getItem('smart-student-lang') || document.documentElement.lang) === 'en' ? 'en' : 'es';
+      const prompt = lang === 'en'
+  ? `Analyze the following educational data and provide key insights in English:
+
+DATA SCOPE: ${dataScope}
+${isLimitedData ? '(Note: Limited data available - provide 1-2 comprehensive insights instead of 6)' : '(Note: Complete data available - provide up to 6 insights)'}
+
+System data:
+- Total students: ${analysisData.totalStudents}
+- Approved students: ${analysisData.approvedCount}
+- Failed students: ${analysisData.failedCount}
+- Overall average: ${analysisData.overallAvgPct.toFixed(1)}%
+- Standout students: ${analysisData.standoutCount}
+- Average attendance: ${analysisData.attendancePct.toFixed(1)}%
+- Active tasks: ${analysisData.activeTasks}
+- Completed tasks: ${analysisData.completedTasks}
+- Average score: ${analysisData.avgScore.toFixed(1)}
+
+Applied filters:
+- Period: ${analysisData.filters.period}
+- Level: ${analysisData.filters.level}
+- Course: ${analysisData.filters.course}
+- Section: ${analysisData.filters.section}
+- Semester: ${analysisData.filters.semester}
+- Subject: ${analysisData.filters.subject}
+- Year: ${analysisData.filters.year}
+
+CRITICAL INSTRUCTIONS:
+- DO NOT mention "absence of data", "lack of information", "no data available" or similar
+- DO NOT reference that the school year hasn't started or no data has been recorded
+- DO NOT comment on missing data or unavailable information
+- FOCUS ONLY on PRESENT data and their positive implications
+- If data is limited, provide FEWER but MORE COMPLETE AND SPECIFIC insights
+- With limited data (only attendance), generate 1-2 substantial insights instead of repeating similar concepts
+
+Provide practical and actionable insights for educators. Each insight should be a complete and specific sentence. Focus on:
+1. Academic performance and trends based on available data
+2. Specific improvement opportunities
+3. Students requiring attention
+4. Effectiveness of current strategies
+5. Concrete recommendations for growth
+
+Format: One line per insight. If there is complete data: maximum 6 insights. If there is limited data: 1-3 more substantial and detailed insights. Only constructive and action-oriented insights.`
+  : `Analiza los siguientes datos educativos y proporciona insights clave en español:
+
+ALCANCE DE DATOS: ${dataScope}
+${isLimitedData ? '(Nota: Datos limitados disponibles - proporciona 1-2 insights comprehensivos en lugar de 6)' : '(Nota: Datos completos disponibles - proporciona hasta 6 insights)'}
 
 Datos del sistema:
 - Total estudiantes: ${analysisData.totalStudents}
@@ -4748,14 +4828,22 @@ Filtros aplicados:
 - Asignatura: ${analysisData.filters.subject}
 - Año: ${analysisData.filters.year}
 
+INSTRUCCIONES CRÍTICAS:
+- NO menciones "ausencia de datos", "falta de información", "no hay datos" o similares
+- NO hagas referencia a que el año escolar no ha comenzado o no se han registrado datos
+- NO comentes sobre datos faltantes o información no disponible
+- ENFÓCATE ÚNICAMENTE en los datos PRESENTES y sus implicaciones positivas
+- Si los datos son limitados, proporciona MENOS insights pero MÁS COMPLETOS Y ESPECÍFICOS
+- Con datos limitados (solo asistencia), genera 1-2 insights sustanciales en lugar de repetir conceptos similares
+
 Proporciona insights prácticos y accionables para educadores. Cada insight debe ser una oración completa y específica. Enfócate en:
-1. Rendimiento académico y tendencias
+1. Rendimiento académico y tendencias basadas en datos disponibles
 2. Oportunidades de mejora específicas
 3. Estudiantes que requieren atención
 4. Efectividad de las estrategias actuales
-5. Recomendaciones concretas
+5. Recomendaciones concretas para el crecimiento
 
-Formato: Una línea por insight, máximo 6 insights.`;
+Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si hay datos limitados: 1-3 insights más sustanciales y detallados. Solo insights constructivos y orientados a la acción.`;
 
       const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`, {
         method: 'POST',
@@ -4805,7 +4893,7 @@ Formato: Una línea por insight, máximo 6 insights.`;
       console.error('Error generando insights con IA:', error);
       return generateFallbackInsights(statsData, studentData, kpisData);
     }
-  }, [period, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear]);
+  }, [period, selectedLevel, adminCourse, adminSection, semester, subjectFilter, selectedYear, adminCourses, adminSections]);
 
   // Función para generar insights básicos como fallback
   const generateFallbackInsights = useCallback((statsData: any, studentData: any, kpisData: any) => {
@@ -4816,16 +4904,46 @@ Formato: Una línea por insight, máximo 6 insights.`;
     const avgPct = Number(studentData?.overallAvgPct || 0);
     const standouts = Number((studentData as any)?.standoutCount || 0);
     const attendance = Number(kpisData?.attendancePct || 0);
-    const activeTasks = Number(statsData?.activeTasks || 0);
-    const completedTasks = Number(statsData?.completedTasks || 0);
+    const activeTasks = Number(statsData?.tasksCreated || 0);
+    const completedTasks = Number(statsData?.gradedSubmissions || 0);
+
+    // Si no hay datos relevantes para analizar, retornar array vacío
+    if (total === 0 && attendance === 0 && activeTasks === 0 && completedTasks === 0) {
+      return [];
+    }
 
     if (total === 0) {
-      insights.push('No hay datos de estudiantes disponibles con los filtros actuales.');
-      insights.push('Ajusta los filtros de período, nivel, curso o sección para visualizar estadísticas.');
-      insights.push('Verifica que existan registros de calificaciones para el año seleccionado.');
-      if (period !== 'all') {
-        insights.push('Considera ampliar el período de análisis para obtener más datos.');
+      // Si no hay estudiantes, pero sí datos de asistencia, consolidar en un insight más completo
+      if (attendance > 0) {
+        let attendanceInsight = '';
+        if (attendance >= 96) {
+          attendanceInsight = `La asistencia ejemplar del ${attendance.toFixed(1)}% establece una base sólida para el éxito académico. Este nivel de compromiso estudiantil indica un ambiente educativo favorable que debe mantenerse mediante estrategias de motivación y reconocimiento constante.`;
+        } else if (attendance >= 90) {
+          attendanceInsight = `La buena asistencia del ${attendance.toFixed(1)}% proporciona una plataforma estable para el aprendizaje, aunque existe margen de mejora. Implementar incentivos específicos y comunicación proactiva con familias podría optimizar este indicador.`;
+        } else if (attendance >= 85) {
+          attendanceInsight = `La asistencia del ${attendance.toFixed(1)}% sugiere oportunidades de mejora significativas. Desarrollar estrategias focalizadas de seguimiento personalizado, identificar barreras de acceso y fortalecer el vínculo familia-escuela para incrementar la participación estudiantil.`;
+        } else if (attendance >= 75) {
+          attendanceInsight = `La asistencia del ${attendance.toFixed(1)}% requiere atención prioritaria, ya que impacta directamente el rendimiento académico. Es crucial implementar un sistema de seguimiento individualizado, programas de apoyo familiar y estrategias de reengagement estudiantil.`;
+        } else {
+          attendanceInsight = `La asistencia crítica del ${attendance.toFixed(1)}% representa un desafío fundamental que requiere intervención inmediata y multidisciplinaria. Implementar planes de acción integrales que aborden factores socioeconómicos, motivacionales y de acceso educativo.`;
+        }
+        insights.push(attendanceInsight);
       }
+      
+      // Solo agregar insight de tareas si hay datos significativos Y no es redundante con asistencia
+      if ((activeTasks > 0 || completedTasks > 0) && insights.length === 0) {
+        const totalTasks = activeTasks + completedTasks;
+        const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+        if (completionRate >= 85) {
+          insights.push(`La excelente gestión de tareas con ${completionRate}% de completitud (${completedTasks}/${totalTasks} tareas) refleja organización efectiva y compromiso académico que debe ser reconocido y replicado.`);
+        } else if (completionRate >= 70) {
+          insights.push(`La gestión de tareas al ${completionRate}% muestra potencial de optimización. Implementar mejores procesos de seguimiento, cronogramas claros y apoyo diferenciado podría elevar significativamente este indicador.`);
+        } else if (totalTasks > 0) {
+          insights.push(`La gestión de tareas al ${completionRate}% requiere revisión integral de metodologías de planificación, seguimiento académico y estrategias de apoyo estudiantil para mejorar la efectividad del proceso educativo.`);
+        }
+      }
+      
+      // Si no hay datos relevantes, no mostrar ningún insight
       return insights;
     }
 
@@ -4876,7 +4994,12 @@ Formato: Una línea por insight, máximo 6 insights.`;
     } else if (standouts > 0) {
       insights.push(`${standouts} estudiantes destacados identificados - considerar estrategias para ampliar este grupo de alto rendimiento.`);
     } else {
-      insights.push('Ausencia de estudiantes con promedio ≥90% indica necesidad de implementar programas de desarrollo del talento académico.');
+      // Si no hay estudiantes destacados, enfocarse en oportunidades de mejora sin mencionar ausencia
+      if (avgPct >= 75) {
+        insights.push('Oportunidad para implementar programas de desarrollo del talento académico y reconocimiento de excelencia.');
+      } else if (avgPct >= 60) {
+        insights.push('Potencial para crear programas de apoyo que identifiquen y desarrollen estudiantes con alto rendimiento académico.');
+      }
     }
 
     // Análisis de asistencia si está disponible
@@ -4932,7 +5055,7 @@ Formato: Una línea por insight, máximo 6 insights.`;
       console.log('API Key disponible:', !!process.env.NEXT_PUBLIC_GOOGLE_API_KEY);
       
       // Generar insights con los datos actuales
-      const newInsights = await generateAIInsights(stats, studentAgg, dynamicKPIs);
+      const newInsights = await generateAIInsights(stats, studentAgg, dynamicKPIs, adminCourses, adminSections);
       
       console.log('Insights generados:', newInsights);
       
@@ -4946,7 +5069,7 @@ Formato: Una línea por insight, máximo 6 insights.`;
     } finally {
       setIsGeneratingInsights(false);
     }
-  }, [generateAIInsights, stats, studentAgg, dynamicKPIs]);
+  }, [generateAIInsights, stats, studentAgg, dynamicKPIs, adminCourses, adminSections]);
 
   // Generar insights automáticamente cuando se carguen los datos iniciales
   useEffect(() => {
@@ -4971,40 +5094,85 @@ Formato: Una línea por insight, máximo 6 insights.`;
       const ov = typeof studentAgg?.overallAvgPct === 'number' ? studentAgg.overallAvgPct : undefined;
       const att = typeof dynamicKPIs?.attendancePct === 'number' ? dynamicKPIs.attendancePct : undefined;
       const topCount = Number((studentAgg as any)?.standoutCount || 0);
+      const activeTasks = typeof stats?.tasksCreated === 'number' ? stats.tasksCreated : 0;
+      const completedTasks = typeof stats?.gradedSubmissions === 'number' ? stats.gradedSubmissions : 0;
 
-  if (total === 0) {
-    items.push(t('insightNoDataForFilters','No hay datos con los filtros actuales. Ajusta los filtros para ver resultados.'));
+      // Si no hay estudiantes pero sí métricas relevantes, mostrar insights de esas métricas
+      if (total === 0) {
+        // Asistencia
+        if (typeof att === 'number' && att > 0) {
+          if (att >= 96) {
+            items.push(`Asistencia ejemplar del ${att.toFixed(1)}% contribuye significativamente al alto rendimiento académico.`);
+          } else if (att >= 90) {
+            items.push(`Buena asistencia del ${att.toFixed(1)}% facilita el proceso educativo pero puede optimizarse.`);
+          } else if (att >= 85) {
+            items.push(`Asistencia del ${att.toFixed(1)}% requiere estrategias para reducir ausentismo y mejorar engagement estudiantil.`);
+          } else if (att >= 75) {
+            items.push(`Asistencia baja del ${att.toFixed(1)}% impacta negativamente el rendimiento - implementar seguimiento individualizado.`);
+          } else {
+            items.push(`Asistencia crítica del ${att.toFixed(1)}% es factor determinante en el bajo rendimiento académico observado.`);
+          }
+        }
+        // Tareas
+        if (activeTasks > 0 || completedTasks > 0) {
+          const totalTasks = activeTasks + completedTasks;
+          const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+          if (completionRate >= 85) {
+            items.push(`Excelente gestión de tareas con ${completionRate}% de completitud (${completedTasks}/${totalTasks} tareas).`);
+          } else if (completionRate >= 70) {
+            items.push(`Gestión adecuada de tareas al ${completionRate}% - oportunidad de optimizar procesos de seguimiento.`);
+          } else if (completionRate >= 50) {
+            items.push(`Gestión de tareas al ${completionRate}% requiere mejores estrategias de planificación y seguimiento académico.`);
+          } else if (totalTasks > 0) {
+            items.push(`Gestión deficiente de tareas al ${completionRate}% impacta el proceso de aprendizaje - revisar metodología.`);
+          }
+        }
+        // Tendencia mensual de notas
+        if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
+          const first = (stats.monthlyAvg20[0] ?? 0) * 5;
+          const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
+          const diff = last - first;
+          if (Math.abs(diff) >= 3) {
+            items.push(diff > 0
+              ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
+              : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
+          }
+        }
+        // Si no hay ningún insight relevante, no mostrar nada (en lugar de mensaje sobre ausencia de datos)
+        if (items.length === 0) {
+          // No agregar ningún insight si no hay datos relevantes
+          return [];
+        }
       } else {
-  if (aprPct >= 70) items.push(`${t('insightHighApproval','Aprobación alta')}: ${aprPct}% (${apr}/${total}).`);
-    if (repPct >= 30) items.push(`${t('warnFailing','Atención: reprobación')} ${repPct}% (${rep}/${total}).`);
-  if (typeof ov === 'number') items.push(`${t('insightGeneralAverage','Promedio general')}: ${ov.toFixed(1)}%.`);
-  if (topCount > 0) items.push(`${t('insightStandoutStudents','Estudiantes destacados (≥ 90%)')}: ${topCount}.`);
-  else items.push(t('insightNoStandout','Sin estudiantes con promedio ≥ 90% en este rango.'));
-      }
-
-      if (typeof att === 'number') {
-  if (att < 85) items.push(`${t('insightLowAttendance','Asistencia baja')}: ${att.toFixed(1)}%.`);
-  else if (att >= 95) items.push(`${t('insightGreatAttendance','Excelente asistencia')}: ${att.toFixed(1)}%.`);
-      }
-
-      // Tendencia en "Notas por Fecha" (0-20). Comparamos primero vs último
-      if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
-        const first = (stats.monthlyAvg20[0] ?? 0) * 5; // 0-100
-        const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
-        const diff = last - first;
-        if (Math.abs(diff) >= 3) {
-          items.push(diff > 0
-            ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
-            : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
+        // Hay estudiantes, mostrar insights académicos
+        if (aprPct >= 70) items.push(`${t('insightHighApproval','Aprobación alta')}: ${aprPct}% (${apr}/${total}).`);
+        if (repPct >= 30) items.push(`${t('warnFailing','Atención: reprobación')} ${repPct}% (${rep}/${total}).`);
+        if (typeof ov === 'number') items.push(`${t('insightGeneralAverage','Promedio general')}: ${ov.toFixed(1)}%.`);
+        if (topCount > 0) items.push(`${t('insightStandoutStudents','Estudiantes destacados (≥ 90%)')}: ${topCount}.`);
+        // No mostrar mensaje negativo sobre ausencia de estudiantes destacados
+        // Asistencia
+        if (typeof att === 'number') {
+          if (att < 85) items.push(`${t('insightLowAttendance','Asistencia baja')}: ${att.toFixed(1)}%.`);
+          else if (att >= 95) items.push(`${t('insightGreatAttendance','Excelente asistencia')}: ${att.toFixed(1)}%.`);
+        }
+        // Tendencia mensual de notas
+        if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
+          const first = (stats.monthlyAvg20[0] ?? 0) * 5;
+          const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
+          const diff = last - first;
+          if (Math.abs(diff) >= 3) {
+            items.push(diff > 0
+              ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
+              : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
+          }
         }
       }
-
       // Deduplicar y limitar
       return Array.from(new Set(items)).slice(0, 6);
     } catch {
       return [] as string[];
     }
-  }, [studentAgg?.totalStudents, studentAgg?.approvedCount, studentAgg?.failedCount, studentAgg?.overallAvgPct, (studentAgg as any)?.standoutCount, dynamicKPIs?.attendancePct, stats?.monthlyAvg20?.join(','), subjectFilter]);
+  }, [studentAgg?.totalStudents, studentAgg?.approvedCount, studentAgg?.failedCount, studentAgg?.overallAvgPct, (studentAgg as any)?.standoutCount, dynamicKPIs?.attendancePct, stats?.monthlyAvg20?.join(','), stats?.tasksCreated, stats?.gradedSubmissions, subjectFilter]);
 
   const exportPDF = async () => {
     try {
@@ -6262,7 +6430,7 @@ Formato: Una línea por insight, máximo 6 insights.`;
           <CardHeader>
             <CardTitle className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <BarChart3 className="w-5 h-5" /> {t('quickInsights', 'Insights Rápidos')}
+                <BarChart3 className="w-5 h-5" /> {translate('quickInsights')}
               </div>
               <div className="flex items-center gap-2">
                 {/* Luz de estado */}
@@ -6300,20 +6468,20 @@ Formato: Una línea por insight, máximo 6 insights.`;
             {isGeneratingInsights ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <RefreshCw className="h-4 w-4 animate-spin" />
-                Generando insights con IA...
+                {translate('processingInsights')}
               </div>
             ) : (aiInsights && aiInsights.length > 0) ? (
-              <ol className="text-sm list-decimal pl-5 space-y-3">
+              <ol className="text-sm list-decimal pl-5 space-y-3 text-justify">
                 {aiInsights.map((insight, idx) => (
-                  <li key={idx} className="text-gray-700 dark:text-gray-300">
+                  <li key={idx} className="text-gray-700 dark:text-gray-300 text-justify">
                     {formatInsight(insight)}
                   </li>
                 ))}
               </ol>
             ) : (insights && insights.length > 0) ? (
-              <ol className="text-sm list-decimal pl-5 space-y-3">
+              <ol className="text-sm list-decimal pl-5 space-y-3 text-justify">
                 {insights.map((it, idx) => (
-                  <li key={idx} className="text-gray-700 dark:text-gray-300">
+                  <li key={idx} className="text-gray-700 dark:text-gray-300 text-justify">
                     {formatInsight(it)}
                   </li>
                 ))}
