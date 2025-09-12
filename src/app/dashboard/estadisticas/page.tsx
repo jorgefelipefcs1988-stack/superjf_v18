@@ -1814,6 +1814,68 @@ function CourseComparisonChart({
   );
 }
 
+// Componente responsivo que calcula la altura automáticamente
+function ResponsiveTrendChart({ 
+  data, 
+  labels, 
+  color, 
+  valueFormat, 
+  percentGrid, 
+  yAxis, 
+  highlightLastValue, 
+  yDomain, 
+  yTicks 
+}: {
+  data: Array<number | null | undefined>;
+  labels?: string[];
+  color?: string;
+  valueFormat?: (v: number) => string;
+  percentGrid?: boolean;
+  yAxis?: boolean;
+  highlightLastValue?: boolean;
+  yDomain?: { min: number; max: number };
+  yTicks?: number[];
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(200);
+
+  useEffect(() => {
+    const updateHeight = () => {
+      if (containerRef.current) {
+        const containerHeight = containerRef.current.clientHeight;
+        // Usar toda la altura disponible del contenedor menos un pequeño margen
+        setHeight(Math.max(200, containerHeight - 20));
+      }
+    };
+
+    updateHeight();
+    
+    const resizeObserver = new ResizeObserver(updateHeight);
+    if (containerRef.current) {
+      resizeObserver.observe(containerRef.current);
+    }
+
+    return () => resizeObserver.disconnect();
+  }, []);
+
+  return (
+    <div ref={containerRef} className="w-full h-full">
+      <TrendChart
+        data={data}
+        labels={labels}
+        color={color}
+        height={height}
+        valueFormat={valueFormat}
+        percentGrid={percentGrid}
+        yAxis={yAxis}
+        highlightLastValue={highlightLastValue}
+        yDomain={yDomain}
+        yTicks={yTicks}
+      />
+    </div>
+  );
+}
+
 // Componente: Gráfico temporal de asistencia alineado al Calendario (sin filtros locales)
 function AttendanceTrendCard({
   period,
@@ -2771,8 +2833,8 @@ function AttendanceTrendCard({
   }, [labels, presentSeries, filters?.semester, year, language]);
 
   return (
-    <Card>
-      <CardHeader>
+    <Card className="h-full flex flex-col">
+      <CardHeader className="flex-shrink-0">
         <CardTitle className="flex items-center justify-between gap-2">
           <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}`
             + `${filters?.semester && !titleSummary ? (filters.semester === 'S1' ? ' • 1er Sem' : ' • 2do Sem') : ''}`
@@ -2796,51 +2858,58 @@ function AttendanceTrendCard({
           </button>
         </CardTitle>
       </CardHeader>
-      <CardContent>
+      <CardContent className="flex-1 flex flex-col min-h-0">
   {/* Selector de curso interno eliminado por requerimiento */}
   {(fromTs===0 && toTs===0 && filters?.semester) ? (
-          <p className="text-sm text-muted-foreground h-56 flex items-center justify-center text-center px-4">{t('semesterNotConfigured','Semestre sin fechas configuradas en Calendario')}</p>
+          <div className="flex-1 flex items-center justify-center">
+            <p className="text-sm text-muted-foreground text-center px-4">{t('semesterNotConfigured','Semestre sin fechas configuradas en Calendario')}</p>
+          </div>
         ) : presentSeries.length > 0 ? (
-          <TrendChart
-            data={viewMode==='present' ? presentSeries : absentSeries}
-            labels={labels}
-            color={viewMode==='present' ? '#34D399' : '#F87171'}
-            height={200}
-            valueFormat={(v)=> `${v.toFixed(1)}%`}
-            percentGrid={!zoomY}
-            yAxis
-            highlightLastValue
-            yDomain={zoomY ? yDomain : undefined}
-            yTicks={zoomY ? yTicks : undefined}
-          />
-        ) : (
-          <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
-        )}
-        {/* Toggle Presentes/Ausentes */}
-        <div className="mt-3 flex flex-wrap gap-2 items-center">
-      {(['present','absent'] as const).map(modeOpt => (
-            <button
-              key={modeOpt}
-              type="button"
-              onClick={()=>setViewMode(modeOpt)}
-        className={`px-3 py-1 rounded-md text-xs font-medium transition border ${viewMode===modeOpt ? (modeOpt==='present' ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-red-600 text-white border-red-500') : 'bg-muted/30 border-border hover:bg-muted/50'}`}
-            >
-              {modeOpt==='present' ? t('presentes','Presentes') : t('ausentes','Ausentes')}
-            </button>
-          ))}
-        </div>
-        {mode === 'daily' && (
-          <div className="mt-3 relative select-none">
-            {typeof monthsShown.todayPct === 'number' && (
-              <div className="absolute top-0 bottom-0 w-px bg-emerald-400/70" style={{ left: `${monthsShown.todayPct}%` }} />
-            )}
-            <div className="flex text-[11px] text-muted-foreground">
-              {monthsShown.segments.map(seg => (
-                <div key={seg.key} style={{ width: `${seg.widthPct}%` }} className="border-r border-zinc-300 dark:border-zinc-700 text-center px-1">
-                  <span>{seg.label}</span>
-                </div>
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="flex-1 relative min-h-[200px]">
+              <ResponsiveTrendChart
+                data={viewMode==='present' ? presentSeries : absentSeries}
+                labels={labels}
+                color={viewMode==='present' ? '#34D399' : '#F87171'}
+                valueFormat={(v)=> `${v.toFixed(1)}%`}
+                percentGrid={!zoomY}
+                yAxis
+                highlightLastValue
+                yDomain={zoomY ? yDomain : undefined}
+                yTicks={zoomY ? yTicks : undefined}
+              />
+            </div>
+            {/* Toggle Presentes/Ausentes */}
+            <div className="mt-3 flex flex-wrap gap-2 items-center flex-shrink-0">
+          {(['present','absent'] as const).map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  onClick={()=>setViewMode(modeOpt)}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition border ${viewMode===modeOpt ? (modeOpt==='present' ? 'bg-emerald-600 text-white border-emerald-500' : 'bg-red-600 text-white border-red-500') : 'bg-muted/30 border-border hover:bg-muted/50'}`}
+                >
+                  {modeOpt==='present' ? t('presentes','Presentes') : t('ausentes','Ausentes')}
+                </button>
               ))}
             </div>
+            {mode === 'daily' && (
+              <div className="mt-3 relative select-none flex-shrink-0">
+                {typeof monthsShown.todayPct === 'number' && (
+                  <div className="absolute top-0 bottom-0 w-px bg-emerald-400/70" style={{ left: `${monthsShown.todayPct}%` }} />
+                )}
+                <div className="flex text-[11px] text-muted-foreground">
+                  {monthsShown.segments.map(seg => (
+                    <div key={seg.key} style={{ width: `${seg.widthPct}%` }} className="border-r border-zinc-300 dark:border-zinc-700 text-center px-1">
+                      <span>{seg.label}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex-1 flex items-center justify-center">
+            <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
           </div>
         )}
       </CardContent>
@@ -6353,80 +6422,80 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
       </div>
 
       {/* Breakdown */}
-      <div className={`grid gap-4 ${showAttendanceChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`} data-section>
-        {/* Gráfico temporal de asistencia conectado a Calendario */}
+      <div className={`grid gap-4 ${showAttendanceChart ? 'lg:grid-cols-2' : 'grid-cols-1'} items-stretch`} data-section>
+        {/* Gráfico temporal de asistencia conectado a Calendario - con auto-fit height */}
         {showAttendanceChart && (
           <AttendanceTrendCard
-            period={period}
-            teacherUsername={user?.username || ''}
-            filters={{
-              semester: debouncedSemester !== 'all' ? debouncedSemester : undefined,
-              courseId: debouncedAdminCourse !== 'all' ? debouncedAdminCourse : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined),
-              sectionId: debouncedAdminSection !== 'all' ? debouncedAdminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
-              level: debouncedSelectedLevel !== 'all' ? debouncedSelectedLevel : undefined,
-            }}
-            blocked={attendanceBlockingFilters}
-            year={selectedYear}
-            onChangePeriod={(p)=> setPeriod(p)}
-            titleSummary={(() => {
-              // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
-              const bullets: string[] = [];
-              const semStr = semester !== 'all' ? (semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre')) : '';
-              if (semStr) bullets.push(semStr.replace(' Semestre',' Sem'));
+              period={period}
+              teacherUsername={user?.username || ''}
+              filters={{
+                semester: debouncedSemester !== 'all' ? debouncedSemester : undefined,
+                courseId: debouncedAdminCourse !== 'all' ? debouncedAdminCourse : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(0,-1).join('-') : undefined),
+                sectionId: debouncedAdminSection !== 'all' ? debouncedAdminSection : (selectedCourse !== 'all' ? selectedCourse.split('-').slice(-1)[0] : undefined),
+                level: debouncedSelectedLevel !== 'all' ? debouncedSelectedLevel : undefined,
+              }}
+              blocked={attendanceBlockingFilters}
+              year={selectedYear}
+              onChangePeriod={(p)=> setPeriod(p)}
+              titleSummary={(() => {
+                // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
+                const bullets: string[] = [];
+                const semStr = semester !== 'all' ? (semester === 'S1' ? t('firstSemester', '1er Semestre') : t('secondSemester', '2do Semestre')) : '';
+                if (semStr) bullets.push(semStr.replace(' Semestre',' Sem'));
 
-              // Resolver etiquetas curso y sección
-              let courseLabel = '';
-              if (adminCourse !== 'all') {
-                try {
-                  const courses = [
-                    ...JSON.parse(localStorage.getItem(`smart-student-admin-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-courses')||'[]'),
-                    ...JSON.parse(localStorage.getItem(`smart-student-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-courses')||'[]')
-                  ];
-                  const c = courses.find((x:any)=> String(x?.id||x?.courseId) === String(adminCourse));
-                  courseLabel = c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || '';
-                } catch {}
-              } else if (selectedCourse !== 'all') {
-                const tc = teacherCourses.find(t=> t.id === selectedCourse);
-                courseLabel = tc?.label || '';
-              }
-
-              // Obtener sección (sin palabra sección) y anexarla directo al curso
-              let secSuffix = '';
-              if (adminSection !== 'all') {
-                try {
-                  const sections = [
-                    ...JSON.parse(localStorage.getItem(`smart-student-admin-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-sections')||'[]'),
-                    ...JSON.parse(localStorage.getItem(`smart-student-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-sections')||'[]')
-                  ];
-                  const s = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(adminSection));
-                  const secName = (s?.shortName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
-                  if (secName) secSuffix = secName;
-                } catch {}
-              }
-
-              // Nivel solo si NO hay curso o el label no contiene 'básic'/'media'
-              if (!courseLabel && selectedLevel !== 'all') {
-                bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
-              } else if (courseLabel) {
-                const lower = courseLabel.toLowerCase();
-                if (selectedLevel !== 'all' && !/básic|basic|medio|media/.test(lower)) {
-                  bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                // Resolver etiquetas curso y sección
+                let courseLabel = '';
+                if (adminCourse !== 'all') {
+                  try {
+                    const courses = [
+                      ...JSON.parse(localStorage.getItem(`smart-student-admin-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-courses')||'[]'),
+                      ...JSON.parse(localStorage.getItem(`smart-student-courses${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-courses')||'[]')
+                    ];
+                    const c = courses.find((x:any)=> String(x?.id||x?.courseId) === String(adminCourse));
+                    courseLabel = c?.shortName || c?.label || c?.gradeName || c?.displayName || c?.fullName || c?.name || '';
+                  } catch {}
+                } else if (selectedCourse !== 'all') {
+                  const tc = teacherCourses.find(t=> t.id === selectedCourse);
+                  courseLabel = tc?.label || '';
                 }
-              }
 
-              if (courseLabel) {
-                bullets.push(`${courseLabel}${secSuffix ? ` ${secSuffix}` : ''}`.trim());
-              }
+                // Obtener sección (sin palabra sección) y anexarla directo al curso
+                let secSuffix = '';
+                if (adminSection !== 'all') {
+                  try {
+                    const sections = [
+                      ...JSON.parse(localStorage.getItem(`smart-student-admin-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-admin-sections')||'[]'),
+                      ...JSON.parse(localStorage.getItem(`smart-student-sections${selectedYear?'-'+selectedYear:''}`)||localStorage.getItem('smart-student-sections')||'[]')
+                    ];
+                    const s = sections.find((x:any)=> String(x?.id||x?.sectionId) === String(adminSection));
+                    const secName = (s?.shortName || s?.label || s?.name || '').replace(/.*\bSecci[óo]n\s*/i, '');
+                    if (secName) secSuffix = secName;
+                  } catch {}
+                }
 
-              // Periodo (2025) al final si aplica
-              if (period !== 'all' && selectedYear === 2025) bullets.push(period);
+                // Nivel solo si NO hay curso o el label no contiene 'básic'/'media'
+                if (!courseLabel && selectedLevel !== 'all') {
+                  bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                } else if (courseLabel) {
+                  const lower = courseLabel.toLowerCase();
+                  if (selectedLevel !== 'all' && !/básic|basic|medio|media/.test(lower)) {
+                    bullets.push(selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media'));
+                  }
+                }
 
-              return bullets.join(' • ');
-            })()}
-          />
+                if (courseLabel) {
+                  bullets.push(`${courseLabel}${secSuffix ? ` ${secSuffix}` : ''}`.trim());
+                }
+
+                // Periodo (2025) al final si aplica
+                if (period !== 'all' && selectedYear === 2025) bullets.push(period);
+
+                return bullets.join(' • ');
+              })()}
+            />
         )}
 
-  <Card>
+        <Card className="h-fit">
           <CardHeader>
             <CardTitle className="flex items-center justify-between">
               <div className="flex items-center gap-2">
