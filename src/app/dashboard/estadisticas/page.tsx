@@ -297,9 +297,12 @@ function CourseComparisonChart({
     return v === key ? (fallback ?? key) : v;
   };
 
-  const [comparisonType, setComparisonType] = useState<'notas' | 'asistencia'>('asistencia');
-  const [zoomY, setZoomY] = useState(true);
+  const [comparisonType, setComparisonType] = useState<'notas' | 'asistencia'>('notas');
+  const [zoomY, setZoomY] = useState(true); // Activar zoom por defecto
   const [tooltip, setTooltip] = useState<{x: number, y: number, content: string} | null>(null);
+  
+  // MEJORA 2: Estado para controlar visibilidad de series - inicializar con todas las series visibles
+  const [visibleSeries, setVisibleSeries] = useState<Set<number>>(new Set([0, 1, 2, 3, 4])); // Máximo 5 series típicamente
 
   // Resumen de filtros para mostrar como subtítulo
   const titleFiltersSummary = useMemo(() => {
@@ -465,16 +468,41 @@ function CourseComparisonChart({
       }
     }
 
-    // FORZAR: Para gráfico de asistencia (Comparación de Cursos) año 2025 (o cualquier año seleccionado) iniciar siempre el 1 de marzo si no hay semestre explícito.
-    // (Esto asegura que no se muestre Enero/Febrero aunque existan datos previos.)
-    if (comparisonType === 'asistencia' && !filters?.semester) {
-      const march1 = new Date(year, 2, 1); // Mes 2 = Marzo
+    // NUEVO: Para gráfico de calificaciones y asistencia año 2025, usar período por defecto marzo-diciembre si no hay semestre explícito
+    if (!filters?.semester && year === 2025) {
+      const march1 = new Date(year, 2, 1); // Mes 2 = Marzo (1 de marzo)
+      const dec15 = new Date(year, 11, 15); // Mes 11 = Diciembre (15 de diciembre)
       march1.setHours(0,0,0,0);
-      if (fromTs < march1.getTime() && march1.getTime() < (toTs || Date.now())) {
-        if (typeof window !== 'undefined') {
-          console.log('[CourseComparisonChart] Ajustando inicio a 01-Mar para asistencia', { year, oldFrom: new Date(fromTs).toISOString(), newFrom: march1.toISOString() });
-        }
+      dec15.setHours(23,59,59,999);
+      
+      // Si no se especifica un período corto, usar el período académico completo
+      if (period === 'all') {
         fromTs = march1.getTime();
+        toTs = Math.min(dec15.getTime(), Date.now()); // No ir más allá de hoy
+        
+        if (typeof window !== 'undefined') {
+          console.log(`[CourseComparisonChart] Usando período académico 2025: 1 Mar - 15 Dic`, {
+            from: march1.toISOString().split('T')[0],
+            to: new Date(toTs).toISOString().split('T')[0]
+          });
+        }
+      }
+    }
+
+    // NUEVO: Para gráfico de calificaciones (notas) año 2025 usar período específico marzo-diciembre
+    if (comparisonType === 'notas' && year === 2025 && !filters?.semester) {
+      const march1 = new Date(2025, 2, 1); // 1 marzo 2025
+      const dec15 = new Date(2025, 11, 15, 23, 59, 59, 999); // 15 diciembre 2025
+      march1.setHours(0,0,0,0);
+      
+      fromTs = march1.getTime();
+      toTs = Math.min(dec15.getTime(), Date.now()); // No ir más allá de hoy
+      
+      if (typeof window !== 'undefined') {
+        console.log('[CourseComparisonChart] Estableciendo período Mar-Dic 2025 para calificaciones', { 
+          from: march1.toISOString(), 
+          to: new Date(toTs).toISOString() 
+        });
       }
     }
 
@@ -613,15 +641,29 @@ function CourseComparisonChart({
         console.log('Year:', year);
         console.log('Submissions records total:', submissions.length);
         console.log('Sample submissions records:', submissions.slice(0, 3));
+        
+        // Verificar si tienen calificaciones
+        const withGrades = submissions.filter(s => (typeof s.grade === 'number' || typeof s.score === 'number'));
+        console.log('Submissions with grades/scores:', withGrades.length);
+        if (withGrades.length > 0) {
+          console.log('Sample graded submissions:', withGrades.slice(0, 3));
+        }
       }
     } catch { 
       submissions = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`) || '[]'); 
+      if (typeof window !== 'undefined') {
+        console.log('Fallback: loaded submissions from direct localStorage key:', submissions.length);
+      }
     }
     
     // Si no hay datos específicos del año, filtrar datos globales por año
     if (!Array.isArray(submissions) || submissions.length === 0) {
       try {
         const globalSubmissions = read('smart-student-submissions');
+        if (typeof window !== 'undefined') {
+          console.log('No year-specific submissions, trying global submissions:', globalSubmissions.length);
+        }
+        
         if (Array.isArray(globalSubmissions)) {
           submissions = globalSubmissions.filter(s => {
             const createdAt = s.createdAt || s.timestamp || s.when || s.date;
@@ -641,6 +683,11 @@ function CourseComparisonChart({
           
           if (typeof window !== 'undefined') {
             console.log('Filtered global submissions by year:', submissions.length);
+            if (submissions.length > 0) {
+              console.log('Sample filtered submissions:', submissions.slice(0, 3));
+              const withGrades = submissions.filter(s => (typeof s.grade === 'number' || typeof s.score === 'number'));
+              console.log('Filtered submissions with grades:', withGrades.length);
+            }
           }
         }
       } catch { /* ignore */ }
@@ -874,20 +921,97 @@ function CourseComparisonChart({
       return false;
     };
 
-  let outSeries: Array<{ label: string; values: number[] }> = scopes.map(s => ({ label: s.label, values: new Array(buckets.length).fill(0) }));
+  let outSeries: Array<{ label: string; values: (number | null)[] }> = scopes.map(s => ({ label: s.label, values: new Array(buckets.length).fill(null) }));
 
     if (comparisonType === 'notas') {
-      const graded = (submissions as any[])
-        .filter(s => (typeof s.grade === 'number' || typeof s.score === 'number'))
-        .filter(s => { const t = parseWhen(s) ?? parseDateAny(s?.date); return t >= fromTs && t <= toTs; })
-        .filter(matchFilters);
+      // NUEVA LÓGICA: Usar la misma fuente que los KPIs (LocalStorageManager.getTestGradesForYear)
+      let testGrades: any[] = [];
+      try {
+        testGrades = LocalStorageManager.getTestGradesForYear(year) || [];
+        
+        // DEBUG: Log para calificaciones de test grades
+        if (typeof window !== 'undefined') {
+          console.log('=== DEBUG CourseComparisonChart usando TestGrades (misma fuente que KPIs) ===');
+          console.log('Test grades loaded for year', year, ':', testGrades.length);
+          console.log('Sample test grades:', testGrades.slice(0, 3));
+          console.log('Date range for filtering:', { fromTs: new Date(fromTs), toTs: new Date(toTs) });
+          console.log('Scopes:', scopes);
+          console.log('Buckets:', buckets.length);
+        }
+      } catch (err) {
+        console.warn('Error loading test grades:', err);
+      }
+      
+      // Filtrar por rango de fechas (marzo-diciembre 2025 por defecto)
+      const gradedInRange = testGrades.filter(g => {
+        const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : undefined);
+        if (!ts) return false;
+        return ts >= fromTs && ts <= toTs;
+      });
+      
+      // Filtrar por filtros activos
+      const filteredGrades = gradedInRange.filter(g => {
+        if (filters?.courseId && String(g.courseId) !== String(filters.courseId)) return false;
+        if (filters?.sectionId && String(g.sectionId) !== String(filters.sectionId)) return false;
+        if (filters?.level) {
+          const courseLevel = levelByCourseId[String(g.courseId)];
+          if (courseLevel !== filters.level) return false;
+        }
+        return true;
+      });
+      
+      if (typeof window !== 'undefined') {
+        console.log('Filtered test grades in range:', gradedInRange.length);
+        console.log('Final filtered grades:', filteredGrades.length);
+        console.log('Sample filtered grades:', filteredGrades.slice(0, 3));
+      }
+      
+      // Procesar por scopes y buckets
       outSeries.forEach((serie, si) => {
         buckets.forEach((b, bi) => {
-          const daySubs = graded.filter(s => { const t = parseWhen(s) ?? parseDateAny(s?.date); return isInBucket(t, b) && matchScope(s, scopes[si]); });
-          const vals = daySubs.map(norm100).filter((v): v is number => typeof v === 'number');
-          serie.values[bi] = vals.length ? Math.round(vals.reduce((a,b)=>a+b,0) / vals.length) : 0;
+          const scope = scopes[si];
+          
+          // Filtrar grades que pertenecen a este scope
+          const scopeGrades = filteredGrades.filter(g => {
+            if (scope.sectionIds && scope.sectionIds.length) {
+              return scope.sectionIds.some(id => String(id) === String(g.sectionId));
+            }
+            if (scope.courseIds && scope.courseIds.length) {
+              return scope.courseIds.some(id => String(id) === String(g.courseId));
+            }
+            if (scope.levelTag) {
+              const courseLevel = levelByCourseId[String(g.courseId)];
+              return courseLevel === scope.levelTag;
+            }
+            return false;
+          });
+          
+          // Filtrar por bucket de tiempo
+          const dayGrades = scopeGrades.filter(g => {
+            const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : undefined);
+            return ts && isInBucket(ts, b);
+          });
+          
+          // Calcular promedio del día
+          const scores = dayGrades.map(g => g.score).filter((v): v is number => typeof v === 'number' && isFinite(v));
+          // MEJORA 1: Omitir días con datos ceros - usar null en lugar de 0
+          serie.values[bi] = scores.length ? Math.round(scores.reduce((a,b)=>a+b,0) / scores.length) : null;
         });
       });
+      
+      // DEBUG: Log series resultantes para calificaciones
+      if (typeof window !== 'undefined') {
+        console.log('=== DEBUG Series Calificaciones Resultantes (TestGrades) ===');
+        outSeries.forEach((serie, idx) => {
+          const validValues = serie.values.filter(v => v !== null) as number[];
+          const totalValues = validValues.reduce((a, b) => a + b, 0);
+          console.log(`Serie ${idx} (${serie.label}):`, {
+            values: serie.values,
+            totalValues,
+            nonZeroCount: serie.values.filter(v => v !== null && v > 0).length
+          });
+        });
+      }
     } else {
       // Procesamiento de asistencia usando la misma lógica que AttendanceTrendCard
       const isPastYear = year < new Date().getFullYear();
@@ -1259,7 +1383,8 @@ function CourseComparisonChart({
             serie.values = monthKeys.map(mKey => {
               const agg = monthAgg[mKey];
               const denom = agg.total;
-              const pct = denom > 0 ? Number(((agg.present / denom) * 100).toFixed(1)) : 0;
+              // MEJORA 1: Omitir días con datos ceros - usar null en lugar de 0
+              const pct = denom > 0 ? Number(((agg.present / denom) * 100).toFixed(1)) : null;
               
               if (typeof window !== 'undefined' && denom > 0) {
                 console.log(`Month ${mKey} for ${serie.label}: present=${agg.present}, total=${agg.total}, scopeStudentBase=${scopeStudentBase}, pct=${pct}%`);
@@ -1288,9 +1413,10 @@ function CourseComparisonChart({
           if (typeof window !== 'undefined') {
             console.log('=== DEBUG: Monthly series created ===');
             outSeries.forEach((serie, i) => {
+              const validValues = serie.values.filter(v => v !== null) as number[];
               console.log(`Serie ${i} (${serie.label}):`, serie.values);
-              console.log(`Serie ${i} total values: ${serie.values.reduce((a,b)=>a+b,0)}, max: ${Math.max(...serie.values)}, min: ${Math.min(...serie.values)}`);
-              console.log(`Serie ${i} non-zero count: ${serie.values.filter(v => v > 0).length}`);
+              console.log(`Serie ${i} total values: ${validValues.reduce((a,b)=>a+b,0)}, max: ${validValues.length ? Math.max(...validValues) : 0}, min: ${validValues.length ? Math.min(...validValues) : 0}`);
+              console.log(`Serie ${i} non-zero count: ${serie.values.filter(v => v !== null && v > 0).length}`);
             });
             console.log('Month keys generated:', uniqueMonthKeys);
             console.log('Monthly labels:', monthlyLabels);
@@ -1298,7 +1424,7 @@ function CourseComparisonChart({
           }
           
           // Cambiar criterio: mantener todos los meses si hay algún dato en cualquier serie
-          const totalDataExists = outSeries.some(serie => serie.values.some(v => v > 0));
+          const totalDataExists = outSeries.some(serie => serie.values.some(v => v !== null && v > 0));
           
           if (totalDataExists) {
             // Si hay datos en alguna serie, mantener todos los meses
@@ -1316,7 +1442,7 @@ function CourseComparisonChart({
             // Si no hay datos en ninguna serie, aplicar filtrado original
             const validMonthIndices: number[] = [];
             for (let i = 0; i < monthlyLabels.length; i++) {
-              const hasData = outSeries.some(serie => serie.values[i] > 0);
+              const hasData = outSeries.some(serie => serie.values[i] !== null && serie.values[i]! > 0);
               if (typeof window !== 'undefined') {
                 console.log(`Month ${i} (${monthlyLabels[i]}): hasData=${hasData}`, outSeries.map(s => `${s.label}=${s.values[i]}`));
               }
@@ -1416,7 +1542,7 @@ function CourseComparisonChart({
         // Filtrar solo los meses que tienen datos
         const validMonthIndices: number[] = [];
         for (let i = 0; i < monthlyLabels.length; i++) {
-          const hasData = outSeries.some(serie => serie.values[i] > 0);
+          const hasData = outSeries.some(serie => serie.values[i] !== null && serie.values[i]! > 0);
           if (hasData) {
             validMonthIndices.push(i);
           }
@@ -1435,7 +1561,7 @@ function CourseComparisonChart({
       // Identificar índices donde al menos una serie tiene valor > 0
       const validIndices: number[] = [];
       for (let i = 0; i < labels.length; i++) {
-        const hasData = outSeries.some(serie => serie.values[i] > 0);
+        const hasData = outSeries.some(serie => serie.values[i] !== null && serie.values[i]! > 0);
         if (hasData) {
           validIndices.push(i);
         }
@@ -1476,7 +1602,7 @@ function CourseComparisonChart({
 
     return { series: outSeries, labels };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comparisonType, JSON.stringify(filters), period, year, language]) as { series: Array<{ label: string; values: number[] }>; labels: string[] };
+  }, [comparisonType, JSON.stringify(filters), period, year, language]) as { series: Array<{ label: string; values: (number | null)[] }>; labels: string[] };
 
   const maxValue = 100; // Escala en %
   const colors = ['#60A5FA', '#F59E0B', '#10B981', '#F97316', '#8B5CF6', '#EC4899'];
@@ -1484,51 +1610,61 @@ function CourseComparisonChart({
   // Cálculo de dominio Y dinámico para zoom
   const yDomain = useMemo(() => {
     if (!zoomY) return { min: 0, max: 100 };
-    const vals = (dailySeries || []).flatMap(s => s.values).filter(v => typeof v === 'number' && isFinite(v)) as number[];
-    if (!vals.length) return { min: 0, max: 100 };
     
-    let min = Math.min(...vals);
-    let max = Math.max(...vals);
+    // MEJORA 2: Solo considerar series visibles para el zoom
+    const visibleSeriesData = (dailySeries || [])
+      .filter((s, idx) => visibleSeries.has(idx))
+      .flatMap(s => s.values)
+      .filter(v => typeof v === 'number' && isFinite(v) && v > 0) as number[];
+      
+    if (!visibleSeriesData.length) return { min: 0, max: 100 };
+    
+    let min = Math.min(...visibleSeriesData);
+    let max = Math.max(...visibleSeriesData);
     const range = max - min;
     
-    // ZOOM SÚPER ENFOCADO EN PARTE SUPERIOR: Maximizar detalle en los valores altos
+    // ZOOM INTELIGENTE: Centrar en el rango de datos con padding apropiado
     
-    if (range < 2) {
-      // Rango muy pequeño: crear ventana centrada hacia arriba
-      const center = max - (range * 0.3); // Centro más cerca del máximo
+    // Calcular padding basado en el rango de datos
+    const padding = Math.max(5, range * 0.15); // Mínimo 5%, o 15% del rango
+    
+    // Aplicar padding
+    min = Math.max(0, min - padding);
+    max = Math.min(100, max + padding);
+    
+    // Asegurar ventana mínima de 10% para poder ver diferencias
+    if (max - min < 10) {
+      const center = (min + max) / 2;
       min = Math.max(0, center - 5);
-      max = Math.min(100, center + 7); // Más espacio arriba
-    } else if (range < 10) {
-      // Rango pequeño: ventana de 12-15% enfocada hacia arriba
-      min = Math.max(0, max - 12);
-      max = Math.min(100, max + 3);
-    } else {
-      // Rango grande: cortar agresivamente la parte inferior
-      const effectiveMin = max - (range * 0.7); // Solo mostrar 70% superior del rango
-      min = Math.max(0, Math.max(effectiveMin, min - 2)); // Padding mínimo abajo
-      max = Math.min(100, max + Math.max(3, range * 0.1)); // Padding superior
-      
-      // Para valores altos (>60%), ser aún más agresivo
-      if (max > 60) {
-        min = Math.max(min, max - 20); // Ventana máxima de 20%
-      }
+      max = Math.min(100, center + 5);
     }
     
-    // Asegurar ventana mínima de 8% para poder ver diferencias
-    if (max - min < 8) {
-      const center = (min + max) / 2;
-      min = Math.max(0, center - 4);
-      max = Math.min(100, center + 4);
+    // Si los valores están en la parte alta (>70%), dar más espacio arriba
+    if (min > 70) {
+      max = Math.min(100, max + 5);
+    }
+    
+    // Si los valores están en la parte baja (<30%), dar más espacio abajo
+    if (max < 30) {
+      min = Math.max(0, min - 5);
     }
     
     // DEBUG: Log del zoom para verificar
     if (typeof window !== 'undefined' && zoomY) {
-      console.log('🔍 Zoom domain:', { originalMin: Math.min(...vals), originalMax: Math.max(...vals), newMin: min, newMax: max, range: max - min });
+      console.log('🔍 Zoom domain:', { 
+        visibleSeriesCount: visibleSeriesData.length,
+        originalMin: Math.min(...visibleSeriesData), 
+        originalMax: Math.max(...visibleSeriesData), 
+        originalRange: range,
+        newMin: min, 
+        newMax: max, 
+        newRange: max - min 
+      });
     }
     
     if (min >= max) return { min: 0, max: 100 };
     return { min: Math.round(min * 10) / 10, max: Math.round(max * 10) / 10 };
-  }, [zoomY, dailySeries]);
+  }, [zoomY, dailySeries, visibleSeries]);
 
   const yScale = (val: number) => {
     const min = yDomain.min;
@@ -1557,23 +1693,72 @@ function CourseComparisonChart({
             </CardTitle>
             <div className="mt-2 text-sm text-muted-foreground/80">
               {(() => {
-                const noDim = !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId;
-                const semesterOnly = comparisonType === 'asistencia' && !!filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId;
-                if (comparisonType === 'asistencia' && noDim) {
-                  return <span>{t('cardAttendanceTitle','Asistencia')} • {year}</span>;
+                // Construir subtítulo dinámico con formato unificado para ambos tipos
+                const parts: string[] = [];
+                
+                // 1. Tipo de gráfico
+                if (comparisonType === 'notas') {
+                  parts.push(t('grades','Calificaciones'));
+                } else if (comparisonType === 'asistencia') {
+                  parts.push(t('cardAttendanceTitle','Asistencia'));
                 }
-                if (semesterOnly) {
-                  const semLabel = filters?.semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre');
-                  return <span>{t('cardAttendanceTitle','Asistencia')} {semLabel} • {year}</span>;
+                
+                // 2. Año
+                parts.push(String(year));
+                
+                // 3. Semestre (si existe)
+                if (filters?.semester) {
+                  const semLabel = filters.semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre');
+                  parts.push(semLabel);
                 }
-                if (titleFiltersSummary) {
-                  return <span title={titleFiltersSummary} className="break-words hidden sm:inline">{titleFiltersSummary}</span>;
-                }
-                return null;
+                
+                // 4. Nivel/Curso/Sección (buscar información detallada)
+                try {
+                  const courses: any[] = [];
+                  const sections: any[] = [];
+                  
+                  // Cargar datos por año
+                  const yearKeys = Object.keys(localStorage).filter(k => /^(smart-student-(admin-)?(courses|sections))-\d{4}$/.test(k));
+                  yearKeys.forEach(k => {
+                    try {
+                      const arr = JSON.parse(localStorage.getItem(k) || '[]');
+                      if (/courses-\d{4}$/.test(k) && Array.isArray(arr)) courses.push(...arr);
+                      if (/sections-\d{4}$/.test(k) && Array.isArray(arr)) sections.push(...arr);
+                    } catch {}
+                  });
+                  
+                  if (filters?.sectionId) {
+                    // Si hay sección, mostrar curso completo + sección
+                    const section = sections.find((s:any) => String(s?.id||s?.sectionId) === String(filters.sectionId));
+                    if (section) {
+                      const courseId = section.courseId || (section.course && (section.course.id || section.courseId));
+                      const course = courses.find((c:any) => String(c?.id) === String(courseId));
+                      
+                      if (course) {
+                        // Formato: "1ro Básico A"
+                        const gradeName = course.gradeName || course.name || course.label || '';
+                        const sectionLetter = (section.name || section.label || section.displayName || '').replace(/.*\bSecci[óo]n\s*/i, '') || '';
+                        const courseWithSection = `${gradeName}${sectionLetter ? ` ${sectionLetter}` : ''}`.trim();
+                        if (courseWithSection) parts.push(courseWithSection);
+                      }
+                    }
+                  } else if (filters?.courseId) {
+                    // Si hay curso pero no sección, mostrar solo el curso
+                    const course = courses.find((c:any) => String(c?.id) === String(filters.courseId));
+                    if (course) {
+                      const courseName = course.gradeName || course.name || course.label || '';
+                      if (courseName) parts.push(courseName);
+                    }
+                  } else if (filters?.level) {
+                    // Si solo hay nivel, mostrar Básica o Media
+                    const levelStr = filters.level === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media');
+                    parts.push(levelStr);
+                  }
+                } catch {}
+                
+                const subtitle = parts.join(' • ');
+                return <span>{subtitle}</span>;
               })()}
-              {titleFiltersSummary && !comparisonType?.includes('asistencia') && (
-                <span className="sm:hidden truncate block" title={titleFiltersSummary}>{titleFiltersSummaryCompact}</span>
-              )}
             </div>
           </div>
           
@@ -1659,22 +1844,27 @@ function CourseComparisonChart({
                   </defs>
                 )}
                 
+                {/* Renderizar solo series visibles - MEJORA 2: Control de visibilidad */}
                 {dailySeries.map((serie, sIdx) => {
-                  const pathD = serie.values.map((val, idx) => {
-                    const x = (idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
-                    const y = yScale(val);
-                    return `${idx === 0 ? 'M' : 'L'} ${x} ${y}`;
+                  // Filtrar valores null/undefined para omitir días sin datos
+                  const filteredValues = serie.values.map((val, idx) => ({ val, idx })).filter(item => item.val != null) as Array<{ val: number; idx: number }>;
+                  
+                  if (!visibleSeries.has(sIdx) || filteredValues.length === 0) return null;
+                  
+                  const pathD = filteredValues.map((item, arrIdx) => {
+                    const x = (item.idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
+                    const y = yScale(item.val);
+                    return `${arrIdx === 0 ? 'M' : 'L'} ${x} ${y}`;
                   }).join(' ');
                   
-                  const areaD = `${pathD} L ${(serie.values.length - 1) * 360 / Math.max(1, serie.values.length - 1) + 20} 180 L 20 180 Z`;
                   const color = colors[sIdx % colors.length];
                   
                   return (
                     <g key={sIdx}>
-                      {/* Área de relleno sutil solo para la primera serie */}
+                      {/* Área de relleno sutil solo para la primera serie visible */}
                       {sIdx === 0 && (
                         <path 
-                          d={areaD} 
+                          d={pathD + ` L ${(serie.values.length - 1) * 360 / Math.max(1, serie.values.length - 1) + 20} 180 L 20 180 Z`} 
                           fill="url(#areaGradient)" 
                           stroke="none"
                         />
@@ -1692,12 +1882,12 @@ function CourseComparisonChart({
                         className="transition-all duration-300 hover:stroke-width-4"
                       />
                       
-                      {/* Puntos invisibles para hover y tooltips */}
-                      {serie.values.map((val, idx) => {
-                        const x = (idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
-                        const y = yScale(val);
+                      {/* Puntos invisibles para hover y tooltips - Solo para valores no nulos */}
+                      {filteredValues.map((item, arrIdx) => {
+                        const x = (item.idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
+                        const y = yScale(item.val);
                         return (
-                          <g key={`hover-${idx}`}>
+                          <g key={`hover-${item.idx}`}>
                             {/* Área de hover invisible más grande */}
                             <circle 
                               cx={x} 
@@ -1711,7 +1901,7 @@ function CourseComparisonChart({
                                 setTooltip({
                                   x: rect.left + rect.width / 2,
                                   y: rect.top - 10,
-                                  content: `${serie.label} • ${dailyLabels[idx]}: ${Math.round(val)}%`
+                                  content: `${serie.label} • ${dailyLabels[item.idx]}: ${Math.round(item.val)}%`
                                 });
                               }}
                               onMouseLeave={() => setTooltip(null)}
@@ -1750,30 +1940,53 @@ function CourseComparisonChart({
               </div>
             </div>
             
-            {/* Leyenda mejorada */}
+            {/* Leyenda mejorada - MEJORA 2: Leyendas interactivas */}
             {dailySeries.length > 0 && (
               <div className={`flex gap-3 justify-center p-3 bg-muted/30 rounded-lg border border-border/20 ${
                 dailySeries.length > 6 
                   ? 'flex-wrap max-h-20 overflow-y-auto' // Layout compacto para muchos elementos
                   : 'flex-wrap' // Layout normal para pocos elementos
               }`}>
-                {dailySeries.map((s, idx) => (
-                  <div key={s.label+idx} className={`flex items-center gap-2 rounded-full bg-background/60 border border-border/30 ${
-                    dailySeries.length > 6
-                      ? 'px-2 py-1 text-xs' // Más compacto para muchos elementos
-                      : 'px-3 py-1 text-sm' // Tamaño normal para pocos elementos
-                  }`}>
-                    <div 
-                      className={`rounded-full shadow-sm ${
-                        dailySeries.length > 6 ? 'w-2.5 h-2.5' : 'w-3 h-3'
+                {dailySeries.map((s, idx) => {
+                  const isVisible = visibleSeries.has(idx);
+                  return (
+                    <button
+                      key={s.label+idx} 
+                      type="button"
+                      onClick={() => {
+                        const newVisible = new Set(visibleSeries);
+                        if (isVisible) {
+                          newVisible.delete(idx);
+                        } else {
+                          newVisible.add(idx);
+                        }
+                        setVisibleSeries(newVisible);
+                      }}
+                      className={`flex items-center gap-2 rounded-full border transition-all duration-200 hover:scale-105 ${
+                        dailySeries.length > 6
+                          ? 'px-2 py-1 text-xs' // Más compacto para muchos elementos
+                          : 'px-3 py-1 text-sm' // Tamaño normal para pocos elementos
+                      } ${
+                        isVisible 
+                          ? 'bg-background/80 border-border/50 shadow-sm' 
+                          : 'bg-muted/40 border-border/20 opacity-50'
                       }`}
-                      style={{ backgroundColor: colors[idx % colors.length] }} 
-                    />
-                    <span className={`font-medium text-foreground/90 ${
-                      dailySeries.length > 6 ? 'text-xs' : 'text-sm'
-                    }`}>{s.label}</span>
-                  </div>
-                ))}
+                      title={isVisible ? `Ocultar ${s.label}` : `Mostrar ${s.label}`}
+                    >
+                      <div 
+                        className={`rounded-full transition-all duration-200 ${
+                          dailySeries.length > 6 ? 'w-2.5 h-2.5' : 'w-3 h-3'
+                        } ${isVisible ? 'shadow-sm' : 'opacity-60'}`}
+                        style={{ backgroundColor: isVisible ? colors[idx % colors.length] : '#94a3b8' }} 
+                      />
+                      <span className={`font-medium transition-all duration-200 ${
+                        dailySeries.length > 6 ? 'text-xs' : 'text-sm'
+                      } ${
+                        isVisible ? 'text-foreground/90' : 'text-muted-foreground/60'
+                      }`}>{s.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
