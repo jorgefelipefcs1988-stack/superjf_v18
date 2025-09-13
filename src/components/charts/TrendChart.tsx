@@ -17,6 +17,8 @@ type TrendChartProps = {
   // Custom Y domain for zoom functionality
   yDomain?: { min: number; max: number };
   yTicks?: number[];
+  // Force alignment with external grid (for multiple overlapping charts)
+  forceAlignment?: boolean;
 };
 
 function useResizeObserver<T extends HTMLElement>() {
@@ -55,7 +57,7 @@ function catmullRom2bezier(points: [number, number][], closed = false): string {
   return d.join(" ");
 }
 
-export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis, highlightLastValue, yDomain, yTicks }: TrendChartProps) {
+export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))", height = 160, className, valueFormat, percentGrid, yAxis, highlightLastValue, yDomain, yTicks, forceAlignment }: TrendChartProps) {
   const { ref, rect } = useResizeObserver<HTMLDivElement>();
   const width = rect?.width ?? 0;
   const numeric = data.map(v => (typeof v === 'number' && isFinite(v) ? v : null)).filter(v => v != null) as number[];
@@ -69,7 +71,19 @@ export function TrendChart({ data, labels, color = "hsl(var(--custom-rose-700))"
   const h = Math.max(0, height - padding.t - padding.b);
 
   const xOf = (i: number) => {
-    const stepX = data.length > 1 ? w / (data.length - 1) : w;
+    if (data.length <= 1) {
+      return padding.l + w / 2; // Centrar el punto único
+    }
+    
+    if (forceAlignment) {
+      // Para alineación forzada, usar todo el rango disponible uniformemente
+      // independientemente de si hay datos null al inicio o final
+      const stepX = w / (data.length - 1);
+      return padding.l + i * stepX;
+    }
+    
+    // Distribución normal
+    const stepX = w / (data.length - 1);
     return padding.l + i * stepX;
   };
   const yOf = (v: number) => padding.t + (1 - (v - min) / (max - min)) * h;

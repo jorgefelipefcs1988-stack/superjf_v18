@@ -1,3 +1,4 @@
+
 "use client";
 
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
@@ -218,20 +219,68 @@ function YearNavigator({ year, onChange, minYear, maxYear }: { year: number; onC
   );
 }
 
-function GradesOverTimeChart({ monthlyPctByKey, semester }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'> }) {
+function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displayYear, onYearChange, filters, zoomY }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'>; comparisonType?: 'notas' | 'asistencia'; displayYear?: number; onYearChange?: (year: number) => void; filters?: any; zoomY?: boolean }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
     const v = translate(key);
     return v === key ? (fallback ?? key) : v;
   };
   const currentYear = new Date().getFullYear();
-  const minYear = currentYear - 2;
-  const maxYear = currentYear;
-  const [year, setYear] = useState<number>(currentYear - 1);
+  const minYear = currentYear - 2; // 2023
+  const maxYear = currentYear - 1; // 2024 (solo años anteriores al actual)
+  const [year, setYear] = useState<number>(displayYear || (currentYear - 1));
+  const [visibleSeries, setVisibleSeries] = useState<Set<number>>(new Set([0, 1])); // Básica y Media
+  
+  // Sincronizar estado interno con prop displayYear
+  useEffect(() => {
+    if (displayYear && displayYear !== year) {
+      console.log(`[GradesOverTimeChart] Actualizando año interno de ${year} a ${displayYear}`);
+      setYear(displayYear);
+    }
+  }, [displayYear, year]);
+  
+  // Usar zoomY desde props en lugar de estado local
+  const zoomYValue = zoomY ?? true; // Valor por defecto true si no se pasa
   const labelsES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
   const labelsEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  const setYearClamped = (y:number) => setYear(Math.max(minYear, Math.min(maxYear, y)));
+  const colors = ['#3B82F6', '#F59E0B']; // Azul para Básica, Naranja para Media
+  const setYearClamped = (y:number) => {
+    const newYear = Math.max(minYear, Math.min(maxYear, y));
+    setYear(newYear);
+    onYearChange?.(newYear);
+  };
   const getCalendarMonthRange = (): { start: number; end: number } => {
+    // Para asistencia: implementar zoom al mes actual del año pasado
+    if (comparisonType === 'asistencia') {
+      // Si hay semestre seleccionado, usar estrictamente su rango de meses
+      if (semester) {
+        // Meses 1-based: S1 = Mar(3)..Jul(7), S2 = Ago(8)..Dic(12)
+        const start = semester === 'S1' ? 2 : 7; // 0-based
+        const end = semester === 'S1' ? 6 : 11;  // 0-based
+        return { start, end };
+      }
+      if (zoomYValue) {
+        // Zoom: mostrar 3 meses alrededor del mes actual del año pasado
+        const currentMonth = new Date().getMonth(); // 0-11
+        const zoomStart = Math.max(0, currentMonth - 1); // 1 mes antes
+        const zoomEnd = Math.min(11, currentMonth + 1); // 1 mes después
+        
+        console.log(`[GradesOverTimeChart] Zoom activado - enfoque en mes actual del año pasado:`, {
+          currentMonth: currentMonth,
+          zoomRange: `${zoomStart}-${zoomEnd}`,
+          monthNames: [zoomStart, currentMonth, zoomEnd].map(m => 
+            (language === 'en' ? labelsEN : labelsES)[m]
+          )
+        });
+        
+        return { start: zoomStart, end: zoomEnd };
+      } else {
+        // Vista normal: marzo a diciembre
+        return { start: 2, end: 11 }; // Marzo a Diciembre
+      }
+    }
+    
+    // Para calificaciones: usar configuración de semestres existente
     try {
       const raw = localStorage.getItem('smart-student-semesters');
       if (raw) {
@@ -250,33 +299,520 @@ function GradesOverTimeChart({ monthlyPctByKey, semester }: { monthlyPctByKey: R
     if (semester === 'S2') return { start:6, end:11 };
     return { start:2, end:10 };
   };
-  const calRange = getCalendarMonthRange();
-  const currentMonthIdx = new Date().getMonth();
-  const visibleStart = calRange.start;
-  const visibleEnd = year === currentYear ? Math.min(calRange.end, currentMonthIdx) : calRange.end;
-  const data: Array<number | null> = [];
-  const labels: string[] = [];
-  for (let m=visibleStart; m<=visibleEnd; m++) {
-    const key = `${year}-${String(m+1).padStart(2,'0')}`;
-    const v = typeof monthlyPctByKey[key] === 'number' ? Math.max(0, Math.min(100, monthlyPctByKey[key])) : null;
-    data.push(v);
-    labels.push((language === 'en'? labelsEN: labelsES)[m]);
-  }
-  const series = data; // no synthetic fallback
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <div className="text-xs text-muted-foreground">{t('monthlyAveragesPercent','Promedios mensuales (0–100%)')}</div>
-        <YearNavigator year={year} onChange={setYearClamped} minYear={minYear} maxYear={maxYear} />
-      </div>
-  <TrendChart data={series} labels={labels} color={'#60A5FA'} height={200} valueFormat={(v)=>`${v.toFixed(1)}%`} percentGrid yAxis highlightLastValue />
-      <div className="grid" style={{ gridTemplateColumns: `repeat(${labels.length}, minmax(0,1fr))` }}>
-        <div className="contents text-[10px] text-muted-foreground select-none">
-          {labels.map((lab,idx)=>(<div key={lab+idx} className="text-center">{lab}</div>))}
+  // Obtener años con datos para el selector de años
+  const yearsWithData = useMemo(() => {
+    if (comparisonType === 'asistencia') {
+      // Para asistencia, obtener años desde datos reales
+      const yearSet = new Set<number>();
+      for (let testYear = currentYear - 5; testYear < currentYear; testYear++) {
+        const attendanceData = LocalStorageManager.getAttendanceForYear(testYear);
+        if (attendanceData && attendanceData.length > 0) {
+          yearSet.add(testYear);
+        }
+      }
+      return Array.from(yearSet).sort((a, b) => b - a);
+    }
+    
+    // Para calificaciones, buscar años en el localStorage
+    const yearSet = new Set<number>();
+    try {
+      for (let testYear = currentYear - 5; testYear < currentYear; testYear++) {
+        const key = `smart-student-tasks-${testYear}`;
+        const data = localStorage.getItem(key);
+        if (data) {
+          yearSet.add(testYear);
+        }
+      }
+    } catch (e) {
+      // Fallback silencioso
+    }
+    
+    return Array.from(yearSet).sort((a, b) => b - a);
+  }, [comparisonType, currentYear]);
+
+  // Obtener datos procesados para el gráfico
+  const processedMonthlyData = useMemo(() => {
+    if (comparisonType === 'asistencia') {
+      // Obtener datos de asistencia para el año específico
+      const attendanceData = LocalStorageManager.getAttendanceForYear(year);
+      
+      // Debug para verificar carga de datos
+      if (typeof window !== 'undefined') {
+        console.log(`[GradesOverTimeChart] Cargando datos de asistencia para año ${year}:`, {
+          totalRecords: attendanceData?.length || 0,
+          year: year,
+          displayYear: displayYear,
+          sampleRecords: attendanceData?.slice(0, 3) || []
+        });
+      }
+      
+      // Filtrar por curso si hay filtros
+      let filteredData = attendanceData || [];
+      if (filters?.selectedCourse && filters.selectedCourse !== 'all') {
+        filteredData = filteredData.filter((record: any) => 
+          record.studentId && record.studentId.startsWith(filters.selectedCourse)
+        );
+      }
+      
+      // Separar datos por nivel educativo
+      const basicaData = filteredData.filter((record: any) => {
+        if (!record.studentId) return false;
+        const firstChar = record.studentId.charAt(0).toUpperCase();
+        // Básica: 1°-8° grado
+        return ['1', '2', '3', '4', '5', '6', '7', '8'].includes(firstChar);
+      });
+      
+      const mediaData = filteredData.filter((record: any) => {
+        if (!record.studentId) return false;
+        const firstChar = record.studentId.charAt(0).toUpperCase();
+        // Media: I-IV medio (representados como I, II, III, IV o 1M, 2M, 3M, 4M)
+        return ['I', '9'].includes(firstChar) || 
+               (record.studentId.includes('M') && ['1', '2', '3', '4'].includes(firstChar));
+      });
+      
+      // Función para procesar datos de un nivel
+      const processLevelData = (levelData: any[]) => {
+        const monthlyAttendance: Record<string, { total: number, present: number }> = {};
+        
+        levelData.forEach((record: any) => {
+          if (record.date) {
+            const sessionDate = new Date(record.date);
+            const monthIndex = sessionDate.getMonth();
+            const yearMonth = `${sessionDate.getFullYear()}-${String(monthIndex + 1).padStart(2, '0')}`;
+            
+            // Filtrar por semestre si está especificado
+            if (semester) {
+              const month = sessionDate.getMonth() + 1;
+              const isFirstSemester = month >= 3 && month <= 7;
+              const isSecondSemester = month >= 8 && month <= 12;
+              
+              if (semester === 'S1' && !isFirstSemester) return;
+              if (semester === 'S2' && !isSecondSemester) return;
+            }
+            
+            if (!monthlyAttendance[yearMonth]) {
+              monthlyAttendance[yearMonth] = { total: 0, present: 0 };
+            }
+            
+            monthlyAttendance[yearMonth].total++;
+            if (record.status === 'present') {
+              monthlyAttendance[yearMonth].present++;
+            }
+          }
+        });
+        
+        // Convertir a porcentajes mensuales
+        const monthlyPct: Record<string, number> = {};
+        Object.entries(monthlyAttendance).forEach(([yearMonth, data]) => {
+          monthlyPct[yearMonth] = data.total > 0 ? (data.present / data.total) * 100 : 0;
+        });
+        
+        return monthlyPct;
+      };
+      
+      return {
+        basica: processLevelData(basicaData),
+        media: processLevelData(mediaData)
+      };
+    }
+    
+    // Para calificaciones, usar monthlyPctByKey original
+    return monthlyPctByKey;
+  }, [comparisonType, year, monthlyPctByKey, filters, semester]);
+
+  // Convertir datos procesados en formato para el gráfico
+  const { visibleStart, visibleEnd, currentMonthIdx } = useMemo(() => {
+    const { start: visibleStart, end: visibleEnd } = getCalendarMonthRange();
+    const currentMonthIdx = new Date().getMonth();
+    return { visibleStart, visibleEnd, currentMonthIdx };
+  }, [comparisonType, zoomYValue, semester, language]); // Agregar zoomYValue como dependencia
+  
+  const actualVisibleEnd = year === currentYear ? Math.min(visibleEnd, currentMonthIdx) : visibleEnd;
+  
+  // Para asistencia con MÚLTIPLES series dinámicas (nivel→grados, curso→secciones, sección única, o Básica/Media)
+  if (comparisonType === 'asistencia') {
+    // Paleta extendida (misma idea que en Comparación de Cursos)
+    const palette = ['#60A5FA','#F59E0B','#10B981','#F97316','#8B5CF6','#EC4899','#14B8A6','#F43F5E','#A3E635','#FDE047','#6366F1','#84CC16'];
+
+    // Utilidades locales para obtener cursos/secciones por AÑO objetivo y también una vista "global" para resolver equivalencias
+    const readJson = (k: string) => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; } };
+    const coursesYear = [
+      ...readJson(`smart-student-admin-courses-${year}`),
+      ...readJson(`smart-student-courses-${year}`),
+    ];
+    const sectionsYear = [
+      ...readJson(`smart-student-admin-sections-${year}`),
+      ...readJson(`smart-student-sections-${year}`),
+    ];
+    // Colecciones globales para localizar metadatos cuando el ID pertenece a otro año
+    const allCoursesAnyYear = (() => {
+      const out: any[] = [];
+      const keys = Object.keys(localStorage).filter(k => /^(smart-student-(admin-)?courses)(-|$)/.test(k));
+      keys.forEach(k => { const a = readJson(k); if (Array.isArray(a)) out.push(...a); });
+      if (out.length === 0) out.push(...readJson('smart-student-courses'));
+      return out;
+    })();
+    const allSectionsAnyYear = (() => {
+      const out: any[] = [];
+      const keys = Object.keys(localStorage).filter(k => /^(smart-student-(admin-)?sections)(-|$)/.test(k));
+      keys.forEach(k => { const a = readJson(k); if (Array.isArray(a)) out.push(...a); });
+      if (out.length === 0) out.push(...readJson('smart-student-sections'));
+      return out;
+    })();
+
+    const courseByIdAny = (id?: string) => allCoursesAnyYear.find((c:any)=> String(c?.id)===String(id));
+    const sectionByIdAny = (id?: string) => allSectionsAnyYear.find((s:any)=> String(s?.id || s?.sectionId)===String(id));
+    const courseByIdYear = (id?: string) => coursesYear.find((c:any)=> String(c?.id)===String(id));
+    const sectionByIdYear = (id?: string) => sectionsYear.find((s:any)=> String(s?.id || s?.sectionId)===String(id));
+    const gradeNumOfCourse = (c:any): number | undefined => {
+      const name: string = c?.gradeName || c?.fullName || c?.displayName || c?.longName || c?.label || c?.name || '';
+      const m = name.match(/(\d{1,2})/); return m ? parseInt(m[1],10) : undefined;
+    };
+    const levelOfCourse = (c:any): 'basica'|'media'|undefined => {
+      const lv = (c?.level||'').toString().toLowerCase();
+      if (/basica|basico|basic/.test(lv)) return 'basica';
+      if (/media|medio|secundaria|secondary|high/.test(lv)) return 'media';
+      // Inferir por nombre
+      const name = (c?.gradeName || c?.name || '').toString().toLowerCase();
+      if (/basica|basico|basic/.test(name)) return 'basica';
+      if (/media|medio|secundaria|secondary|high/.test(name)) return 'media';
+      const n = gradeNumOfCourse(c);
+      if (typeof n === 'number') return n<=8 ? 'basica' : 'media';
+      return undefined;
+    };
+    const normalize = (s?: string) => (s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+    const normCourseKey = (c:any) => normalize(c?.gradeName || c?.shortName || c?.name || c?.label || '');
+    const sectionLetter = (s:any) => normalize((s?.shortName || s?.label || s?.name || '').replace(/.*\bsecci[óo]n\s*/i,''));
+    const csOf = (obj:any): { courseId?: string; sectionId?: string } => {
+      const cs = obj?.courseSectionId || obj?.course;
+      if (typeof cs === 'string' && cs.includes('-')) {
+        const parts = cs.split('-');
+        return { courseId: parts.slice(0,-1).join('-'), sectionId: parts.at(-1) };
+      }
+      return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
+    };
+
+    // Definir scopes en función de los filtros, igual espíritu que Comparación de Cursos
+    type Scope = { label: string; courseIds?: string[]; sectionIds?: string[] };
+    let scopes: Scope[] = [];
+    if (filters?.sectionId) {
+      // Determinar la sección seleccionada (cualquier año), su letra y el nombre del curso
+      const selSec = sectionByIdAny(filters.sectionId);
+      const selCourse = courseByIdAny(selSec?.courseId || selSec?.course?.id || selSec?.courseId);
+      const selCourseKey = normCourseKey(selCourse);
+      const selLetter = sectionLetter(selSec);
+      // Buscar la sección equivalente en el AÑO objetivo (misma letra dentro de curso equivalente)
+      const yearCourseIds = coursesYear.filter((c:any)=> normCourseKey(c)===selCourseKey).map((c:any)=> String(c.id));
+      const eqSections = sectionsYear.filter((s:any)=> yearCourseIds.includes(String(s?.courseId || s?.course?.id || s?.courseId)) && sectionLetter(s)===selLetter);
+      if (eqSections.length > 0) {
+        scopes = eqSections.map((s:any)=> ({ label: `${(selCourse?.gradeName||selCourse?.name||'Curso')} ${(sectionLetter(s)||'').toUpperCase()}`.trim(), sectionIds: [String(s?.id || s?.sectionId)] }));
+      } else {
+        // Fallback: si no hay mapeo, usar la sección original (puede no coincidir el ID con el año pero mantenemos etiqueta)
+        const secName = (selSec?.name || selSec?.label || '').replace(/.*\bSecci[óo]n\s*/i,'');
+        const courseName = selCourse?.gradeName || selCourse?.name || '';
+        scopes = [{ label: `${courseName} ${secName}`.trim(), sectionIds: [String(filters.sectionId)] }];
+      }
+    } else if (filters?.courseId) {
+      // CourseId puede pertenecer a otro año; mapear por nombre/clave al año objetivo
+      const selCourse = courseByIdAny(filters.courseId) || courseByIdYear(filters.courseId);
+      const selKey = normCourseKey(selCourse);
+      const yearCourseIds = coursesYear.filter((c:any)=> normCourseKey(c) === selKey).map((c:any)=> String(c.id));
+      const secsYear = sectionsYear.filter((s:any)=> yearCourseIds.includes(String(s?.courseId || s?.course?.id || s?.courseId)));
+      const courseName = (selCourse?.gradeName || selCourse?.name || '').trim();
+      scopes = secsYear.map((s:any)=> ({ label: `${courseName} ${(s?.name||s?.label||'').replace(/.*\bSecci[óo]n\s*/i,'')}`.trim(), sectionIds: [String(s?.id || s?.sectionId)] }));
+      if (scopes.length === 0) scopes = [{ label: `${courseName} A`, sectionIds: ['A'] }];
+    } else if (filters?.level) {
+      const range = filters.level === 'basica' ? Array.from({length:8},(_,i)=>i+1) : Array.from({length:4},(_,i)=>i+1);
+      scopes = range.map(n => {
+        const cids = coursesYear
+          .filter((c:any)=> levelOfCourse(c) === filters.level && gradeNumOfCourse(c) === n)
+          .map((c:any)=> String(c.id));
+        const label = filters.level === 'basica' ? ({1:'1ero',2:'2do',3:'3ro',4:'4to',5:'5to',6:'6to',7:'7mo',8:'8vo'} as Record<number,string>)[n] : ({1:'1ro',2:'2do',3:'3ro',4:'4to'} as Record<number,string>)[n];
+        return { label, courseIds: cids };
+      });
+    } else {
+      // Default: dos series por nivel
+      const basicaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'basica').map((c:any)=> String(c.id));
+      const mediaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'media').map((c:any)=> String(c.id));
+      scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
+    }
+
+    // Cargar asistencia del año seleccionado
+    let attendance: any[] = [];
+    try { attendance = LocalStorageManager.getAttendanceForYear(year) || []; } catch { attendance = []; }
+    if (!Array.isArray(attendance) || attendance.length === 0) {
+      try { attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`)||'[]'); } catch { attendance = []; }
+    }
+
+    // Helper para parsear fecha y obtener mes
+    const parseTs = (r:any): Date | null => {
+      const v = r.timestamp || r.date || r.when;
+      if (!v) return null;
+      if (typeof v === 'number') return new Date(v);
+      if (typeof v === 'string') {
+        if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('-').map(Number); return new Date(yyyy,(mm||1)-1,dd||1); }
+        if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('/').map(Number); return new Date(yyyy,(mm||1)-1,dd||1); }
+        if (/^\d{4}-\d{2}-\d{2}/.test(v)) return new Date(v);
+        const t = Date.parse(v); if (!isNaN(t)) return new Date(t);
+      }
+      return null;
+    };
+
+    // Agregadores por scope y mes
+    const monthCount = Math.max(0, actualVisibleEnd - visibleStart + 1);
+    const labels: string[] = [];
+    for (let m = visibleStart; m <= actualVisibleEnd; m++) labels.push((language === 'en' ? labelsEN : labelsES)[m]);
+    const agg = scopes.map(() => Array.from({length: monthCount}, () => ({present:0,total:0})));
+
+    const matchScope = (rec:any, scope: Scope): boolean => {
+      const { courseId, sectionId } = csOf(rec);
+      if (scope.sectionIds && scope.sectionIds.length) return scope.sectionIds.some(id => String(id)===String(sectionId));
+      if (scope.courseIds && scope.courseIds.length) return scope.courseIds.some(id => String(id)===String(courseId));
+      return false;
+    };
+
+    attendance.forEach(rec => {
+      const d = parseTs(rec); if (!d) return;
+      if (d.getFullYear() !== year) return; // seguridad
+      const m = d.getMonth();
+      if (m < visibleStart || m > actualVisibleEnd) return;
+      const idx = m - visibleStart; if (idx < 0 || idx >= monthCount) return;
+
+      // Determinar conteos de presentes/total del registro
+      let presentCount = 0; let totalCount = 0;
+      if (Array.isArray(rec.presentStudents)) {
+        presentCount = rec.presentCount || rec.presentStudents.length || 0;
+        totalCount = rec.totalCount || (Array.isArray(rec.students) ? rec.students.length : presentCount);
+      } else if (typeof rec.status === 'string') {
+        totalCount = 1; presentCount = (rec.status === 'present' || rec.present === true) ? 1 : 0;
+      } else if (typeof rec.present === 'boolean') {
+        totalCount = 1; presentCount = rec.present ? 1 : 0;
+      }
+      if (totalCount <= 0) return;
+
+      scopes.forEach((s, si) => {
+        if (!matchScope(rec, s)) return;
+        agg[si][idx].present += presentCount;
+        agg[si][idx].total += totalCount;
+      });
+    });
+
+    // Construir series finales
+    const seriesData = scopes.map((s, si) => ({
+      label: s.label,
+      color: palette[si % palette.length],
+      data: agg[si].map(x => x.total>0 ? Math.max(0, Math.min(100, +(x.present/x.total*100).toFixed(1))) : null)
+    }));
+
+    // Visibilidad efectiva: si el set actual está vacío o fuera de rango, mostrar todas
+    const effectiveVisible = (() => {
+      const requested = visibleSeries as Set<number>;
+      const valid = new Set([...Array(seriesData.length).keys()].filter(i => requested.has(i)));
+      // Si no hay selección o la selección es pequeña pero ahora hay muchas series, mostrar todas por defecto
+      if (valid.size === 0 || (seriesData.length > 2 && valid.size <= 2)) {
+        return new Set<number>([...Array(seriesData.length).keys()]);
+      }
+      return valid;
+    })();
+
+    const seriesToRender = seriesData.filter((_,i)=> effectiveVisible.has(i));
+
+    // Rango dinámico Y basado en series visibles
+    const visibleValues = seriesToRender.flatMap(s => s.data.filter(v => v!==null) as number[]);
+    const minValue = visibleValues.length ? Math.min(...visibleValues) : 0;
+    const maxValue = visibleValues.length ? Math.max(...visibleValues) : 100;
+    const pad = (maxValue - minValue) * 0.1;
+    const adjustedMin = Math.max(0, minValue - pad);
+    const adjustedMax = Math.min(100, maxValue + pad);
+
+    return (
+      <div className="space-y-5">
+        <div className="relative">
+          <div className="h-64 relative bg-gradient-to-br from-background to-muted/20 rounded-xl border border-border/30 p-4">
+            {seriesToRender.length > 0 ? (
+              (() => {
+                const MultiTrendChart = require('@/components/charts/MultiTrendChart').default as typeof import('@/components/charts/MultiTrendChart').default;
+                return (
+                  <MultiTrendChart
+                    series={seriesToRender}
+                    labels={labels}
+                    height={224}
+                    percentGrid
+                    yAxis
+                    highlightLastValue
+                  />
+                );
+              })()
+            ) : (
+              <div className="h-full flex items-center justify-center bg-gray-50 dark:bg-gray-800/50 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-600">
+                <div className="text-center">
+                  <svg className="w-12 h-12 mx-auto text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                  </svg>
+                  <p className="text-gray-500 dark:text-gray-400 text-sm">{t('noDataAvailable', 'Selecciona al menos una serie para mostrar datos')}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Etiquetas de meses alineadas con el gráfico */}
+        <div className="relative" style={{ height: '16px', paddingLeft: '30px', paddingRight: '8px' }}>
+          {labels.map((lab, idx) => {
+            const width = 100; const stepX = labels.length > 1 ? width / (labels.length - 1) : width / 2; const leftPercent = idx * stepX;
+            return (
+              <div key={lab+idx} className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2" style={{ left: `${leftPercent}%` }}>{lab}</div>
+            );
+          })}
+        </div>
+
+        {/* Leyenda dinámica (como comparación) */}
+        <div className="flex items-center justify-center gap-4 pt-2 border-t border-gray-200 dark:border-gray-700">
+          {seriesData.map((s, idx) => {
+            const isVisible = effectiveVisible.has(idx);
+            return (
+              <button
+                key={s.label+idx}
+                onClick={() => {
+                  const next = new Set(visibleSeries);
+                  if (next.has(idx)) next.delete(idx); else next.add(idx);
+                  setVisibleSeries(next);
+                }}
+                className={`
+                  flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-200 hover:scale-105 
+                  ${isVisible 
+                    ? 'bg-white dark:bg-gray-800 shadow-sm border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100' 
+                    : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
+                  }
+                `}
+              >
+                <div className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm" style={{ backgroundColor: isVisible ? s.color : '#d1d5db' }} />
+                <span>{s.label}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
-    </div>
-  );
+    );
+  }
+
+  // Para calificaciones (multi-serie como el comparador)
+  {
+    // Paleta y etiquetas
+    const palette = ['#60A5FA', '#F59E0B', '#10B981', '#F97316', '#8B5CF6', '#EC4899', '#14B8A6', '#F43F5E', '#A3E635', '#FDE047', '#6366F1', '#84CC16'];
+    const labels: string[] = [];
+    for (let m = visibleStart; m <= actualVisibleEnd; m++) labels.push((language === 'en' ? labelsEN : labelsES)[m]);
+
+    // Cargar metadatos de cursos/secciones del año objetivo y helpers de matching
+    const readJson = (k: string) => { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch { return []; } };
+    const coursesYear = [ ...readJson(`smart-student-admin-courses-${year}`), ...readJson(`smart-student-courses-${year}`) ];
+    const sectionsYear = [ ...readJson(`smart-student-admin-sections-${year}`), ...readJson(`smart-student-sections-${year}`) ];
+    const allCoursesAnyYear = (()=>{ const out:any[]=[]; Object.keys(localStorage).filter(k=>/^(smart-student-(admin-)?courses)(-|$)/.test(k)).forEach(k=>{ const a=readJson(k); if(Array.isArray(a)) out.push(...a);}); if(out.length===0) out.push(...readJson('smart-student-courses')); return out;})();
+    const allSectionsAnyYear = (()=>{ const out:any[]=[]; Object.keys(localStorage).filter(k=>/^(smart-student-(admin-)?sections)(-|$)/.test(k)).forEach(k=>{ const a=readJson(k); if(Array.isArray(a)) out.push(...a);}); if(out.length===0) out.push(...readJson('smart-student-sections')); return out;})();
+    const normalize = (s?: string) => (s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+    const normCourseKey = (c:any) => normalize(c?.gradeName || c?.shortName || c?.name || c?.label || '');
+    const sectionLetter = (s:any) => normalize((s?.shortName || s?.label || s?.name || '').replace(/.*\bsecci[óo]n\s*/i,''));
+    const gradeNumOfCourse = (c:any): number | undefined => { const name: string = c?.gradeName || c?.fullName || c?.displayName || c?.longName || c?.label || c?.name || ''; const m=name.match(/(\d{1,2})/); return m?parseInt(m[1],10):undefined; };
+    const levelOfCourse = (c:any): 'basica'|'media'|undefined => {
+      const lv=(c?.level||'').toString().toLowerCase(); if(/basica|basico|basic/.test(lv)) return 'basica'; if(/media|medio|secundaria|secondary|high/.test(lv)) return 'media'; const n=gradeNumOfCourse(c); if(typeof n==='number') return n<=8?'basica':'media'; return undefined;
+    };
+
+    // Scopes igual que el comparador
+    type Scope = { label: string; courseIds?: string[]; sectionIds?: string[] };
+    let scopes: Scope[] = [];
+    if (filters?.sectionId) {
+      const selSec = allSectionsAnyYear.find((s:any)=> String(s?.id||s?.sectionId)===String(filters.sectionId));
+      const selCourse = allCoursesAnyYear.find((c:any)=> String(c?.id)===String(selSec?.courseId || selSec?.course?.id || selSec?.courseId));
+      const yearCourseIds = coursesYear.filter((c:any)=> normCourseKey(c)===normCourseKey(selCourse)).map((c:any)=> String(c.id));
+      const selLetter = sectionLetter(selSec);
+      const eqSections = sectionsYear.filter((s:any)=> yearCourseIds.includes(String(s?.courseId || s?.course?.id || s?.courseId)) && sectionLetter(s)===selLetter);
+      scopes = (eqSections.length?eqSections:[selSec]).filter(Boolean).map((s:any)=> ({ label: `${(selCourse?.gradeName||selCourse?.name||'Curso')} ${(sectionLetter(s)||'').toUpperCase()}`.trim(), sectionIds: [String(s?.id || s?.sectionId)] }));
+    } else if (filters?.courseId) {
+      const selCourse = allCoursesAnyYear.find((c:any)=> String(c?.id)===String(filters.courseId)) || coursesYear.find((c:any)=> String(c?.id)===String(filters.courseId));
+      const yearCourseIds = coursesYear.filter((c:any)=> normCourseKey(c)===normCourseKey(selCourse)).map((c:any)=> String(c.id));
+      const secsYear = sectionsYear.filter((s:any)=> yearCourseIds.includes(String(s?.courseId || s?.course?.id || s?.courseId)));
+      const courseName = selCourse?.gradeName || selCourse?.name || '';
+      scopes = secsYear.map((s:any)=> ({ label: `${courseName} ${(s?.name||s?.label||'').replace(/.*\bSecci[óo]n\s*/i,'')}`.trim(), sectionIds: [String(s?.id || s?.sectionId)] }));
+      if (scopes.length === 0) scopes = [{ label: `${courseName} A`, sectionIds: ['A'] }];
+    } else if (filters?.level) {
+      const range = filters.level === 'basica' ? Array.from({length:8},(_,i)=>i+1) : Array.from({length:4},(_,i)=>i+1);
+      scopes = range.map(n => {
+        const cids = coursesYear.filter((c:any)=> levelOfCourse(c)===filters.level && gradeNumOfCourse(c)===n).map((c:any)=> String(c.id));
+        const label = filters.level === 'basica' ? ({1:'1ero',2:'2do',3:'3ro',4:'4to',5:'5to',6:'6to',7:'7mo',8:'8vo'} as Record<number,string>)[n] : ({1:'1ro',2:'2do',3:'3ro',4:'4to'} as Record<number,string>)[n];
+        return { label, courseIds: cids };
+      });
+    } else {
+      const basicaIds = coursesYear.filter((c:any)=> levelOfCourse(c)==='basica').map((c:any)=> String(c.id));
+      const mediaIds = coursesYear.filter((c:any)=> levelOfCourse(c)==='media').map((c:any)=> String(c.id));
+      scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
+    }
+
+    // Cargar calificaciones del año
+    let grades: any[] = [];
+    try { grades = LocalStorageManager.getTestGradesForYear?.(year) || []; } catch { grades = []; }
+    if (!Array.isArray(grades) || grades.length === 0) {
+      try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`)||'[]'); } catch { grades = []; }
+    }
+
+    // Agregación mensual por scope
+    const monthCount = Math.max(0, actualVisibleEnd - visibleStart + 1);
+    const agg = scopes.map(() => Array.from({length: monthCount}, () => [] as number[]));
+    grades.forEach(g => {
+      const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : (g.createdAt ? Date.parse(g.createdAt) : 0));
+      if (!ts || isNaN(ts)) return; const d = new Date(ts); if (d.getFullYear() !== year) return; const m = d.getMonth(); if (m < visibleStart || m > actualVisibleEnd) return; const idx = m - visibleStart;
+      const courseId = String(g.courseId || ''); const sectionId = String(g.sectionId || ''); const scoreRaw = typeof g.score === 'number' ? g.score : (typeof g.grade === 'number' ? toPercentFromConfigured(g.grade) : undefined);
+      if (typeof scoreRaw !== 'number' || !isFinite(scoreRaw)) return; const score = Math.max(0, Math.min(100, scoreRaw));
+      scopes.forEach((s, si) => {
+        if (s.sectionIds && s.sectionIds.length) { if (s.sectionIds.some(id => String(id)===sectionId)) agg[si][idx].push(score); return; }
+        if (s.courseIds && s.courseIds.length) { if (s.courseIds.some(id => String(id)===courseId)) agg[si][idx].push(score); return; }
+      });
+    });
+
+    const seriesData = scopes.map((s, si) => ({
+      label: s.label,
+      color: palette[si % palette.length],
+      data: agg[si].map(list => list.length ? +(list.reduce((a,b)=>a+b,0)/list.length).toFixed(1) : null)
+    }));
+
+    // Si el set de visibilidad está vacío o pequeño y hay muchas series, mostrar todas
+    const effectiveVisible = (() => { const req = visibleSeries as Set<number>; const valid = new Set([...Array(seriesData.length).keys()].filter(i=>req.has(i))); if (valid.size===0 || (seriesData.length>2 && valid.size<=2)) return new Set<number>([...Array(seriesData.length).keys()]); return valid; })();
+    const seriesToRender = seriesData.filter((_,i)=> effectiveVisible.has(i));
+
+    return (
+      <div className="space-y-5">
+        <div className="text-xs text-muted-foreground">{t('monthlyAveragesPercent','Promedios mensuales (0–100%)')}</div>
+        <div className="relative">
+          <div className="h-64 relative bg-gradient-to-br from-background to-muted/20 rounded-xl border border-border/30 p-4">
+            {(() => {
+              const MultiTrendChart = require('@/components/charts/MultiTrendChart').default as typeof import('@/components/charts/MultiTrendChart').default;
+              return (
+                <MultiTrendChart
+                  series={seriesToRender}
+                  labels={labels}
+                  height={224}
+                  percentGrid
+                  yAxis
+                  highlightLastValue
+                />
+              );
+            })()}
+          </div>
+        </div>
+        <div className="relative" style={{ height: '16px', paddingLeft: '30px', paddingRight: '8px' }}>
+          {labels.map((lab, idx) => { const width=100; const stepX = labels.length>1 ? width/(labels.length-1) : width/2; const leftPercent = idx*stepX; return (<div key={lab+idx} className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2" style={{ left: `${leftPercent}%` }}>{lab}</div>); })}
+        </div>
+        <div className="flex items-center justify-center gap-4 pt-2 border-t border-gray-200 dark:border-gray-700">
+          {seriesData.map((s, idx) => { const isVisible = effectiveVisible.has(idx); return (
+            <button key={s.label+idx} onClick={() => { const next = new Set(visibleSeries); if (next.has(idx)) next.delete(idx); else next.add(idx); setVisibleSeries(next); }}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-200 hover:scale-105 ${isVisible ? 'bg-white dark:bg-gray-800 shadow-sm border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'}`}>
+              <div className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm" style={{ backgroundColor: isVisible ? s.color : '#d1d5db' }} />
+              <span>{s.label}</span>
+            </button>
+          ); })}
+        </div>
+      </div>
+    );
+  }
 }
 
 // Componente: Gráfico de comparación de cursos en líneas
@@ -285,11 +821,15 @@ function CourseComparisonChart({
   filters,
   period,
   year,
+  comparisonType,
+  setComparisonType,
 }: { 
   data: Array<{ label: string; avgPct?: number; attendancePct?: number; avg20?: number }>; 
   filters: any,
   period: Period,
   year: number,
+  comparisonType: 'notas' | 'asistencia',
+  setComparisonType: (type: 'notas' | 'asistencia') => void,
 }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
@@ -297,12 +837,13 @@ function CourseComparisonChart({
     return v === key ? (fallback ?? key) : v;
   };
 
-  const [comparisonType, setComparisonType] = useState<'notas' | 'asistencia'>('notas');
   const [zoomY, setZoomY] = useState(true); // Activar zoom por defecto
   const [tooltip, setTooltip] = useState<{x: number, y: number, content: string} | null>(null);
   
-  // MEJORA 2: Estado para controlar visibilidad de series - inicializar con todas las series visibles
-  const [visibleSeries, setVisibleSeries] = useState<Set<number>>(new Set([0, 1, 2, 3, 4])); // Máximo 5 series típicamente
+  // MEJORA 2: Estado para controlar visibilidad de series - inicializar con series básicas
+  const [visibleSeries, setVisibleSeries] = useState<Set<number>>(new Set([0, 1])); // Básica y Media por defecto
+
+  // hasAnyVisibleData se calcula luego de dailySeries
 
   // Resumen de filtros para mostrar como subtítulo
   const titleFiltersSummary = useMemo(() => {
@@ -1604,12 +2145,68 @@ function CourseComparisonChart({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [comparisonType, JSON.stringify(filters), period, year, language]) as { series: Array<{ label: string; values: (number | null)[] }>; labels: string[] };
 
+  // Ajustar series visibles cuando cambien las series disponibles
+  useEffect(() => {
+    if (dailySeries && dailySeries.length > 0) {
+      const currentVisible = new Set(visibleSeries);
+      // Remover series que ya no existen
+      const validVisible = new Set<number>();
+      for (let i = 0; i < dailySeries.length; i++) {
+        if (currentVisible.has(i)) {
+          validVisible.add(i);
+        }
+      }
+      // Actualizar solo si hay cambios (sin forzar reactivación automática)
+      if (validVisible.size !== currentVisible.size || 
+          Array.from(validVisible).some(i => !currentVisible.has(i))) {
+        setVisibleSeries(validVisible);
+      }
+    }
+  }, [dailySeries]);
+
+  // Separar la lógica: datos disponibles vs series visibles
+  const hasDataAvailable = useMemo(() => {
+    if (!dailySeries || dailySeries.length === 0) return false;
+    for (let i = 0; i < dailySeries.length; i++) {
+      const serie = dailySeries[i];
+      if (serie && Array.isArray(serie.values)) {
+        const anyNumeric = serie.values.some(v => typeof v === 'number' && isFinite(v as number));
+        if (anyNumeric) return true;
+      }
+    }
+    return false;
+  }, [dailySeries]);
+
+  // Verificar si hay series válidas visibles (basado en series reales que existen)
+  const hasVisibleSeries = useMemo(() => {
+    if (!dailySeries || dailySeries.length === 0) return false;
+    // Solo contar series visibles que realmente existen en dailySeries
+    for (let i = 0; i < dailySeries.length; i++) {
+      if (visibleSeries.has(i)) return true;
+    }
+    return false;
+  }, [dailySeries, visibleSeries]);
+
+  const hasAnyVisibleData = useMemo(() => {
+    if (!dailySeries || dailySeries.length === 0) return false;
+    if (visibleSeries.size === 0) return false;
+    for (let i = 0; i < dailySeries.length; i++) {
+      if (!visibleSeries.has(i)) continue;
+      const serie = dailySeries[i];
+      if (serie && Array.isArray(serie.values)) {
+        const anyNumeric = serie.values.some(v => typeof v === 'number' && isFinite(v as number));
+        if (anyNumeric) return true;
+      }
+    }
+    return false;
+  }, [dailySeries, visibleSeries]);
+
   const maxValue = 100; // Escala en %
   const colors = ['#60A5FA', '#F59E0B', '#10B981', '#F97316', '#8B5CF6', '#EC4899'];
 
   // Cálculo de dominio Y dinámico para zoom
   const yDomain = useMemo(() => {
-    if (!zoomY) return { min: 0, max: 100 };
+    if (!(zoomY ?? true)) return { min: 0, max: 100 };
     
     // MEJORA 2: Solo considerar series visibles para el zoom
     const visibleSeriesData = (dailySeries || [])
@@ -1650,7 +2247,7 @@ function CourseComparisonChart({
     }
     
     // DEBUG: Log del zoom para verificar
-    if (typeof window !== 'undefined' && zoomY) {
+    if (typeof window !== 'undefined' && (zoomY ?? true)) {
       console.log('🔍 Zoom domain:', { 
         visibleSeriesCount: visibleSeriesData.length,
         originalMin: Math.min(...visibleSeriesData), 
@@ -1675,7 +2272,7 @@ function CourseComparisonChart({
 
   // Ticks y líneas de referencia
   const gridLines = useMemo(() => {
-    const ticks = zoomY ? [0, 1, 2, 3, 4].map(i => yDomain.min + (i * (yDomain.max - yDomain.min)) / 4) : [0, 25, 50, 75, 100];
+    const ticks = (zoomY ?? true) ? [0, 1, 2, 3, 4].map(i => yDomain.min + (i * (yDomain.max - yDomain.min)) / 4) : [0, 25, 50, 75, 100];
     return ticks.map(v => ({
       value: v,
       bottomPct: ((v - yDomain.min) / Math.max(1, (yDomain.max - yDomain.min))) * 100,
@@ -1684,8 +2281,8 @@ function CourseComparisonChart({
   }, [zoomY, yDomain.min, yDomain.max]);
 
   return (
-    <Card className="relative overflow-hidden">
-      <CardHeader className="pb-3">
+    <Card className="relative overflow-hidden w-full">
+      <CardHeader className="pt-6">
         <div className="flex items-start justify-between gap-3">
           <div className="flex-1 min-w-0">
             <CardTitle className="text-lg font-semibold text-foreground">
@@ -1811,7 +2408,6 @@ function CourseComparisonChart({
           </div>
         </div>
       </CardHeader>
-      
       <CardContent className="pt-0">
         {dailySeries && dailySeries.length > 0 ? (
           <div className="space-y-4">
@@ -1837,6 +2433,13 @@ function CourseComparisonChart({
                       <stop offset="0%" style={{ stopColor: colors[0], stopOpacity: 0.1 }} />
                       <stop offset="100%" style={{ stopColor: colors[0], stopOpacity: 0.05 }} />
                     </linearGradient>
+                    {/* Gradientes individuales para cada serie */}
+                    {dailySeries.map((serie, sIdx) => (
+                      <linearGradient key={sIdx} id={`serieGradient${sIdx}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" style={{ stopColor: colors[sIdx % colors.length], stopOpacity: 0.25 }} />
+                        <stop offset="100%" style={{ stopColor: colors[sIdx % colors.length], stopOpacity: 0.02 }} />
+                      </linearGradient>
+                    ))}
                     {/* Filtros para sombras */}
                     <filter id="dropShadow" x="-50%" y="-50%" width="200%" height="200%">
                       <feDropShadow dx="0" dy="1" stdDeviation="1" floodOpacity="0.3"/>
@@ -1844,31 +2447,74 @@ function CourseComparisonChart({
                   </defs>
                 )}
                 
-                {/* Renderizar solo series visibles - MEJORA 2: Control de visibilidad */}
+                {/* Renderizar solo series visibles - Grid común para alineación perfecta */}
                 {dailySeries.map((serie, sIdx) => {
-                  // Filtrar valores null/undefined para omitir días sin datos
-                  const filteredValues = serie.values.map((val, idx) => ({ val, idx })).filter(item => item.val != null) as Array<{ val: number; idx: number }>;
+                  if (!visibleSeries.has(sIdx)) return null;
                   
-                  if (!visibleSeries.has(sIdx) || filteredValues.length === 0) return null;
+                  // Encontrar el rango común de todas las series para alineación
+                  const maxLength = Math.max(...dailySeries.map(s => s.values.length));
                   
-                  const pathD = filteredValues.map((item, arrIdx) => {
-                    const x = (item.idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
-                    const y = yScale(item.val);
-                    return `${arrIdx === 0 ? 'M' : 'L'} ${x} ${y}`;
-                  }).join(' ');
+                  // Crear puntos usando el grid común - incluir todos los índices, renderizar solo valores válidos
+                  const pathSegments: string[] = [];
+                  let currentPath = '';
+                  let isDrawing = false;
                   
+                  for (let i = 0; i < maxLength; i++) {
+                    const val = serie.values[i];
+                    const x = (i / Math.max(1, maxLength - 1)) * 395 + 2.5;
+                    
+                    if (typeof val === 'number' && isFinite(val)) {
+                      const y = yScale(val);
+                      if (!isDrawing) {
+                        // Empezar nueva línea
+                        currentPath = `M ${x} ${y}`;
+                        isDrawing = true;
+                      } else {
+                        // Continuar línea
+                        currentPath += ` L ${x} ${y}`;
+                      }
+                    } else {
+                      // Valor null/undefined - terminar línea actual si existe
+                      if (isDrawing && currentPath) {
+                        pathSegments.push(currentPath);
+                        currentPath = '';
+                        isDrawing = false;
+                      }
+                    }
+                  }
+                  
+                  // Añadir último segmento si existe
+                  if (isDrawing && currentPath) {
+                    pathSegments.push(currentPath);
+                  }
+                  
+                  if (pathSegments.length === 0) return null;
+                  
+                  const pathD = pathSegments.join(' ');
                   const color = colors[sIdx % colors.length];
                   
                   return (
                     <g key={sIdx}>
-                      {/* Área de relleno sutil solo para la primera serie visible */}
-                      {sIdx === 0 && (
-                        <path 
-                          d={pathD + ` L ${(serie.values.length - 1) * 360 / Math.max(1, serie.values.length - 1) + 20} 180 L 20 180 Z`} 
-                          fill="url(#areaGradient)" 
-                          stroke="none"
-                        />
-                      )}
+                      {/* Área de relleno con gradiente - Solo si hay una línea continua */}
+                      {visibleSeries.has(sIdx) && pathSegments.length === 1 && (() => {
+                        // Solo crear área si es una línea continua (un solo segmento)
+                        const firstValidIdx = serie.values.findIndex(v => typeof v === 'number' && isFinite(v));
+                        const lastValidIdx = serie.values.map((v, i) => ({ v, i })).reverse().find(item => typeof item.v === 'number' && isFinite(item.v))?.i ?? -1;
+                        
+                        if (firstValidIdx !== -1 && lastValidIdx !== -1) {
+                          const firstX = (firstValidIdx / Math.max(1, maxLength - 1)) * 395 + 2.5;
+                          const lastX = (lastValidIdx / Math.max(1, maxLength - 1)) * 395 + 2.5;
+                          const areaPathD = pathD + ` L ${lastX} 180 L ${firstX} 180 Z`;
+                          return (
+                            <path 
+                              d={areaPathD} 
+                              fill={`url(#serieGradient${sIdx})`} 
+                              stroke="none"
+                            />
+                          );
+                        }
+                        return null;
+                      })()}
                       
                       {/* Línea principal con sombra - Solo líneas, sin puntos */}
                       <path 
@@ -1882,12 +2528,14 @@ function CourseComparisonChart({
                         className="transition-all duration-300 hover:stroke-width-4"
                       />
                       
-                      {/* Puntos invisibles para hover y tooltips - Solo para valores no nulos */}
-                      {filteredValues.map((item, arrIdx) => {
-                        const x = (item.idx / Math.max(1, serie.values.length - 1)) * 360 + 20;
-                        const y = yScale(item.val);
+                      {/* Puntos invisibles para hover y tooltips - Usando grid común */}
+                      {serie.values.map((val, i) => {
+                        if (typeof val !== 'number' || !isFinite(val)) return null;
+                        
+                        const x = (i / Math.max(1, maxLength - 1)) * 395 + 2.5;
+                        const y = yScale(val);
                         return (
-                          <g key={`hover-${item.idx}`}>
+                          <g key={`hover-${i}`}>
                             {/* Área de hover invisible más grande */}
                             <circle 
                               cx={x} 
@@ -1901,7 +2549,7 @@ function CourseComparisonChart({
                                 setTooltip({
                                   x: rect.left + rect.width / 2,
                                   y: rect.top - 10,
-                                  content: `${serie.label} • ${dailyLabels[item.idx]}: ${Math.round(item.val)}%`
+                                  content: `${serie.label} • ${dailyLabels[i]}: ${Math.round(val)}%`
                                 });
                               }}
                               onMouseLeave={() => setTooltip(null)}
@@ -1912,7 +2560,187 @@ function CourseComparisonChart({
                     </g>
                   );
                 })}
+
+                {/* Resaltado del último punto de cada serie - Similar al gráfico de asistencia */}
+                {(() => {
+                  // Obtener todos los últimos puntos válidos de series visibles
+                  const lastPointsData: Array<{
+                    serieIdx: number;
+                    value: number;
+                    x: number;
+                    y: number;
+                    color: string;
+                    label: string;
+                  }> = [];
+
+                  dailySeries.forEach((serie, sIdx) => {
+                    if (!visibleSeries.has(sIdx)) return;
+                    
+                    // Encontrar el último índice con valor válido usando el grid común
+                    const maxLength = Math.max(...dailySeries.map(s => s.values.length));
+                    let lastValidIdx = -1;
+                    let lastValidValue = 0;
+                    
+                    for (let i = serie.values.length - 1; i >= 0; i--) {
+                      const val = serie.values[i];
+                      if (typeof val === 'number' && isFinite(val)) {
+                        lastValidIdx = i;
+                        lastValidValue = val;
+                        break;
+                      }
+                    }
+                    
+                    if (lastValidIdx === -1) return;
+                    
+                    // Calcular coordenadas usando el grid común
+                    const x = (lastValidIdx / Math.max(1, maxLength - 1)) * 395 + 2.5;
+                    const y = yScale(lastValidValue);
+                    const color = colors[sIdx % colors.length];
+                    
+                    lastPointsData.push({
+                      serieIdx: sIdx,
+                      value: lastValidValue,
+                      x: x,
+                      y: y,
+                      color: color,
+                      label: serie.label
+                    });
+                  });
+
+                  // Si hay más de una serie visible, mostrar solo el mayor y menor
+                  let pointsToHighlight = lastPointsData;
+                  if (lastPointsData.length > 1) {
+                    const maxPoint = lastPointsData.reduce((max, current) => 
+                      current.value > max.value ? current : max
+                    );
+                    const minPoint = lastPointsData.reduce((min, current) => 
+                      current.value < min.value ? current : min
+                    );
+                    
+                    // Si el max y min son diferentes, mostrar ambos
+                    if (maxPoint.serieIdx !== minPoint.serieIdx) {
+                      pointsToHighlight = [maxPoint, minPoint];
+                    } else {
+                      // Si hay solo un valor único, mostrar solo ese
+                      pointsToHighlight = [maxPoint];
+                    }
+                  }
+
+                  return pointsToHighlight.map((point, idx) => {
+                    const label = `${Math.round(point.value)}%`;
+                    const approxWidth = label.length * 6 + 12; // crude text width estimation
+                    
+                    // Lógica para evitar sobreposición cuando hay múltiples puntos
+                    let boxY = point.y - 28; // posición por defecto arriba del punto
+                    let needsConnector = false;
+                    
+                    if (pointsToHighlight.length === 2) {
+                      // Si hay exactamente 2 puntos (max y min), verificar distancia
+                      const otherPoint = pointsToHighlight[1 - idx];
+                      const verticalDistance = Math.abs(point.y - otherPoint.y);
+                      
+                      // Si están muy cerca (menos de 55px de diferencia)
+                      if (verticalDistance < 55) {
+                        // El punto con mayor valor va arriba, el menor va abajo
+                        if (point.value > otherPoint.value) {
+                          boxY = point.y - 35; // Más arriba para el mayor
+                        } else {
+                          boxY = point.y + 15; // Abajo del punto para el menor
+                          needsConnector = true; // Agregar línea conectora cuando está abajo
+                        }
+                      }
+                    }
+                    
+                    // Verificar límites del área del gráfico para evitar cortes
+                    const minY = 10; // Margen superior mínimo
+                    const maxY = 180 - 18; // Altura del SVG menos altura del recuadro
+                    
+                    // Ajustar si se sale por arriba
+                    if (boxY < minY) {
+                      boxY = point.y + 8; // Mover abajo del punto
+                      needsConnector = true;
+                    }
+                    
+                    // Ajustar si se sale por abajo
+                    if (boxY > maxY) {
+                      boxY = point.y - 28; // Mover arriba del punto
+                      needsConnector = false;
+                    }
+                    
+                    // Position box so it doesn't overflow right edge
+                    const boxX = Math.min(point.x - approxWidth/2, 397.5 - approxWidth);
+                    
+                    return (
+                      <g key={`last-point-${point.serieIdx}`}>
+                        {/* Círculo resaltado para el último punto */}
+                        <circle 
+                          cx={point.x} 
+                          cy={point.y} 
+                          r="4" 
+                          fill="#fff" 
+                          stroke={point.color} 
+                          strokeWidth="2"
+                          className="drop-shadow-sm"
+                        />
+                        {/* Línea conectora cuando el label está separado */}
+                        {needsConnector && (
+                          <line
+                            x1={point.x}
+                            y1={point.y + 4}
+                            x2={boxX + approxWidth / 2}
+                            y2={boxY}
+                            stroke={point.color}
+                            strokeWidth="1"
+                            strokeOpacity="0.6"
+                            strokeDasharray="2,2"
+                          />
+                        )}
+                        {/* Recuadro con valor */}
+                        <g>
+                          <rect 
+                            x={boxX} 
+                            y={boxY} 
+                            width={approxWidth} 
+                            height={18} 
+                            rx={4} 
+                            fill="var(--background)" 
+                            fillOpacity={0.9} 
+                            stroke={point.color} 
+                            strokeOpacity={0.6}
+                            className="drop-shadow-sm"
+                          />
+                          <text 
+                            x={boxX + approxWidth / 2} 
+                            y={boxY + 12} 
+                            fontSize={11} 
+                            textAnchor="middle" 
+                            fontWeight={600} 
+                            fill={point.color}
+                          >
+                            {label}
+                          </text>
+                        </g>
+                      </g>
+                    );
+                  });
+                })()}
               </svg>
+
+              {/* Mensaje cuando no hay series visibles (filtros desactivados) */}
+              {!hasVisibleSeries && (
+                <div className="absolute inset-4 flex items-center justify-center bg-gray-50 dark:bg-gray-800/50 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-600 z-20">
+                  <div className="text-center">
+                    <svg className="w-12 h-12 mx-auto text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                    </svg>
+                    <p className="text-gray-500 dark:text-gray-400 text-sm">
+                      {t('noDataAvailable', 'Selecciona al menos una serie para mostrar datos')}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Nota: Cuando hay series visibles pero sin datos, solo se muestra la estructura visual sin líneas (como en Asistencia - Periodo) */}
 
               {/* Etiquetas del eje Y mejoradas */}
               <div className="absolute left-1 top-4 bottom-4 w-10 text-xs text-muted-foreground select-none font-medium">
@@ -1922,32 +2750,28 @@ function CourseComparisonChart({
                   </div>
                 ))}
               </div>
-              
-              {/* Etiquetas del eje X mejoradas */}
-              <div className="absolute bottom-1 left-14 right-4 flex justify-between text-xs text-muted-foreground font-medium">
-                {(() => {
-                  const n = dailyLabels.length;
-                  if (n === 0) return null;
-                  const tickIdx = [0, Math.floor(n*0.25), Math.floor(n*0.5), Math.floor(n*0.75), n-1];
-                  const seen = new Set<number>();
-                  return tickIdx.map(i => { 
-                    const idx = Math.max(0, Math.min(n-1, i)); 
-                    if (seen.has(idx)) return <span key={`s${i}`}></span>; 
-                    seen.add(idx); 
-                    return <span key={idx} className="px-1">{dailyLabels[idx]}</span>; 
-                  });
-                })()}
-              </div>
             </div>
             
-            {/* Leyenda mejorada - MEJORA 2: Leyendas interactivas */}
-            {dailySeries.length > 0 && (
-              <div className={`flex gap-3 justify-center p-3 bg-muted/30 rounded-lg border border-border/20 ${
-                dailySeries.length > 6 
-                  ? 'flex-wrap max-h-20 overflow-y-auto' // Layout compacto para muchos elementos
-                  : 'flex-wrap' // Layout normal para pocos elementos
-              }`}>
-                {dailySeries.map((s, idx) => {
+            {/* Etiquetas del eje X - igual que el grid del gráfico de período */}
+            <div className="flex justify-between text-[10px] text-muted-foreground select-none px-4">
+              {(() => {
+                const n = dailyLabels.length;
+                if (n === 0) return null;
+                const tickIdx = [0, Math.floor(n*0.25), Math.floor(n*0.5), Math.floor(n*0.75), n-1];
+                const seen = new Set<number>();
+                return tickIdx.map(i => { 
+                  const idx = Math.max(0, Math.min(n-1, i)); 
+                  if (seen.has(idx)) return <span key={`s${i}`}></span>; 
+                  seen.add(idx); 
+                  return <span key={idx} className="text-center">{dailyLabels[idx]}</span>; 
+                });
+              })()}
+            </div>
+            
+            {/* Leyenda mejorada en la parte inferior - igual que el gráfico de período */}
+            <div className="flex items-center justify-center gap-4 pt-2 border-t border-gray-200 dark:border-gray-700">
+              {dailySeries && dailySeries.length > 0 ? (
+                dailySeries.map((s, idx) => {
                   const isVisible = visibleSeries.has(idx);
                   return (
                     <button
@@ -1962,44 +2786,53 @@ function CourseComparisonChart({
                         }
                         setVisibleSeries(newVisible);
                       }}
-                      className={`flex items-center gap-2 rounded-full border transition-all duration-200 hover:scale-105 ${
-                        dailySeries.length > 6
-                          ? 'px-2 py-1 text-xs' // Más compacto para muchos elementos
-                          : 'px-3 py-1 text-sm' // Tamaño normal para pocos elementos
-                      } ${
-                        isVisible 
-                          ? 'bg-background/80 border-border/50 shadow-sm' 
-                          : 'bg-muted/40 border-border/20 opacity-50'
-                      }`}
+                      className={`
+                        flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-200 hover:scale-105 
+                        ${isVisible 
+                          ? 'bg-white dark:bg-gray-800 shadow-sm border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100' 
+                          : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'
+                        }
+                      `}
                       title={isVisible ? `Ocultar ${s.label}` : `Mostrar ${s.label}`}
                     >
                       <div 
-                        className={`rounded-full transition-all duration-200 ${
-                          dailySeries.length > 6 ? 'w-2.5 h-2.5' : 'w-3 h-3'
-                        } ${isVisible ? 'shadow-sm' : 'opacity-60'}`}
-                        style={{ backgroundColor: isVisible ? colors[idx % colors.length] : '#94a3b8' }} 
+                        className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm"
+                        style={{ backgroundColor: isVisible ? colors[idx % colors.length] : '#d1d5db' }} 
                       />
-                      <span className={`font-medium transition-all duration-200 ${
-                        dailySeries.length > 6 ? 'text-xs' : 'text-sm'
-                      } ${
-                        isVisible ? 'text-foreground/90' : 'text-muted-foreground/60'
-                      }`}>{s.label}</span>
+                      <span>{s.label}</span>
                     </button>
                   );
-                })}
-              </div>
-            )}
+                })
+              ) : (
+                // Botones placeholder para mantener la altura cuando no hay datos
+                [
+                  { label: 'Básica', color: colors[0], index: 0 },
+                  { label: 'Media', color: colors[1], index: 1 }
+                ].map(({ label, color, index }) => (
+                  <button
+                    key={index}
+                    disabled
+                    className="flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium opacity-50 cursor-not-allowed bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
+                  >
+                    <div 
+                      className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm bg-gray-300"
+                    />
+                    <span>{label}</span>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
         ) : (
-          <div className="h-64 flex flex-col items-center justify-center text-center space-y-3 bg-muted/20 rounded-xl border-2 border-dashed border-border/30">
-            <div className="w-16 h-16 rounded-full bg-muted/50 flex items-center justify-center">
-              <BarChart3 className="w-8 h-8 text-muted-foreground/60" />
-            </div>
-            <div>
-              <p className="text-sm font-medium text-muted-foreground mb-1">
-                {t('noData', 'Sin datos disponibles')}
+          <div className="h-64 flex items-center justify-center bg-gray-50 dark:bg-gray-800/50 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-600">
+            <div className="text-center">
+              <svg className="w-12 h-12 mx-auto text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+              </svg>
+              <p className="text-gray-500 dark:text-gray-400 text-sm mb-1 font-medium">
+                {t('noDataAvailable', 'Sin datos disponibles')}
               </p>
-              <p className="text-xs text-muted-foreground/70">
+              <p className="text-gray-400 dark:text-gray-500 text-xs">
                 Ajusta los filtros para ver información de {comparisonType === 'notas' ? 'calificaciones' : 'asistencia'}
               </p>
             </div>
@@ -2037,7 +2870,8 @@ function ResponsiveTrendChart({
   yAxis, 
   highlightLastValue, 
   yDomain, 
-  yTicks 
+  yTicks,
+  forceAlignment 
 }: {
   data: Array<number | null | undefined>;
   labels?: string[];
@@ -2048,6 +2882,7 @@ function ResponsiveTrendChart({
   highlightLastValue?: boolean;
   yDomain?: { min: number; max: number };
   yTicks?: number[];
+  forceAlignment?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(200);
@@ -2084,6 +2919,7 @@ function ResponsiveTrendChart({
         highlightLastValue={highlightLastValue}
         yDomain={yDomain}
         yTicks={yTicks}
+        forceAlignment={forceAlignment}
       />
     </div>
   );
@@ -3090,6 +3926,7 @@ function AttendanceTrendCard({
                 highlightLastValue
                 yDomain={zoomY ? yDomain : undefined}
                 yTicks={zoomY ? yTicks : undefined}
+                forceAlignment={true}
               />
             </div>
             {/* Toggle Presentes/Ausentes */}
@@ -3121,8 +3958,16 @@ function AttendanceTrendCard({
             )}
           </div>
         ) : (
-          <div className="flex-1 flex items-center justify-center">
-            <p className="text-sm text-muted-foreground">{t('noData','Sin datos')}</p>
+          <div className="flex-1 flex flex-col items-center justify-center py-12 text-center">
+            <div className="w-20 h-20 rounded-full bg-muted/30 flex items-center justify-center mb-6">
+              <Activity className="w-10 h-10 text-muted-foreground/50" />
+            </div>
+            <p className="text-sm text-muted-foreground font-medium mb-2">
+              {t('noAttendanceData', 'Sin datos de asistencia')}
+            </p>
+            <p className="text-xs text-muted-foreground/70 max-w-[320px]">
+              {t('noAttendanceDescription', 'Registra la asistencia de estudiantes para visualizar tendencias y patrones de participación')}
+            </p>
           </div>
         )}
       </CardContent>
@@ -4334,6 +5179,16 @@ export default function TeacherStatisticsPage() {
   // Estados para controlar visibilidad de gráficos
   const [showAttendanceChart, setShowAttendanceChart] = useState<boolean>(true);
   const [showComparisonChart, setShowComparisonChart] = useState<boolean>(true);
+  const [showPeriodChart, setShowPeriodChart] = useState<boolean>(true);
+  
+  // Estado para el tipo de comparación (notas o asistencia)
+  const [comparisonType, setComparisonType] = useState<'notas' | 'asistencia'>('asistencia');
+  
+  // Estado para el año del gráfico de período
+  const [periodYear, setPeriodYear] = useState<number>(new Date().getFullYear() - 1);
+  
+  // Estado para el zoom del gráfico de período
+  const [periodZoomY, setPeriodZoomY] = useState<boolean>(true);
   
   // Estado para sincronización de insights IA
   const [insightsSync, setInsightsSync] = useState<boolean>(false); // Iniciar como false para indicar que no hay insights
@@ -4349,9 +5204,9 @@ export default function TeacherStatisticsPage() {
   
   // Año seleccionado (paridad con otras pestañas admin)
   const [selectedYear, setSelectedYear] = useState<number>(() => {
-    if (typeof window === 'undefined') return new Date().getFullYear();
+    if (typeof window === 'undefined') return new Date().getFullYear() - 1;
     const saved = Number(localStorage.getItem('admin-selected-year') || '');
-    return Number.isFinite(saved) && saved > 0 ? saved : new Date().getFullYear();
+    return Number.isFinite(saved) && saved > 0 ? saved : new Date().getFullYear() - 1;
   });
   const currentYear = new Date().getFullYear();
   const isPastYear = selectedYear < currentYear;
@@ -4882,78 +5737,154 @@ export default function TeacherStatisticsPage() {
       'asistencia del \d+\.?\d*%',
       'asistencia baja del \d+\.?\d*%',
       'asistencia ejemplar del \d+\.?\d*%',
-      'asistencia crítica del \d+\.?\d*%'
+      'asistencia crítica del \d+\.?\d*%',
+      // Términos educativos específicos
+      '\d+(ro|do|to|er) Básico [A-Z]',
+      '\d+(ro|do|to|er) Medio [A-Z]',
+      '\d+(ro|do|to|er) Básico',
+      '\d+(ro|do|to|er) Medio',
+      '1er Semestre',
+      '2do Semestre',
+      'Primer [Ss]emestre',
+      'Segundo [Ss]emestre',
+      'Básica',
+      'Media',
+      'sección [A-Z]',
+      'secciones [A-Z] y [A-Z]',
+      'entre las secciones [A-Z]',
+      'curso \d+(ro|do|to|er)',
+      'en el \d+(ro|do|to|er) Básico',
+      'en el \d+(ro|do|to|er) Medio',
+      'del \d+(ro|do|to|er) Básico',
+      'del \d+(ro|do|to|er) Medio'
     ];
 
     // Palabras clave a resaltar
     const keywords = [
       'promedio', 'rendimiento', 'asistencia', 'reprobación', 'aprobación', 
       'crítico', 'urgente', 'destacados', 'bajo', 'alto', 'excelente',
-      'deficiente', 'preocupante', 'satisfactorio', 'sobresaliente'
+      'deficiente', 'preocupante', 'satisfactorio', 'sobresaliente',
+      // Términos educativos adicionales
+      'semestre', 'básica', 'media', 'curso', 'sección', 'nivel',
+      'estudiantes', 'calificaciones', 'tareas', 'evaluaciones'
     ];
 
-    // Primero, resaltar frases clave (bloque completo, sin doble color)
-    let result: Array<JSX.Element|string> = [];
+    // Primero, resaltar TODAS las frases clave (bloque completo, sin doble color)
     let text = cleanText;
-    let phraseFound = false;
-    phrases.forEach((phrase, i) => {
-      const regex = new RegExp(phrase, 'i');
-      const match = text.match(regex);
-      if (match) {
-        phraseFound = true;
-        const [before, phraseText, after] = [
-          text.slice(0, match.index),
-          match[0],
-          text.slice((match.index || 0) + match[0].length)
-        ];
-        if (before) result.push(before);
-        // Bloque completo resaltado en naranja
-        result.push(<span key={i} className="font-semibold text-orange-600 dark:text-orange-400">{phraseText}</span>);
-        if (after) result.push(after);
-        text = '';
+    
+    // Crear un regex combinado de todas las frases educativas
+    const educationalPhrases = [
+      '\d+(ro|do|to|er) Básico [A-Z]',
+      '\d+(ro|do|to|er) Medio [A-Z]',
+      '\d+(ro|do|to|er) Básico',
+      '\d+(ro|do|to|er) Medio',
+      '1er Semestre',
+      '2do Semestre',
+      'Primer [Ss]emestre',
+      'Segundo [Ss]emestre',
+      'Básica',
+      'Media',
+      'sección [A-Z]',
+      'secciones [A-Z] y [A-Z]',
+      'entre las secciones [A-Z]',
+      'curso \d+(ro|do|to|er)',
+      'en el \d+(ro|do|to|er) Básico',
+      'en el \d+(ro|do|to|er) Medio',
+      'del \d+(ro|do|to|er) Básico',
+      'del \d+(ro|do|to|er) Medio'
+    ];
+    
+    // Aplicar resaltado a frases educativas
+    educationalPhrases.forEach((phrase, i) => {
+      const regex = new RegExp(phrase, 'gi');
+      text = text.replace(regex, (match) => `<EDUCATIONAL_${i}>${match}</EDUCATIONAL_${i}>`);
+    });
+    
+    // Aplicar resaltado a otras frases de rendimiento
+    const performancePhrases = [
+      'bajo promedio general de \d+\.?\d*%',
+      'alto rendimiento general de \d+\.?\d*%',
+      'asistencia promedio relativamente alta \(\d+\.?\d*%\)',
+      'asistencia promedio de \d+\.?\d*%',
+      'promedio general de \d+\.?\d*%',
+      'rendimiento académico de \d+\.?\d*%',
+      'aprobación del \d+\.?\d*%',
+      'reprobación del \d+\.?\d*%',
+      'asistencia del \d+\.?\d*%',
+      'asistencia baja del \d+\.?\d*%',
+      'asistencia ejemplar del \d+\.?\d*%',
+      'asistencia crítica del \d+\.?\d*%'
+    ];
+    
+    performancePhrases.forEach((phrase, i) => {
+      const regex = new RegExp(phrase, 'gi');
+      text = text.replace(regex, (match) => `<PERFORMANCE_${i}>${match}</PERFORMANCE_${i}>`);
+    });
+    
+    // Convertir marcadores a JSX
+    const result: Array<JSX.Element|string> = [];
+    const parts = text.split(/(<(?:EDUCATIONAL|PERFORMANCE)_\d+>.*?<\/(?:EDUCATIONAL|PERFORMANCE)_\d+>)/);
+    
+    parts.forEach((part, idx) => {
+      if (part.match(/^<(EDUCATIONAL|PERFORMANCE)_(\d+)>(.*?)<\/\1_\2>$/)) {
+        const content = part.replace(/^<(?:EDUCATIONAL|PERFORMANCE)_\d+>(.*?)<\/(?:EDUCATIONAL|PERFORMANCE)_\d+>$/, '$1');
+        result.push(<span key={`phrase-${idx}`} className="font-semibold text-orange-600 dark:text-orange-400">{content}</span>);
+      } else if (part.trim()) {
+        // Procesar números y palabras clave en el texto restante
+        result.push(...processNumbersAndKeywords(part, idx));
       }
     });
-    if (!phraseFound) result = [text];
-
-    // Para el resto, tokenizar y resaltar números y palabras clave
-    result = result.flatMap((fragment, idx) => {
-      if (typeof fragment !== 'string') return [fragment];
-      // Regex para números decimales y porcentajes (con punto o coma)
-      const regex = /(\d+[\.,]\d+%?|\d+%|\d+)/g;
-      const parts = [];
-      let lastIndex = 0;
-      let match;
-      while ((match = regex.exec(fragment)) !== null) {
-        // Texto antes del número
-        if (match.index > lastIndex) {
-          parts.push(fragment.slice(lastIndex, match.index));
-        }
-        const value = match[0];
-        if (/\d+[\.,]\d+%|\d+%/.test(value)) {
-          // Números decimales y porcentajes
-          parts.push(<span key={"pct"+idx+match.index} className="font-semibold text-blue-600 dark:text-blue-400">{value}</span>);
-        } else if (/^\d+$/.test(value)) {
-          // Números enteros
-          parts.push(<span key={"num"+idx+match.index} className="font-medium text-green-600 dark:text-green-400">{value}</span>);
-        } else {
-          parts.push(value);
-        }
-        lastIndex = regex.lastIndex;
-      }
-      // Resto del texto
-      if (lastIndex < fragment.length) {
-        parts.push(fragment.slice(lastIndex));
-      }
-      // Palabras clave
-      return parts.map((part: any, tidx: number) => {
-        if (typeof part === 'string' && keywords.some(k => new RegExp(`^${k}$`, 'i').test(part.trim()))) {
-          return <span key={"kw"+idx+tidx} className="font-medium text-orange-600 dark:text-orange-400">{part}</span>;
-        }
-        return part;
-      });
-    });
-
+    
     return <span>{result}</span>;
+  };
+  
+  // Función auxiliar para procesar números y palabras clave
+  const processNumbersAndKeywords = (text: string, baseIdx: number): Array<JSX.Element|string> => {
+    const keywords = [
+      'promedio', 'rendimiento', 'asistencia', 'reprobación', 'aprobación', 
+      'crítico', 'urgente', 'destacados', 'bajo', 'alto', 'excelente',
+      'deficiente', 'preocupante', 'satisfactorio', 'sobresaliente',
+      'estudiantes', 'calificaciones', 'tareas', 'evaluaciones'
+    ];
+    
+    // Regex para números decimales y porcentajes (con punto o coma)
+    // Solo procesa números que NO sean parte de términos ya marcados como educativos
+    // Evita números seguidos de ordinals educativos (to, do, ro, er) y "Básico", "Medio"
+    const regex = /(\d+[\.,]\d+%?|\d+%)(?!\s*(to|do|ro|er)\s+(Básico|Medio))/g;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+    
+    while ((match = regex.exec(text)) !== null) {
+      // Texto antes del número
+      if (match.index > lastIndex) {
+        parts.push(text.slice(lastIndex, match.index));
+      }
+      const value = match[0];
+      if (/\d+[\.,]\d+%|\d+%/.test(value)) {
+        // Números decimales y porcentajes - unificado en naranja
+        parts.push(<span key={`pct-${baseIdx}-${match.index}`} className="font-semibold text-orange-600 dark:text-orange-400">{value}</span>);
+      } else if (/^\d+$/.test(value)) {
+        // Números enteros - unificado en naranja
+        parts.push(<span key={`num-${baseIdx}-${match.index}`} className="font-semibold text-orange-600 dark:text-orange-400">{value}</span>);
+      } else {
+        parts.push(value);
+      }
+      lastIndex = regex.lastIndex;
+    }
+    
+    // Resto del texto
+    if (lastIndex < text.length) {
+      parts.push(text.slice(lastIndex));
+    }
+    
+    // Palabras clave
+    return parts.map((part: any, tidx: number) => {
+      if (typeof part === 'string' && keywords.some(k => new RegExp(`^${k}$`, 'i').test(part.trim()))) {
+        return <span key={`kw-${baseIdx}-${tidx}`} className="font-medium text-orange-600 dark:text-orange-400">{part}</span>;
+      }
+      return part;
+    });
   };
 
   // Función para generar insights con IA de Google
@@ -5004,6 +5935,11 @@ export default function TeacherStatisticsPage() {
         activeTasks: statsData?.tasksCreated || 0,
         completedTasks: statsData?.gradedSubmissions || 0,
         avgScore: statsData?.avgScore20 || 0,
+        // Datos específicos de gráficos
+        comparisonData: statsData?.comparisonDataPct || [],
+        monthlyPctByKey: statsData?.monthlyPctByKey || {},
+        attendanceMonthlyPct: statsData?.attendanceMonthlyPct || {},
+        comparisonType: comparisonType,
         filters: {
           period,
           level: levelName,
@@ -5017,29 +5953,22 @@ export default function TeacherStatisticsPage() {
 
       console.log('Datos preparados para IA:', analysisData);
 
-      // Si no hay estudiantes, pero hay datos relevantes en asistencia, comparación de cursos o tendencia mensual, generar insights contextuales
-      const hasAttendance = analysisData.attendancePct > 0;
-      const hasMonthlyTrend = Array.isArray(analysisData.monthlyTrend) && analysisData.monthlyTrend.length > 1;
-      const hasTasks = analysisData.activeTasks > 0 || analysisData.completedTasks > 0;
-      const hasStudentData = analysisData.totalStudents > 0;
-      
-      // Solo generar insights si hay datos significativos para analizar
-      // No generar insights si no hay estudiantes Y tampoco hay datos relevantes de asistencia, tareas o tendencias
-      if (!hasStudentData && !hasAttendance && !hasMonthlyTrend && !hasTasks) {
-        console.log('Sin datos relevantes - retornando array vacío para evitar insights sobre ausencia de datos');
-        return [];
-      }
-      
-      // Tampoco generar insights si todos los valores importantes son 0
-      if (hasStudentData && analysisData.totalStudents === 0 && analysisData.overallAvgPct === 0 && analysisData.attendancePct === 0) {
-        console.log('Datos en cero - retornando array vacío para evitar insights sobre ausencia de datos');
+      // VALIDACIÓN ESTRICTA: Solo generar insights si hay estudiantes
+      if (analysisData.totalStudents === 0) {
+        console.log('Sin estudiantes - retornando array vacío para evitar insights falsos');
         return [];
       }
 
       console.log('Datos suficientes, llamando a Google AI...');
 
+      // Definir variables para el análisis
+      const hasAttendance = analysisData.attendancePct > 0;
+      const hasMonthlyTrend = Array.isArray(analysisData.monthlyTrend) && analysisData.monthlyTrend.length > 1;
+      const hasTasks = analysisData.activeTasks > 0 || analysisData.completedTasks > 0;
+      const hasStudentData = analysisData.totalStudents > 0;
+
       // Evaluar si los datos son limitados
-      const isLimitedData = !hasStudentData && (hasAttendance || hasMonthlyTrend || hasTasks);
+      const isLimitedData = !hasAttendance && !hasMonthlyTrend && !hasTasks;
       const dataScope = isLimitedData ? 'LIMITED_DATA' : 'COMPLETE_DATA';
 
       const lang = typeof window !== 'undefined' && (localStorage.getItem('smart-student-lang') || document.documentElement.lang) === 'en' ? 'en' : 'es';
@@ -5060,6 +5989,12 @@ System data:
 - Completed tasks: ${analysisData.completedTasks}
 - Average score: ${analysisData.avgScore.toFixed(1)}
 
+Chart data:
+- Current analysis type: ${analysisData.comparisonType === 'notas' ? 'Grades' : 'Attendance'}
+- Comparison chart data: ${JSON.stringify(analysisData.comparisonData.slice(0, 5))} ${analysisData.comparisonData.length > 5 ? '(showing first 5)' : ''}
+- Monthly trend data: ${JSON.stringify(Object.entries(analysisData.monthlyPctByKey).slice(0, 6))} ${Object.keys(analysisData.monthlyPctByKey).length > 6 ? '(showing first 6 months)' : ''}
+- Monthly attendance trend: ${JSON.stringify(Object.entries(analysisData.attendanceMonthlyPct).slice(0, 6))} ${Object.keys(analysisData.attendanceMonthlyPct).length > 6 ? '(showing first 6 months)' : ''}
+
 Applied filters:
 - Period: ${analysisData.filters.period}
 - Level: ${analysisData.filters.level}
@@ -5076,6 +6011,12 @@ CRITICAL INSTRUCTIONS:
 - FOCUS ONLY on PRESENT data and their positive implications
 - If data is limited, provide FEWER but MORE COMPLETE AND SPECIFIC insights
 - With limited data (only attendance), generate 1-2 substantial insights instead of repeating similar concepts
+
+FORMAT AND SPECIFIC CONTEXT:
+- When comparing groups or sections, ALWAYS specify the complete course (e.g.: "in 4th Grade, sections A and B" NOT "groups A and B")
+- Use full course names (e.g.: "4th Grade A", "2nd High School B")
+- Clearly specify the educational level (Elementary/High School) and semester when relevant
+- Avoid vague references like "groups", "classes" without specific context
 
 Provide practical and actionable insights for educators. Each insight should be a complete and specific sentence. Focus on:
 1. Academic performance and trends based on available data
@@ -5101,6 +6042,12 @@ Datos del sistema:
 - Tareas completadas: ${analysisData.completedTasks}
 - Puntaje promedio: ${analysisData.avgScore.toFixed(1)}
 
+Datos de gráficos:
+- Tipo de análisis actual: ${analysisData.comparisonType === 'notas' ? 'Calificaciones' : 'Asistencia'}
+- Datos gráfico comparación: ${JSON.stringify(analysisData.comparisonData.slice(0, 5))} ${analysisData.comparisonData.length > 5 ? '(mostrando primeros 5)' : ''}
+- Datos tendencia mensual: ${JSON.stringify(Object.entries(analysisData.monthlyPctByKey).slice(0, 6))} ${Object.keys(analysisData.monthlyPctByKey).length > 6 ? '(mostrando primeros 6 meses)' : ''}
+- Tendencia asistencia mensual: ${JSON.stringify(Object.entries(analysisData.attendanceMonthlyPct).slice(0, 6))} ${Object.keys(analysisData.attendanceMonthlyPct).length > 6 ? '(mostrando primeros 6 meses)' : ''}
+
 Filtros aplicados:
 - Período: ${analysisData.filters.period}
 - Nivel: ${analysisData.filters.level}
@@ -5117,6 +6064,12 @@ INSTRUCCIONES CRÍTICAS:
 - ENFÓCATE ÚNICAMENTE en los datos PRESENTES y sus implicaciones positivas
 - Si los datos son limitados, proporciona MENOS insights pero MÁS COMPLETOS Y ESPECÍFICOS
 - Con datos limitados (solo asistencia), genera 1-2 insights sustanciales en lugar de repetir conceptos similares
+
+FORMATO Y CONTEXTO ESPECÍFICO:
+- Cuando compares grupos o secciones, SIEMPRE especifica el curso completo (ej: "en 4to Básico, las secciones A y B" NO "los grupos A y B")
+- Usa nombres completos de cursos (ej: "4to Básico A", "2do Medio B")
+- Especifica claramente el nivel educativo (Básica/Media) y semestre cuando sea relevante
+- Evita referencias vagas como "grupos", "clases" sin contexto específico
 
 Proporciona insights prácticos y accionables para educadores. Cada insight debe ser una oración completa y específica. Enfócate en:
 1. Rendimiento académico y tendencias basadas en datos disponibles
@@ -5356,7 +6309,9 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
   // Generar insights automáticamente cuando se carguen los datos iniciales
   useEffect(() => {
     const timer = setTimeout(() => {
-      if (studentAgg && dynamicKPIs && stats && aiInsights.length === 0) {
+      // Solo generar insights si hay datos reales (estudiantes)
+      const totalStudents = Number(studentAgg?.totalStudents || 0);
+      if (studentAgg && dynamicKPIs && stats && aiInsights.length === 0 && totalStudents > 0) {
         handleRefreshInsights();
       }
     }, 1000); // Esperar 1 segundo para que se carguen todos los datos
@@ -5379,76 +6334,35 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
       const activeTasks = typeof stats?.tasksCreated === 'number' ? stats.tasksCreated : 0;
       const completedTasks = typeof stats?.gradedSubmissions === 'number' ? stats.gradedSubmissions : 0;
 
-      // Si no hay estudiantes pero sí métricas relevantes, mostrar insights de esas métricas
+      // VALIDACIÓN ESTRICTA: Solo generar insights si hay estudiantes reales
       if (total === 0) {
-        // Asistencia
-        if (typeof att === 'number' && att > 0) {
-          if (att >= 96) {
-            items.push(`Asistencia ejemplar del ${att.toFixed(1)}% contribuye significativamente al alto rendimiento académico.`);
-          } else if (att >= 90) {
-            items.push(`Buena asistencia del ${att.toFixed(1)}% facilita el proceso educativo pero puede optimizarse.`);
-          } else if (att >= 85) {
-            items.push(`Asistencia del ${att.toFixed(1)}% requiere estrategias para reducir ausentismo y mejorar engagement estudiantil.`);
-          } else if (att >= 75) {
-            items.push(`Asistencia baja del ${att.toFixed(1)}% impacta negativamente el rendimiento - implementar seguimiento individualizado.`);
-          } else {
-            items.push(`Asistencia crítica del ${att.toFixed(1)}% es factor determinante en el bajo rendimiento académico observado.`);
-          }
-        }
-        // Tareas
-        if (activeTasks > 0 || completedTasks > 0) {
-          const totalTasks = activeTasks + completedTasks;
-          const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-          if (completionRate >= 85) {
-            items.push(`Excelente gestión de tareas con ${completionRate}% de completitud (${completedTasks}/${totalTasks} tareas).`);
-          } else if (completionRate >= 70) {
-            items.push(`Gestión adecuada de tareas al ${completionRate}% - oportunidad de optimizar procesos de seguimiento.`);
-          } else if (completionRate >= 50) {
-            items.push(`Gestión de tareas al ${completionRate}% requiere mejores estrategias de planificación y seguimiento académico.`);
-          } else if (totalTasks > 0) {
-            items.push(`Gestión deficiente de tareas al ${completionRate}% impacta el proceso de aprendizaje - revisar metodología.`);
-          }
-        }
-        // Tendencia mensual de notas
-        if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
-          const first = (stats.monthlyAvg20[0] ?? 0) * 5;
-          const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
-          const diff = last - first;
-          if (Math.abs(diff) >= 3) {
-            items.push(diff > 0
-              ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
-              : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
-          }
-        }
-        // Si no hay ningún insight relevante, no mostrar nada (en lugar de mensaje sobre ausencia de datos)
-        if (items.length === 0) {
-          // No agregar ningún insight si no hay datos relevantes
-          return [];
-        }
-      } else {
-        // Hay estudiantes, mostrar insights académicos
-        if (aprPct >= 70) items.push(`${t('insightHighApproval','Aprobación alta')}: ${aprPct}% (${apr}/${total}).`);
-        if (repPct >= 30) items.push(`${t('warnFailing','Atención: reprobación')} ${repPct}% (${rep}/${total}).`);
-        if (typeof ov === 'number') items.push(`${t('insightGeneralAverage','Promedio general')}: ${ov.toFixed(1)}%.`);
-        if (topCount > 0) items.push(`${t('insightStandoutStudents','Estudiantes destacados (≥ 90%)')}: ${topCount}.`);
-        // No mostrar mensaje negativo sobre ausencia de estudiantes destacados
-        // Asistencia
-        if (typeof att === 'number') {
-          if (att < 85) items.push(`${t('insightLowAttendance','Asistencia baja')}: ${att.toFixed(1)}%.`);
-          else if (att >= 95) items.push(`${t('insightGreatAttendance','Excelente asistencia')}: ${att.toFixed(1)}%.`);
-        }
-        // Tendencia mensual de notas
-        if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
-          const first = (stats.monthlyAvg20[0] ?? 0) * 5;
-          const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
-          const diff = last - first;
-          if (Math.abs(diff) >= 3) {
-            items.push(diff > 0
-              ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
-              : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
-          }
+        return []; // Sin estudiantes = sin insights
+      }
+
+      // Hay estudiantes, generar insights académicos
+      if (aprPct >= 70) items.push(`${t('insightHighApproval','Aprobación alta')}: ${aprPct}% (${apr}/${total}).`);
+      if (repPct >= 30) items.push(`${t('warnFailing','Atención: reprobación')} ${repPct}% (${rep}/${total}).`);
+      if (typeof ov === 'number') items.push(`${t('insightGeneralAverage','Promedio general')}: ${ov.toFixed(1)}%.`);
+      if (topCount > 0) items.push(`${t('insightStandoutStudents','Estudiantes destacados (≥ 90%)')}: ${topCount}.`);
+      
+      // Asistencia
+      if (typeof att === 'number') {
+        if (att < 85) items.push(`${t('insightLowAttendance','Asistencia baja')}: ${att.toFixed(1)}%.`);
+        else if (att >= 95) items.push(`${t('insightGreatAttendance','Excelente asistencia')}: ${att.toFixed(1)}%.`);
+      }
+      
+      // Tendencia mensual de notas
+      if (stats?.monthlyAvg20 && stats.monthlyAvg20.length >= 2) {
+        const first = (stats.monthlyAvg20[0] ?? 0) * 5;
+        const last = (stats.monthlyAvg20[stats.monthlyAvg20.length - 1] ?? 0) * 5;
+        const diff = last - first;
+        if (Math.abs(diff) >= 3) {
+          items.push(diff > 0
+            ? `${t('insightAvgImproved','Mejora de promedio en el periodo')}: +${diff.toFixed(1)} ${t('points','pts')}.`
+            : `${t('insightAvgDropped','Caída de promedio en el periodo')}: ${diff.toFixed(1)} ${t('points','pts')}.`);
         }
       }
+
       // Deduplicar y limitar
       return Array.from(new Set(items)).slice(0, 6);
     } catch {
@@ -6708,8 +7622,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             />
         )}
 
-        <Card className="h-fit">
-          <CardHeader>
+        <Card className="h-[400px] flex flex-col">
+          <CardHeader className="pb-3">
             <CardTitle className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <BarChart3 className="w-5 h-5" /> {translate('quickInsights')}
@@ -6746,7 +7660,7 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
               </div>
             </CardTitle>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex-1 overflow-y-auto">
             {isGeneratingInsights ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <RefreshCw className="h-4 w-4 animate-spin" />
@@ -6769,7 +7683,17 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                 ))}
               </ol>
             ) : (
-              <p className="text-sm text-muted-foreground">{t('noData', 'Sin datos')}</p>
+              <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
+                <div className="w-16 h-16 rounded-full bg-muted/30 flex items-center justify-center mb-4">
+                  <BarChart3 className="w-8 h-8 text-muted-foreground/50" />
+                </div>
+                <p className="text-sm text-muted-foreground font-medium mb-2">
+                  {t('noInsightsAvailable', 'Sin insights disponibles')}
+                </p>
+                <p className="text-xs text-muted-foreground/70 max-w-[280px]">
+                  {t('noInsightsDescription', 'Carga estudiantes, cursos y datos académicos para generar análisis inteligentes')}
+                </p>
+              </div>
             )}
           </CardContent>
         </Card>
@@ -6793,18 +7717,128 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             }}
             period={period}
             year={selectedYear}
+            comparisonType={comparisonType}
+            setComparisonType={setComparisonType}
           />
         )}
 
-        {/* Notas por Fecha (línea) */}
-        <Card>
-          <CardHeader>
-            <CardTitle>{t('gradesOverTime', 'Notas por Fecha')}</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <GradesOverTimeChart monthlyPctByKey={stats.monthlyPctByKey || {}} semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} />
-          </CardContent>
-        </Card>
+        {/* Calificaciones/Asistencia por Fecha (línea) */}
+        {showPeriodChart && (
+          <Card className="relative overflow-hidden w-full">
+            <CardHeader>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex-1 min-w-0">
+                  <CardTitle>
+                    {comparisonType === 'notas' 
+                      ? t('gradesOverTimePeriod', 'Calificaciones - Periodo') 
+                      : t('attendanceOverTimePeriod', 'Asistencia - Periodo')
+                    }
+                  </CardTitle>
+                  <div className="mt-2 text-sm text-muted-foreground/80">
+                {(() => {
+                  // Construir subtítulo dinámico con formato unificado
+                  const parts: string[] = [];
+                  
+                  // 1. Semestre (si existe)
+                  if (semester !== 'all') {
+                    const semLabel = semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre');
+                    parts.push(semLabel);
+                  }
+                  
+                  // 2. Nivel/Curso/Sección (buscar información detallada)
+                  try {
+                    const courses: any[] = [];
+                    const sections: any[] = [];
+                    
+                    // Cargar datos por año
+                    const yearKeys = Object.keys(localStorage).filter(k => /^(smart-student-(admin-)?(courses|sections))-\d{4}$/.test(k));
+                    yearKeys.forEach(k => {
+                      try {
+                        const arr = JSON.parse(localStorage.getItem(k) || '[]');
+                        if (/courses-\d{4}$/.test(k) && Array.isArray(arr)) courses.push(...arr);
+                        if (/sections-\d{4}$/.test(k) && Array.isArray(arr)) sections.push(...arr);
+                      } catch {}
+                    });
+                    
+                    if (adminSection !== 'all') {
+                      // Si hay sección, mostrar curso completo + sección
+                      const section = sections.find((s:any) => String(s?.id||s?.sectionId) === String(adminSection));
+                      if (section) {
+                        const courseId = section.courseId || (section.course && (section.course.id || section.courseId));
+                        const course = courses.find((c:any) => String(c?.id) === String(courseId));
+                        
+                        if (course) {
+                          // Formato: "1ro Básico A"
+                          const gradeName = course.gradeName || course.name || course.label || '';
+                          const sectionLetter = (section.name || section.label || section.displayName || '').replace(/.*\bSecci[óo]n\s*/i, '') || '';
+                          const courseWithSection = `${gradeName}${sectionLetter ? ` ${sectionLetter}` : ''}`.trim();
+                          if (courseWithSection) parts.push(courseWithSection);
+                        }
+                      }
+                    } else if (adminCourse !== 'all') {
+                      // Si hay curso pero no sección, mostrar solo el curso
+                      const course = courses.find((c:any) => String(c?.id) === String(adminCourse));
+                      if (course) {
+                        const courseName = course.gradeName || course.name || course.label || '';
+                        if (courseName) parts.push(courseName);
+                      }
+                    } else if (selectedLevel !== 'all') {
+                      // Si solo hay nivel, mostrar Básica o Media
+                      const levelStr = selectedLevel === 'basica' ? t('levelBasic','Básica') : t('levelHigh','Media');
+                      parts.push(levelStr);
+                    }
+                  } catch {}
+                  
+                  const subtitle = parts.join(' • ');
+                  return <span>{subtitle}</span>;
+                })()}
+                  </div>
+                </div>
+                
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  {/* Selector de año */}
+                  <YearNavigator 
+                    year={periodYear} 
+                    onChange={setPeriodYear} 
+                    minYear={new Date().getFullYear() - 2} 
+                    maxYear={new Date().getFullYear() - 1} 
+                  />
+                  
+                  {/* Botón de zoom */}
+                  <button
+                    type="button"
+                    onClick={() => setPeriodZoomY(z => !z)}
+                    className={`inline-flex items-center justify-center rounded-lg border w-8 h-8 text-xs font-medium transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-primary ${
+                      periodZoomY 
+                        ? 'border-primary bg-primary text-primary-foreground shadow-sm hover:bg-primary/90' 
+                        : 'border-border/50 bg-background/60 text-foreground hover:border-primary/50 hover:bg-accent/50'
+                    }`}
+                    title={periodZoomY ? t('restoreScale','Restaurar escala') : t('zoomToData','Zoom a los datos')}
+                    aria-label={periodZoomY ? t('restoreScale','Restaurar escala') : t('zoomToData','Zoom a los datos')}
+                  >
+                    {periodZoomY ? <ZoomOut className="h-3.5 w-3.5" /> : <ZoomIn className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <GradesOverTimeChart 
+                monthlyPctByKey={stats.monthlyPctByKey || {}} 
+                semester={semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined} 
+                comparisonType={comparisonType}
+                displayYear={periodYear}
+                onYearChange={setPeriodYear}
+                filters={{
+                  semester: semester !== 'all' ? (semester as Exclude<Semester,'all'>) : undefined,
+                  level: selectedLevel !== 'all' ? (selectedLevel as Level) : undefined,
+                  courseId: adminCourse !== 'all' ? adminCourse : undefined,
+                  sectionId: adminSection !== 'all' ? adminSection : undefined,
+                }}
+                zoomY={periodZoomY}
+              />
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {/* Controles de Gráficos al final */}
@@ -6840,6 +7874,22 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
               >
                 <TrendingUp className="w-4 h-4" />
                 {t('comparisonChart', 'Gráfico de Comparación')}
+              </Button>
+            </div>
+            
+            {/* Control para gráfico de período */}
+            <div className="flex items-center gap-2">
+              <Button
+                variant={showPeriodChart ? "default" : "outline"}
+                size="sm"
+                onClick={() => setShowPeriodChart(!showPeriodChart)}
+                className="flex items-center gap-2"
+              >
+                <Clock className="w-4 h-4" />
+                {comparisonType === 'notas' 
+                  ? t('gradesOverTimePeriod', 'Calificaciones - Periodo') 
+                  : t('attendanceOverTimePeriod', 'Asistencia - Periodo')
+                }
               </Button>
             </div>
           </div>
