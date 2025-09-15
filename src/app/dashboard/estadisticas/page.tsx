@@ -1,4 +1,4 @@
-
+  
 "use client";
 
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
@@ -269,18 +269,20 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return { start: 2, end: 11 };
     }
     
-    // Para calificaciones: cuando el zoom está activado y no hay semestre, mostrar últimos ~90 días del año seleccionado
+    // Para calificaciones: cuando el zoom está activado y no hay semestre, mostrar últimos ~90 días
     if (zoomYValue && !semester) {
-      const now = new Date();
-      const isCurrentYear = year === now.getFullYear();
-      if (isCurrentYear) {
-        // Año actual: 3 meses hasta el mes anterior al actual
-        const end = Math.max(0, now.getMonth() - 1);
-        const start = Math.max(0, end - 2);
-        return { start, end };
+      // Tomamos el mes de "hoy" y proyectamos 3 meses al año seleccionado (últimos ~90 días)
+      // Cierre: mes anterior al actual. Manejar borde de año para que en ene/feb se use Oct–Dic del año seleccionado.
+      const todayMonth = new Date().getMonth(); // 0-11
+      let end = (todayMonth - 1 + 12) % 12; // mes anterior a hoy, con wrap
+      let start: number;
+      if (end <= 1) {
+        // Si caemos en ene(0)/feb(1), forzar último trimestre del año seleccionado: Oct(9)–Dic(11)
+        start = 9; end = 11;
+      } else {
+        start = Math.max(0, end - 2);
       }
-      // Año pasado u otro: último trimestre (Oct–Dic)
-      return { start: 9, end: 11 };
+      return { start, end };
     }
 
     // Para calificaciones: usar configuración de semestres existente
@@ -2667,69 +2669,35 @@ function CourseComparisonChart({
                   // Encontrar el rango común de todas las series para alineación
                   const maxLength = Math.max(...dailySeries.map(s => s.values.length));
                   
-                  // Crear puntos usando el grid común - incluir todos los índices, renderizar solo valores válidos
-                  const pathSegments: string[] = [];
-                  let currentPath = '';
-                  let isDrawing = false;
-                  
+                  // Crear una línea continua conectando todos los puntos válidos (sin cortes por días vacíos)
+                  const validPoints: Array<{ x: number; y: number }> = [];
                   for (let i = 0; i < maxLength; i++) {
                     const val = serie.values[i];
-                    const x = (i / Math.max(1, maxLength - 1)) * 395 + 2.5;
-                    
                     if (typeof val === 'number' && isFinite(val)) {
+                      const x = (i / Math.max(1, maxLength - 1)) * 395 + 2.5;
                       const y = yScale(val);
-                      if (!isDrawing) {
-                        // Empezar nueva línea
-                        currentPath = `M ${x} ${y}`;
-                        isDrawing = true;
-                      } else {
-                        // Continuar línea
-                        currentPath += ` L ${x} ${y}`;
-                      }
-                    } else {
-                      // Valor null/undefined - terminar línea actual si existe
-                      if (isDrawing && currentPath) {
-                        pathSegments.push(currentPath);
-                        currentPath = '';
-                        isDrawing = false;
-                      }
+                      validPoints.push({ x, y });
                     }
                   }
-                  
-                  // Añadir último segmento si existe
-                  if (isDrawing && currentPath) {
-                    pathSegments.push(currentPath);
-                  }
-                  
-                  if (pathSegments.length === 0) return null;
-                  
-                  const pathD = pathSegments.join(' ');
+                  if (validPoints.length < 2) return null;
+                  const pathD = validPoints.map((pt, idx) => idx === 0 ? `M ${pt.x} ${pt.y}` : `L ${pt.x} ${pt.y}`).join(' ');
                   const color = colors[sIdx % colors.length];
-                  
                   return (
                     <g key={sIdx}>
                       {/* Área de relleno con gradiente - Solo si hay una línea continua */}
-                      {visibleSeries.has(sIdx) && pathSegments.length === 1 && (() => {
-                        // Solo crear área si es una línea continua (un solo segmento)
-                        const firstValidIdx = serie.values.findIndex(v => typeof v === 'number' && isFinite(v));
-                        const lastValidIdx = serie.values.map((v, i) => ({ v, i })).reverse().find(item => typeof item.v === 'number' && isFinite(item.v))?.i ?? -1;
-                        
-                        if (firstValidIdx !== -1 && lastValidIdx !== -1) {
-                          const firstX = (firstValidIdx / Math.max(1, maxLength - 1)) * 395 + 2.5;
-                          const lastX = (lastValidIdx / Math.max(1, maxLength - 1)) * 395 + 2.5;
-                          const areaPathD = pathD + ` L ${lastX} 180 L ${firstX} 180 Z`;
-                          return (
-                            <path 
-                              d={areaPathD} 
-                              fill={`url(#serieGradient${sIdx})`} 
-                              stroke="none"
-                            />
-                          );
-                        }
-                        return null;
+                      {visibleSeries.has(sIdx) && (() => {
+                        const firstX = validPoints[0].x;
+                        const lastX = validPoints[validPoints.length - 1].x;
+                        const areaPathD = pathD + ` L ${lastX} 180 L ${firstX} 180 Z`;
+                        return (
+                          <path 
+                            d={areaPathD} 
+                            fill={`url(#serieGradient${sIdx})`} 
+                            stroke="none"
+                          />
+                        );
                       })()}
-                      
-                      {/* Línea principal con sombra - Solo líneas, sin puntos */}
+                      {/* Línea principal con sombra - continua */}
                       <path 
                         d={pathD} 
                         fill="none" 
@@ -5393,7 +5361,8 @@ export default function TeacherStatisticsPage() {
     try { return getAllAvailableSubjects(); } catch { return []; }
   }, []);
   const { translate, language } = useLanguage();
-  const [period, setPeriod] = useState<Period>('all');
+  // Por defecto mostrar últimos 90 días en modo calificaciones
+  const [period, setPeriod] = useState<Period>(() => '90d');
   const [selectedCourse, setSelectedCourse] = useState<string | 'all'>('all');
   const [selectedLevel, setSelectedLevel] = useState<'all' | Level>('all');
   const [adminCourse, setAdminCourse] = useState<string | 'all'>('all');

@@ -15,7 +15,7 @@ export async function POST(request: NextRequest) {
       timeLimit: body.timeLimit
     });
 
-    const { bookTitle, topic, language, pdfContent, questionCount, timeLimit } = body;
+  const { bookTitle, topic, language, pdfContent, questionCount, timeLimit, course, subject } = body;
 
     // Validate required fields
     if (!bookTitle || !topic || !language) {
@@ -41,6 +41,8 @@ export async function POST(request: NextRequest) {
     // Generate dynamic evaluation content
     const evaluationData = await generateDynamicEvaluationContent({
       bookTitle,
+      course,
+      subject,
       topic,
       language: language as 'es' | 'en',
       pdfContent: pdfContent || '',

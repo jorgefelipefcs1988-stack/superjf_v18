@@ -24,6 +24,8 @@ type GenerateEvaluationInput = z.infer<typeof GenerateEvaluationInputSchema>;
 const GenerateDynamicEvaluationInputSchema = z.object({
   topic: z.string().describe('The specific topic for the evaluation.'),
   bookTitle: z.string().describe('The title of the book to base the evaluation on.'),
+  course: z.string().optional().describe('The course/grade associated with the book.'),
+  subject: z.string().optional().describe('The subject associated with the book.'),
   language: z.enum(['es', 'en']).describe('The language for the evaluation content (e.g., "es" for Spanish, "en" for English).'),
   pdfContent: z.string().describe('The actual content extracted from the PDF book.'),
   timestamp: z.number().describe('Timestamp to ensure uniqueness.'),
@@ -255,8 +257,8 @@ const generateDynamicEvaluationPrompt = ai.definePrompt({
   config: { 
     temperature: 0.9, // Higher temperature for more varied output
   },
-  prompt: `You are an expert educator creating a dynamic evaluation based on actual PDF content.
-Based on the book titled "{{bookTitle}}" and the following PDF CONTENT, generate a completely unique evaluation for the topic "{{topic}}".
+  prompt: `You are an expert educator creating a dynamic evaluation SPECIFICALLY about the topic "{{topic}}".
+Based on the book titled "{{bookTitle}}" and the following PDF CONTENT, generate a completely unique evaluation FOCUSED EXCLUSIVELY on the topic "{{topic}}".
 
 PDF CONTENT:
 {{pdfContent}}
@@ -266,11 +268,16 @@ GENERATION PARAMETERS (to ensure uniqueness):
 - Random Seed: {{randomSeed}}
 
 CRITICAL INSTRUCTIONS:
-1. Use the actual PDF content above to create questions that are SPECIFIC to what is written in this book
-2. Each time you generate questions, they must be COMPLETELY DIFFERENT from any previous generation
-3. Use the timestamp {{timestamp}} and random seed {{randomSeed}} to ensure variability
-4. Focus on different aspects, chapters, examples, or details from the PDF content each time
-5. The language for all content (title, questions, options, explanations) MUST be {{{language}}}
+1. ALL questions must be SPECIFICALLY about the topic "{{topic}}" - NOT about the book in general
+2. Use ONLY the parts of the PDF content that relate directly to "{{topic}}"
+3. Do NOT create questions about the book structure, general content, or study methods
+4. Focus EXCLUSIVELY on concepts, processes, characteristics, and facts related to "{{topic}}"
+5. Each time you generate questions, they must be COMPLETELY DIFFERENT from any previous generation
+6. Use the timestamp {{timestamp}} and random seed {{randomSeed}} to ensure variability
+7. The language for all content (title, questions, options, explanations) MUST be {{{language}}}
+8. If provided, ensure questions align with the course ({{course}}) and subject ({{subject}})
+
+TOPIC FOCUS: Remember, the evaluation is about "{{topic}}" specifically, not about the book or general study content.
 
 The evaluation must adhere to the following structure:
 1.  **Evaluation Title**: The title must be "{{title_prefix}} - {{topic_uppercase}}".
@@ -282,8 +289,8 @@ The evaluation must adhere to the following structure:
 4.  **For each question, ensure you provide**:
     *   \`id\`: A unique string identifier including the timestamp (e.g., "q1_{{timestamp}}", "q2_{{timestamp}}", ..., "q{{questionCount}}_{{timestamp}}").
     *   \`type\`: Set to "TRUE_FALSE", "MULTIPLE_CHOICE", or "MULTIPLE_SELECTION".
-    *   \`questionText\`: The clear and concise text of the question, referencing specific content from the PDF.
-    *   \`explanation\`: A brief explanation referencing the specific part of the PDF content where this information can be found.
+    *   \`questionText\`: The clear and concise text of the question, asking SPECIFICALLY about "{{topic}}" concepts, processes, or characteristics.
+    *   \`explanation\`: A brief explanation referencing the specific part of the PDF content about "{{topic}}" where this information can be found.
 5.  **Specifics for True/False Questions**:
     *   \`correctAnswer\`: A boolean value (\`true\` or \`false\`).
 6.  **Specifics for Multiple Choice Questions (single answer)**:
@@ -293,17 +300,17 @@ The evaluation must adhere to the following structure:
     *   \`options\`: An array of exactly 4 distinct string options based on the PDF content.
     *   \`correctAnswerIndices\`: An array of 2-3 numbers (0-3) indicating the indices of the correct options.
 
-Example of a Multiple Selection question structure (if language is "es"):
+Example of a Multiple Selection question structure (if language is "es" and topic is "sistema respiratorio"):
 {
   "id": "q3_{{timestamp}}",
   "type": "MULTIPLE_SELECTION",
-  "questionText": "¿Cuáles de las siguientes son características del sistema respiratorio? (Selecciona todas las correctas)",
-  "options": ["Intercambia gases", "Produce insulina", "Filtra la sangre", "Transporta oxígeno"],
-  "correctAnswerIndices": [0, 3],
-  "explanation": "El sistema respiratorio intercambia gases y transporta oxígeno, pero no produce insulina ni filtra la sangre."
+  "questionText": "¿Cuáles de las siguientes son partes del sistema respiratorio? (Selecciona todas las correctas)",
+  "options": ["Pulmones", "Estómago", "Tráquea", "Hígado"],
+  "correctAnswerIndices": [0, 2],
+  "explanation": "Los pulmones y la tráquea son partes del sistema respiratorio, mientras que el estómago y el hígado pertenecen a otros sistemas."
 }
 
-ENSURE UNIQUENESS: Use different sections, examples, concepts, or details from the PDF content each time. Never repeat the same question structure or content. The random seed {{randomSeed}} should influence which parts of the PDF content you focus on.
+ENSURE UNIQUENESS: Use different sections, examples, concepts, or details from the PDF content that relate to "{{topic}}" each time. Never repeat the same question structure or content. The random seed {{randomSeed}} should influence which aspects of "{{topic}}" you focus on.
 
 The output must be a valid JSON object matching the specified output schema.
 `,
@@ -382,214 +389,75 @@ export async function generateDynamicEvaluationContent(input: GenerateDynamicEva
     
     // Check if API key is available
     if (!process.env.GOOGLE_API_KEY || process.env.GOOGLE_API_KEY === 'your_google_api_key_here') {
-      // Return mock data with uniqueness for development
+      // Return mock data with exact questionCount respecting proportions
       const timestamp = input.timestamp || Date.now();
       const randomSeed = input.randomSeed || Math.floor(Math.random() * 1000);
-      
+      const count = input.questionCount || 15;
+
       console.log('⚠️ Using mock data - API key not available. Language:', input.language);
-      
+
+      const makeId = (i: number) => `q${i + 1}_${timestamp}_${randomSeed}`;
+      const isEs = input.language === 'es';
+      const contextLabel = isEs ? `${input.subject ? input.subject + ' - ' : ''}${input.bookTitle}` : `${input.subject ? input.subject + ' - ' : ''}${input.bookTitle}`;
+
+      // Distribución aproximada en tercios
+      const tfCount = Math.round(count / 3);
+      const mcCount = Math.round((count - tfCount) / 2);
+      const msCount = count - tfCount - mcCount;
+
+      const questions: EvaluationQuestion[] = [];
+
+      // TRUE_FALSE
+      for (let i = 0; i < tfCount; i++) {
+        questions.push({
+          id: makeId(questions.length),
+          type: 'TRUE_FALSE',
+          questionText: isEs
+            ? `Según ${contextLabel}, ¿la afirmación ${i + 1} sobre "${input.topic}" es verdadera?`
+            : `According to ${contextLabel}, is statement ${i + 1} about "${input.topic}" true?`,
+          correctAnswer: i % 2 === 0,
+          explanation: isEs
+            ? `Pregunta V/F basada en el contenido del PDF (${input.bookTitle}).`
+            : `T/F question based on the PDF content (${input.bookTitle}).`
+        });
+      }
+
+      // MULTIPLE_CHOICE
+      for (let i = 0; i < mcCount; i++) {
+        questions.push({
+          id: makeId(questions.length),
+          type: 'MULTIPLE_CHOICE',
+          questionText: isEs
+            ? `¿Cuál opción describe mejor el concepto ${i + 1} de "${input.topic}" según ${contextLabel}?`
+            : `Which option best describes concept ${i + 1} of "${input.topic}" according to ${contextLabel}?`,
+          options: isEs
+            ? [`Opción A`, `Opción B`, `Opción C`, `Opción D`]
+            : [`Option A`, `Option B`, `Option C`, `Option D`],
+          correctAnswerIndex: i % 4,
+          explanation: isEs ? `Correcta según el texto base del PDF.` : `Correct according to the PDF base text.`
+        });
+      }
+
+      // MULTIPLE_SELECTION
+      for (let i = 0; i < msCount; i++) {
+        const correct = [0, 2];
+        questions.push({
+          id: makeId(questions.length),
+          type: 'MULTIPLE_SELECTION',
+          questionText: isEs
+            ? `Selecciona todas las alternativas correctas sobre "${input.topic}" basadas en ${contextLabel}.`
+            : `Select all correct alternatives about "${input.topic}" based on ${contextLabel}.`,
+          options: isEs
+            ? [`Característica A`, `Característica B`, `Característica C`, `Característica D`]
+            : [`Feature A`, `Feature B`, `Feature C`, `Feature D`],
+          correctAnswerIndices: correct,
+          explanation: isEs ? `Respuestas derivadas del material del PDF.` : `Answers derived from the PDF material.`
+        });
+      }
+
       return {
-        evaluationTitle: `${input.language === 'es' ? 'EVALUACIÓN' : 'EVALUATION'} - ${input.topic.toUpperCase()}`,
-        questions: [
-          // 5 True/False questions
-          {
-            id: `q1_${timestamp}_${randomSeed}`,
-            type: 'TRUE_FALSE',
-            questionText: input.language === 'es' 
-              ? `¿El tema "${input.topic}" está relacionado con "${input.bookTitle}"? (Pregunta única #${randomSeed})`
-              : `Is the topic "${input.topic}" related to "${input.bookTitle}"? (Unique question #${randomSeed})`,
-            correctAnswer: true,
-            explanation: input.language === 'es'
-              ? `Esta es una pregunta dinámica generada basada en el contenido del PDF. ID: ${timestamp}`
-              : `This is a dynamic question generated based on PDF content. ID: ${timestamp}`
-          },
-          {
-            id: `q2_${timestamp}_${randomSeed}`,
-            type: 'TRUE_FALSE',
-            questionText: input.language === 'es' 
-              ? `¿Los conceptos de "${input.topic}" son fundamentales? (V${randomSeed})`
-              : `Are the concepts of "${input.topic}" fundamental? (V${randomSeed})`,
-            correctAnswer: true,
-            explanation: input.language === 'es'
-              ? `Pregunta V/F basada en el contenido del PDF.`
-              : `T/F question based on PDF content.`
-          },
-          {
-            id: `q3_${timestamp}_${randomSeed}`,
-            type: 'TRUE_FALSE',
-            questionText: input.language === 'es' 
-              ? `¿El estudio de "${input.topic}" requiere conocimientos previos? (V${randomSeed})`
-              : `Does studying "${input.topic}" require prior knowledge? (V${randomSeed})`,
-            correctAnswer: false,
-            explanation: input.language === 'es'
-              ? `Pregunta V/F generada dinámicamente.`
-              : `Dynamically generated T/F question.`
-          },
-          {
-            id: `q4_${timestamp}_${randomSeed}`,
-            type: 'TRUE_FALSE',
-            questionText: input.language === 'es' 
-              ? `¿Los principios de "${input.topic}" se aplican prácticamente? (V${randomSeed})`
-              : `Are the principles of "${input.topic}" applied practically? (V${randomSeed})`,
-            correctAnswer: true,
-            explanation: input.language === 'es'
-              ? `Pregunta V/F sobre aplicación práctica.`
-              : `T/F question about practical application.`
-          },
-          {
-            id: `q5_${timestamp}_${randomSeed}`,
-            type: 'TRUE_FALSE',
-            questionText: input.language === 'es' 
-              ? `¿El tema "${input.topic}" es difícil de comprender? (V${randomSeed})`
-              : `Is the topic "${input.topic}" difficult to understand? (V${randomSeed})`,
-            correctAnswer: false,
-            explanation: input.language === 'es'
-              ? `Pregunta V/F sobre dificultad del tema.`
-              : `T/F question about topic difficulty.`
-          },
-          // 5 Multiple Choice questions
-          {
-            id: `q6_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_CHOICE',
-            questionText: input.language === 'es'
-              ? `¿Cuál es un concepto clave de "${input.topic}" según el PDF? (Versión ${randomSeed})`
-              : `What is a key concept of "${input.topic}" according to the PDF? (Version ${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Concepto A-${randomSeed}`, `Concepto B-${randomSeed}`, `Concepto C-${randomSeed}`, `Concepto D-${randomSeed}`]
-              : [`Concept A-${randomSeed}`, `Concept B-${randomSeed}`, `Concept C-${randomSeed}`, `Concept D-${randomSeed}`],
-            correctAnswerIndex: 0,
-            explanation: input.language === 'es'
-              ? `Pregunta generada dinámicamente basada en el contenido específico del PDF.`
-              : `Dynamically generated question based on specific PDF content.`
-          },
-          {
-            id: `q7_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_CHOICE',
-            questionText: input.language === 'es'
-              ? `¿Qué metodología se usa en "${input.topic}"? (V${randomSeed})`
-              : `What methodology is used in "${input.topic}"? (V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Método A`, `Método B`, `Método C`, `Método D`]
-              : [`Method A`, `Method B`, `Method C`, `Method D`],
-            correctAnswerIndex: 1,
-            explanation: input.language === 'es'
-              ? `Pregunta sobre metodología.`
-              : `Question about methodology.`
-          },
-          {
-            id: `q8_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_CHOICE',
-            questionText: input.language === 'es'
-              ? `¿Cuál es la importancia de "${input.topic}"? (V${randomSeed})`
-              : `What is the importance of "${input.topic}"? (V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Muy importante`, `Poco importante`, `No importante`, `Fundamental`]
-              : [`Very important`, `Not very important`, `Not important`, `Fundamental`],
-            correctAnswerIndex: 3,
-            explanation: input.language === 'es'
-              ? `Pregunta sobre importancia del tema.`
-              : `Question about topic importance.`
-          },
-          {
-            id: `q9_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_CHOICE',
-            questionText: input.language === 'es'
-              ? `¿Qué aplicación tiene "${input.topic}"? (V${randomSeed})`
-              : `What application does "${input.topic}" have? (V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Aplicación A`, `Aplicación B`, `Aplicación C`, `Aplicación D`]
-              : [`Application A`, `Application B`, `Application C`, `Application D`],
-            correctAnswerIndex: 2,
-            explanation: input.language === 'es'
-              ? `Pregunta sobre aplicaciones del tema.`
-              : `Question about topic applications.`
-          },
-          {
-            id: `q10_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_CHOICE',
-            questionText: input.language === 'es'
-              ? `¿Cuál es el resultado esperado de "${input.topic}"? (V${randomSeed})`
-              : `What is the expected result of "${input.topic}"? (V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Resultado A`, `Resultado B`, `Resultado C`, `Resultado D`]
-              : [`Result A`, `Result B`, `Result C`, `Result D`],
-            correctAnswerIndex: 0,
-            explanation: input.language === 'es'
-              ? `Pregunta sobre resultados esperados.`
-              : `Question about expected results.`
-          },
-          // 5 Multiple Selection questions
-          {
-            id: `q11_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_SELECTION',
-            questionText: input.language === 'es'
-              ? `¿Cuáles de las siguientes características pertenecen a "${input.topic}"? (Selecciona todas las correctas - V${randomSeed})`
-              : `Which of the following characteristics belong to "${input.topic}"? (Select all correct - V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Característica A`, `Característica B`, `Característica C`, `Característica D`]
-              : [`Feature A`, `Feature B`, `Feature C`, `Feature D`],
-            correctAnswerIndices: [0, 2],
-            explanation: input.language === 'es'
-              ? `Esta pregunta de selección múltiple se basa en características extraídas del PDF.`
-              : `This multiple selection question is based on features extracted from the PDF.`
-          },
-          {
-            id: `q12_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_SELECTION',
-            questionText: input.language === 'es'
-              ? `¿Qué elementos incluye "${input.topic}"? (Selecciona todas las correctas - V${randomSeed})`
-              : `What elements does "${input.topic}" include? (Select all correct - V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Elemento 1`, `Elemento 2`, `Elemento 3`, `Elemento 4`]
-              : [`Element 1`, `Element 2`, `Element 3`, `Element 4`],
-            correctAnswerIndices: [1, 3],
-            explanation: input.language === 'es'
-              ? `Pregunta sobre elementos del tema.`
-              : `Question about topic elements.`
-          },
-          {
-            id: `q13_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_SELECTION',
-            questionText: input.language === 'es'
-              ? `¿Cuáles son los beneficios de "${input.topic}"? (Selecciona todas las correctas - V${randomSeed})`
-              : `What are the benefits of "${input.topic}"? (Select all correct - V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Beneficio A`, `Beneficio B`, `Beneficio C`, `Beneficio D`]
-              : [`Benefit A`, `Benefit B`, `Benefit C`, `Benefit D`],
-            correctAnswerIndices: [0, 1, 2],
-            explanation: input.language === 'es'
-              ? `Pregunta sobre beneficios del tema.`
-              : `Question about topic benefits.`
-          },
-          {
-            id: `q14_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_SELECTION',
-            questionText: input.language === 'es'
-              ? `¿Qué herramientas se usan en "${input.topic}"? (Selecciona todas las correctas - V${randomSeed})`
-              : `What tools are used in "${input.topic}"? (Select all correct - V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Herramienta 1`, `Herramienta 2`, `Herramienta 3`, `Herramienta 4`]
-              : [`Tool 1`, `Tool 2`, `Tool 3`, `Tool 4`],
-            correctAnswerIndices: [0, 3],
-            explanation: input.language === 'es'
-              ? `Pregunta sobre herramientas utilizadas.`
-              : `Question about tools used.`
-          },
-          {
-            id: `q15_${timestamp}_${randomSeed}`,
-            type: 'MULTIPLE_SELECTION',
-            questionText: input.language === 'es'
-              ? `¿Cuáles son los pasos para "${input.topic}"? (Selecciona todas las correctas - V${randomSeed})`
-              : `What are the steps for "${input.topic}"? (Select all correct - V${randomSeed})`,
-            options: input.language === 'es'
-              ? [`Paso 1`, `Paso 2`, `Paso 3`, `Paso 4`]
-              : [`Step 1`, `Step 2`, `Step 3`, `Step 4`],
-            correctAnswerIndices: [1, 2],
-            explanation: input.language === 'es'
-              ? `Pregunta sobre pasos del proceso.`
-              : `Question about process steps.`
-          }
-        ]
+        evaluationTitle: `${isEs ? 'EVALUACIÓN' : 'EVALUATION'} - ${input.topic.toUpperCase()}`,
+        questions
       };
     }
     

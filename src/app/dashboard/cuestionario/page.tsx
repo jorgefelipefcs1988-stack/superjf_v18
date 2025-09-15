@@ -83,7 +83,32 @@ export default function CuestionarioPage() {
       });
       
       const currentCount = parseInt(localStorage.getItem('quizzesCreatedCount') || '0', 10);
-      localStorage.setItem('quizzesCreatedCount', (currentCount + 1).toString());
+      try {
+        localStorage.setItem('quizzesCreatedCount', (currentCount + 1).toString());
+      } catch (e: any) {
+        if (e?.name === 'QuotaExceededError' || e?.message?.includes('quota')) {
+          // Limpiar claves grandes/innecesarias
+          const keysToRemove = [
+            'smart-student-tasks',
+            'smart-student-task-comments',
+            'smart-student-evaluations',
+            'smart-student-evaluation-results',
+            'smart-student-users',
+            'smart-student-courses',
+            'smart-student-sections',
+            'smart-student-student-assignments'
+          ];
+          keysToRemove.forEach(key => localStorage.removeItem(key));
+          // Reintentar guardar el contador
+          try {
+            localStorage.setItem('quizzesCreatedCount', (currentCount + 1).toString());
+          } catch (err) {
+            toast({ title: translate('errorGenerating'), description: 'No se pudo guardar el contador de cuestionarios. Libera espacio en tu navegador.', variant: 'destructive'});
+          }
+        } else {
+          throw e;
+        }
+      }
     } catch (error) {
       console.error("Error generating quiz:", error);
       toast({ title: translate('errorGenerating'), description: (error as Error).message, variant: 'destructive'});

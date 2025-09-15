@@ -78,6 +78,49 @@ export default function EvaluacionPage() {
 
   // For pre-filling from query params
   const [initialBookFromQuery, setInitialBookFromQuery] = useState<string | undefined>(undefined);
+
+  // Check and clean localStorage on component mount to prevent quota issues
+  useEffect(() => {
+    const checkLocalStorageQuota = () => {
+      try {
+        // Try to estimate localStorage usage
+        let totalSize = 0;
+        for (let key in localStorage) {
+          if (localStorage.hasOwnProperty(key)) {
+            totalSize += localStorage[key].length + key.length;
+          }
+        }
+        
+        console.log(`📊 LocalStorage usage: ~${Math.round(totalSize / 1024)}KB`);
+        
+        // If usage is over 4MB (approaching 5MB limit), clean evaluation histories
+        if (totalSize > 4 * 1024 * 1024) {
+          console.warn('🧹 LocalStorage approaching limit, cleaning evaluation histories...');
+          
+          Object.keys(localStorage)
+            .filter(key => key.startsWith('evaluationHistory_'))
+            .forEach(key => {
+              try {
+                const history = JSON.parse(localStorage.getItem(key) || '[]');
+                if (Array.isArray(history) && history.length > 20) {
+                  // Keep only last 20 evaluations per user
+                  const reducedHistory = history.slice(0, 20);
+                  localStorage.setItem(key, JSON.stringify(reducedHistory));
+                  console.log(`✂️ Reduced ${key} from ${history.length} to ${reducedHistory.length} items`);
+                }
+              } catch (e) {
+                console.error(`Error cleaning ${key}:`, e);
+                localStorage.removeItem(key); // Remove corrupted data
+              }
+            });
+        }
+      } catch (error) {
+        console.error('Error checking localStorage quota:', error);
+      }
+    };
+    
+    checkLocalStorageQuota();
+  }, []); // Run once on mount
   const [isAutoStartMode, setIsAutoStartMode] = useState(false);
   const [isTaskEvaluationSession, setIsTaskEvaluationSession] = useState(false);
   const [showReadyTransition, setShowReadyTransition] = useState(false);
@@ -192,6 +235,7 @@ export default function EvaluacionPage() {
           console.log('🧹 Clearing form fields after task closure');
           setSelectedCourse('');
           setSelectedBook('');
+          setSelectedSubject(''); // AGREGAR LIMPIEZA DE SUBJECT
           setTopic('');
           setCurrentTopicForDisplay('');
           setInitialBookFromQuery(undefined);
@@ -301,15 +345,64 @@ export default function EvaluacionPage() {
       const historyKey = `evaluationHistory_${user.username}`;
       const existingHistoryString = localStorage.getItem(historyKey);
       const existingHistory: EvaluationHistoryItem[] = existingHistoryString ? JSON.parse(existingHistoryString) : [];
-      const updatedHistory = [newHistoryItem, ...existingHistory]; 
+      
+      // Add new item and limit to last 50 evaluations to prevent quota exceeded
+      const updatedHistory = [newHistoryItem, ...existingHistory].slice(0, 50);
+      
       localStorage.setItem(historyKey, JSON.stringify(updatedHistory));
+      console.log(`✅ Evaluation history saved. Total items: ${updatedHistory.length}`);
     } catch (error) {
       console.error("Failed to save evaluation history:", error);
-      toast({
-        title: translate('evalErrorSavingHistoryTitle'),
-        description: translate('evalErrorSavingHistoryDesc'),
-        variant: 'destructive',
-      });
+      
+      // If quota exceeded, try to clear old data and save again
+      if (error instanceof Error && error.name === 'QuotaExceededError') {
+        try {
+          console.warn('🚨 LocalStorage quota exceeded. Clearing old evaluation history...');
+          
+          // Try to keep only the last 10 evaluations
+          const historyKey = `evaluationHistory_${user.username}`;
+          const existingHistoryString = localStorage.getItem(historyKey);
+          const existingHistory: EvaluationHistoryItem[] = existingHistoryString ? JSON.parse(existingHistoryString) : [];
+          const reducedHistory = [newHistoryItem, ...existingHistory.slice(0, 9)]; // Keep only 10 total
+          
+          localStorage.setItem(historyKey, JSON.stringify(reducedHistory));
+          console.log(`✅ Evaluation history saved with reduced size. Total items: ${reducedHistory.length}`);
+          
+          toast({
+            title: 'Historial limitado',
+            description: 'Se ha reducido el historial de evaluaciones para liberar espacio.',
+            variant: 'default',
+          });
+        } catch (secondError) {
+          console.error("Failed to save evaluation history even after cleanup:", secondError);
+          // If still fails, clear the entire history
+          try {
+            const historyKey = `evaluationHistory_${user.username}`;
+            localStorage.removeItem(historyKey);
+            localStorage.setItem(historyKey, JSON.stringify([newHistoryItem]));
+            console.log('✅ Evaluation history reset. Starting fresh with current evaluation.');
+            
+            toast({
+              title: 'Historial reiniciado',
+              description: 'Se ha reiniciado el historial de evaluaciones por falta de espacio.',
+              variant: 'default',
+            });
+          } catch (finalError) {
+            console.error("Complete failure to save evaluation history:", finalError);
+            toast({
+              title: translate('evalErrorSavingHistoryTitle') || 'Error',
+              description: translate('evalErrorSavingHistoryDesc') || 'No se pudo guardar el historial de evaluaciones.',
+              variant: 'destructive',
+            });
+          }
+        }
+      } else {
+        toast({
+          title: translate('evalErrorSavingHistoryTitle') || 'Error',
+          description: translate('evalErrorSavingHistoryDesc') || 'No se pudo guardar el historial de evaluaciones.',
+          variant: 'destructive',
+        });
+      }
     }
   }, [selectedCourse, selectedBook, selectedSubject, currentTopicForDisplay, user, toast, translate, currentUiLanguage]);
 
@@ -553,12 +646,13 @@ export default function EvaluacionPage() {
                   
                   // 🔥 MEJORA: Obtener displayName mejorado del estudiante
                   let studentDisplayName = user.username; // fallback
-                  if (user.displayName) {
-                    studentDisplayName = user.displayName;
-                  } else if (user.firstName && user.lastName) {
-                    studentDisplayName = `${user.firstName} ${user.lastName}`;
-                  } else if (user.firstName) {
-                    studentDisplayName = user.firstName;
+                  const u: any = user as any; // algunas propiedades no están en el tipo base
+                  if (u.displayName) {
+                    studentDisplayName = u.displayName;
+                  } else if (u.firstName && u.lastName) {
+                    studentDisplayName = `${u.firstName} ${u.lastName}`;
+                  } else if (u.firstName) {
+                    studentDisplayName = u.firstName;
                   }
                   console.log('✅ [DEBUG] Student display name:', studentDisplayName);
                   
@@ -663,6 +757,14 @@ export default function EvaluacionPage() {
   }, [evaluationQuestions]);
 
   const handleCreateEvaluation = useCallback(async () => {
+    console.log('🚀 handleCreateEvaluation called - Initial state:', {
+      selectedCourse,
+      selectedBook,
+      selectedSubject,
+      topic,
+      searchParams: Object.fromEntries(searchParams.entries())
+    });
+    
     // Siempre priorizar parámetros de URL si están disponibles, para evitar problemas de estado
     const courseFromQuery = searchParams.get('course');
     const bookFromQuery = searchParams.get('book');
@@ -672,7 +774,7 @@ export default function EvaluacionPage() {
     const timeLimitFromQuery = searchParams.get('timeLimit');
     
     let courseToUse = courseFromQuery ? decodeURIComponent(courseFromQuery) : selectedCourse;
-    let bookToUse = bookFromQuery ? decodeURIComponent(bookFromQuery) : (selectedBook || selectedSubject);
+    let bookToUse = bookFromQuery ? decodeURIComponent(bookFromQuery) : (selectedSubject || selectedBook);
     let topicToUse = topicFromQuery ? decodeURIComponent(topicFromQuery) : topic;
     let questionCountToUse = questionCountFromQuery ? parseInt(questionCountFromQuery) : selectedQuestionCount;
     // Convertir minutos a segundos para timeLimitToUse
@@ -694,20 +796,41 @@ export default function EvaluacionPage() {
     
     console.log('handleCreateEvaluation - Parameters:', { 
       fromURL: { course: courseFromQuery, book: bookFromQuery, topic: topicFromQuery, autoStart: autoStartFromQuery },
-      fromState: { selectedCourse, selectedBook, topic },
+      fromState: { selectedCourse, selectedBook, selectedSubject, topic },
       toUse: { courseToUse, bookToUse, topicToUse, questionCountToUse, timeLimitToUse },
       isAutoStartMode 
     });
     
-    if (!bookToUse) {
-      console.error('No book selected. Current state:', { 
+    // Validación mejorada para libro/asignatura
+    if (!bookToUse || bookToUse.trim() === '') {
+      console.error('No book or subject selected. Current state:', { 
         selectedBook, 
+        selectedSubject,
         bookFromQuery, 
         bookToUse, 
         isAutoStartMode,
         searchParams: Object.fromEntries(searchParams.entries())
       });
-      toast({ title: translate('errorGenerating'), description: translate('noBookSelected'), variant: 'destructive'});
+      toast({ 
+        title: translate('errorGenerating'), 
+        description: translate('noBookSelected') || 'Por favor selecciona un curso y una asignatura antes de crear la evaluación', 
+        variant: 'destructive'
+      });
+      return;
+    }
+    
+    // Validación mejorada para curso
+    if (!courseToUse || courseToUse.trim() === '') {
+      console.error('No course selected. Current state:', { 
+        selectedCourse, 
+        courseFromQuery, 
+        courseToUse 
+      });
+      toast({ 
+        title: translate('errorGenerating'), 
+        description: 'Por favor selecciona un curso antes de crear la evaluación', 
+        variant: 'destructive'
+      });
       return;
     }
     const trimmedTopic = topicToUse.trim();
@@ -741,13 +864,21 @@ export default function EvaluacionPage() {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            bookTitle: bookToUse // Usar el valor correcto
+            bookTitle: bookToUse, // preferido
+            subject: selectedSubject || undefined,
+            course: courseToUse || undefined,
+            topic: trimmedTopic // AGREGAR EL TEMA ESPECÍFICO
           }),
         });
         
         if (pdfResponse.ok) {
           const pdfData = await pdfResponse.json();
           pdfContent = pdfData.pdfContent || '';
+          // Si la API resolvió un título de libro exacto, úsalo para la generación
+          if (pdfData.bookTitle && pdfData.bookTitle !== bookToUse) {
+            console.log('🔁 Replacing bookToUse with resolved title from API:', pdfData.bookTitle);
+            bookToUse = pdfData.bookTitle;
+          }
         } else {
           console.warn('Failed to extract PDF content, using fallback generation');
         }
@@ -765,6 +896,8 @@ export default function EvaluacionPage() {
         },
         body: JSON.stringify({
           bookTitle: bookToUse, // Usar el valor correcto
+          course: courseToUse,
+          subject: selectedSubject || undefined,
           topic: trimmedTopic,
           language: currentUiLanguage, // USAR DIRECTAMENTE EL CONTEXTO DE REACT
           pdfContent: pdfContent,
@@ -984,7 +1117,10 @@ export default function EvaluacionPage() {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            bookTitle: bookForPdf
+            bookTitle: bookForPdf,
+            course: selectedCourse || undefined,
+            subject: selectedSubject || undefined,
+            topic: currentTopicForDisplay // AGREGAR EL TEMA ESPECÍFICO
           }),
         });
         
@@ -1010,6 +1146,8 @@ export default function EvaluacionPage() {
         },
         body: JSON.stringify({
           bookTitle: bookForEvaluation,
+          course: selectedCourse || undefined,
+          subject: selectedSubject || undefined,
           topic: currentTopicForDisplay,
           language: currentUiLanguage, // USAR DIRECTAMENTE EL CONTEXTO DE REACT
           pdfContent: pdfContent,
@@ -1318,8 +1456,9 @@ export default function EvaluacionPage() {
     const displayCourse = courseFromQuery ? decodeURIComponent(courseFromQuery) : selectedCourse;
     const displayBook = bookFromQuery ? decodeURIComponent(bookFromQuery) : selectedBook;
     const displayTopic = topicFromQuery ? decodeURIComponent(topicFromQuery) : topic;
-    const displayQuestionCount = questionCountFromQuery ? parseInt(questionCountFromQuery) : 15;
-    const displayTimeLimit = timeLimitFromQuery ? parseInt(timeLimitFromQuery) : 120;
+  const displayQuestionCount = questionCountFromQuery ? parseInt(questionCountFromQuery) : 15;
+  // timeLimitFromQuery viene en minutos; si no viene, mostrar 2 min por defecto
+  const displayTimeLimit = timeLimitFromQuery ? parseInt(timeLimitFromQuery) : 2;
     
     return (
       <div className="flex flex-col items-center justify-center min-h-screen bg-gradient-to-br from-purple-50 to-blue-50 dark:from-gray-900 dark:to-gray-800">
