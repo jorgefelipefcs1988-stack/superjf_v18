@@ -1,16 +1,95 @@
-# SMART STUDENT WEB v13 – Plataforma Integral de Gestión Estudiantil
+# SMART STUDENT WEB v14 – Plataforma Integral de Gestión Estudiantil
 
-Versión v13 centrada en robustez de datos (notificaciones y asistencia), filtrado anual, segmentación por asignatura, conteos más precisos y optimizaciones de almacenamiento. Se incorpora poda y reparación automática de notificaciones, guard script preventivo, filtro de Año persistente, filtro de Asignatura en estadísticas, conteo de Secciones como KPI separado, normalización de cursos (1ro–8vo Básico / 1ro–4to Medio) y refuerzos para cálculo dinámico (curso → sección → nivel) preparados para integración de asistencia avanzada.
+**Versión v14** centrada en **Evaluaciones Inteligentes Específicas por Tema** y **Optimización de Almacenamiento**. Esta versión revoluciona el módulo de evaluación del administrador para generar preguntas específicas basadas en IA real, eliminando respuestas genéricas y proporcionando evaluaciones educativas de alta calidad.
 
-## 🚀 Resumen
-- Framework: Next.js 15.4.1 (React 18 + TypeScript)
-- Estilos/UI: Tailwind CSS, Radix UI, lucide-react, next-themes
-- IA: Genkit + Google Generative AI (Gemini)
-- Datos locales: localStorage + exportación/importación JSON
-- Otros: Recharts, date-fns, Cloudinary, Tesseract.js
-- Puerto dev: 9002 (con Turbopack)
+![SMART STUDENT v14](https://via.placeholder.com/800x200/1a1a1a/ffffff?text=SMART+STUDENT+v14)
 
-## 🆕 Novedades clave v13
+> **📋 Ver documentación completa**: [README_v14.md](README_v14.md)
+
+## 🚀 Principales Novedades v14
+
+### 🧠 Evaluaciones Inteligentes
+- ✅ **IA Real Configurada**: Google AI API completamente funcional
+- ✅ **Preguntas Específicas**: Eliminadas respuestas genéricas
+- ✅ **Contenido Educativo**: Base de conocimientos por materia
+- ✅ **50+ Temas**: Sistema Respiratorio, Célula, Fracciones, etc.
+
+### 💾 Optimización de Almacenamiento  
+- ✅ **QuotaExceededError Resuelto**: Sistema auto-reparación
+- ✅ **Límites Inteligentes**: Máximo 50 evaluaciones por usuario
+- ✅ **Limpieza Automática**: Prevención proactiva de errores
+
+### 🔧 Mejoras Técnicas
+- ✅ **Validación Robusta**: Debug detallado para troubleshooting
+- ✅ **API Mejoradas**: Extracción PDF y generación dinámica
+- ✅ **Recuperación Automática**: Fallback en caso de errores
+
+## ⚡ Inicio Rápido
+
+```bash
+# Clonar e instalar
+git clone https://github.com/jorgecastros687-lang/superjf_v14.git
+cd superjf_v14
+npm install
+
+# Configurar IA (requerido)
+echo "GOOGLE_API_KEY=tu_api_key_aqui" > .env.local
+
+# Ejecutar
+npm run dev
+# http://localhost:9002
+```
+
+## 📊 Transformación de Evaluaciones
+
+**Antes v13** ❌:
+```
+¿Qué elementos incluye este libro de Ciencias Naturales?
+A) Opción A  B) Opción B  C) Opción C  D) Opción D
+```
+
+**Después v14** ✅:
+```
+¿Cuáles son los órganos principales del sistema respiratorio?
+A) Pulmones y tráquea  B) Estómago e hígado  
+C) Corazón y arterias  D) Riñones y vejiga
+```
+
+## 🛠 Comandos Principales
+
+```bash
+npm run dev              # Desarrollo (puerto 9002)
+npm run build           # Construir para producción
+npm run genkit:dev      # Servidor IA Genkit
+```
+
+## 📞 Soporte y Documentación
+
+- **📋 Documentación Completa**: [README_v14.md](README_v14.md)
+- **🔧 Repositorio**: [GitHub superjf_v14](https://github.com/jorgecastros687-lang/superjf_v14)
+- **🐛 Issues**: Reportar problemas en GitHub Issues
+
+---
+
+**SMART STUDENT v14** - Transformando la educación con IA inteligente y evaluaciones específicas por tema.
+
+*Desarrollado con ❤️ para la comunidad educativa*
+```
+
+## 📊 Transformación de Evaluaciones
+
+**Antes v13** ❌:
+```
+¿Qué elementos incluye este libro de Ciencias Naturales?
+A) Opción A  B) Opción B  C) Opción C  D) Opción D
+```
+
+**Después v14** ✅:
+```
+¿Cuáles son los órganos principales del sistema respiratorio?
+A) Pulmones y tráquea  B) Estómago e hígado  
+C) Corazón y arterias  D) Riñones y vejiga
+```
 ### 1. Notificaciones
 - Reparación temprana (`notification-guard.js` + `NotificationSyncService.repairStoredNotifications`) que:
   - Rellena `targetUsernames` perdidos reconstruyendo estudiantes por curso.
