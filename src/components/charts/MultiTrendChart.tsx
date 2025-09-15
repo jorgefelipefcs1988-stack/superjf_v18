@@ -20,6 +20,16 @@ export type MultiTrendChartProps = {
   strokeWidth?: number;
 };
 
+type TooltipState = {
+  x: number;
+  y: number;
+  date: string;
+  values: string[];
+  visible: boolean;
+  content: string[];
+  label: string;
+};
+
 function useResizeObserver<T extends HTMLElement>() {
   const ref = useRef<T | null>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -48,6 +58,17 @@ export default function MultiTrendChart({
 }: MultiTrendChartProps) {
   const { ref, rect } = useResizeObserver<HTMLDivElement>();
   const width = rect?.width ?? 0;
+  
+  // Estado para tooltip
+  const [tooltip, setTooltip] = useState<TooltipState>({
+    visible: false,
+    x: 0,
+    y: 0,
+    content: [],
+    label: '',
+    date: '',
+    values: []
+  });
 
   const padding = { l: yAxis ? 30 : 8, r: 8, t: 12, b: 18 };
   const w = Math.max(0, width - padding.l - padding.r);
@@ -115,9 +136,63 @@ export default function MultiTrendChart({
     });
   }, [series, n]);
 
+  // Funciones de manejo del mouse para tooltip
+  const handleMouseMove = (e: React.MouseEvent<SVGElement>) => {
+    if (n === 0 || w <= 0) return;
+    
+    const rect = e.currentTarget.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left - padding.l;
+    
+    if (mouseX < 0 || mouseX > w) {
+      setTooltip(prev => ({ ...prev, visible: false }));
+      return;
+    }
+    
+    // Encontrar el índice más cercano
+    const dataIndex = Math.round((mouseX / w) * (n - 1));
+    const clampedIndex = Math.max(0, Math.min(n - 1, dataIndex));
+    
+  // Recopilar valores para este índice (solo el porcentaje, sin nombre de serie)
+  const content: string[] = [];
+    let hasData = false;
+    
+    series.forEach(s => {
+      const value = s.data[clampedIndex];
+      if (typeof value === 'number' && isFinite(value)) {
+        content.push(`${value.toFixed(1)}%`);
+        hasData = true;
+      }
+    });
+    
+    if (hasData) {
+      const chartX = xOf(clampedIndex);
+      setTooltip({
+        visible: true,
+        x: chartX,
+        y: padding.t + 10,
+        content,
+        label: labels?.[clampedIndex] || `Punto ${clampedIndex + 1}`,
+        date: labels?.[clampedIndex] || `Punto ${clampedIndex + 1}`,
+        values: content
+      });
+    } else {
+      setTooltip(prev => ({ ...prev, visible: false }));
+    }
+  };
+
+  const handleMouseLeave = () => {
+    setTooltip(prev => ({ ...prev, visible: false }));
+  };
+
   return (
     <div ref={ref} className="relative w-full" style={{ height }}>
-      <svg width={width} height={height}>
+      <svg 
+        width={width} 
+        height={height}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={handleMouseLeave}
+        style={{ cursor: 'crosshair' }}
+      >
         <defs>
           <filter id="multiDropShadow" x="-50%" y="-50%" width="200%" height="200%">
             <feDropShadow dx="0" dy="1" stdDeviation="1" floodOpacity="0.3" />
@@ -184,8 +259,16 @@ export default function MultiTrendChart({
           const label = `${Math.round(p.v)}%`;
           const color = series[idx].color;
           const approxWidth = label.length * 6 + 10;
-          const boxX = Math.min(x - 5, padding.l + w - approxWidth);
-          const boxY = y - 24;
+          const rawBoxX = x - 5;
+          const boxX = Math.min(Math.max(rawBoxX, padding.l), padding.l + w - approxWidth);
+          // Posición por defecto arriba del punto
+          let boxY = y - 24;
+          // Si se sale por arriba, dibujar debajo del punto
+          if (boxY < padding.t + 2) {
+            boxY = y + 8;
+          }
+          // Clamp inferior por si queda muy abajo
+          boxY = Math.min(boxY, padding.t + h - 18 - 2);
           return (
             <g key={`last-${idx}`}>
               <circle cx={x} cy={y} r={4} fill="#fff" stroke={color} strokeWidth={2} />
@@ -194,6 +277,47 @@ export default function MultiTrendChart({
             </g>
           );
         })}
+        
+        {/* Tooltip */}
+        {tooltip && tooltip.visible && (() => {
+          const lines = tooltip.values || [];
+          const charW = 6.5; // Estimación de ancho por carácter
+          const padX = 6;
+          const padY = 6;
+          const lh = 14; // alto de línea
+          const maxLen = Math.max(0, ...lines.map(l => l?.length || 0));
+          const boxW = Math.max(44, Math.round(maxLen * charW) + padX * 2);
+          const boxH = padY * 2 + lh * lines.length;
+          const boxX = Math.max(padding.l, Math.min(tooltip.x - boxW / 2, padding.l + w - boxW));
+          const boxY = Math.max(padding.t, Math.min(tooltip.y - (boxH / 2), padding.t + h - boxH));
+          return (
+            <g>
+              <rect
+                x={boxX}
+                y={boxY}
+                width={boxW}
+                height={boxH}
+                rx={6}
+                fill="var(--background, #111827)"
+                fillOpacity={0.95}
+                stroke="var(--border, #374151)"
+                strokeWidth={1}
+              />
+              {lines.map((value, idx) => (
+                <text
+                  key={idx}
+                  x={boxX + boxW / 2}
+                  y={boxY + padY + (idx + 0.85) * lh}
+                  fontSize={11}
+                  textAnchor="middle"
+                  fill={series[idx]?.color || "#999"}
+                >
+                  {value}
+                </text>
+              ))}
+            </g>
+          );
+        })()}
       </svg>
     </div>
   );

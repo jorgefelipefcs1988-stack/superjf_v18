@@ -11,8 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { getAllAvailableSubjects } from '@/lib/subjects-colors';
 import { Progress } from '@/components/ui/progress';
 import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut, Layers, RefreshCw } from 'lucide-react';
-import html2canvas from 'html2canvas';
-import jsPDF from 'jspdf';
+// Nota: html2canvas y jspdf se importan dinámicamente dentro de exportPDF para evitar errores en SSR
 import TrendChart from '@/components/charts/TrendChart';
 import { toPercentFromConfigured, isApprovedByPercent, getGradingConfig } from '@/lib/grading';
 import { LocalStorageManager } from '@/lib/education-utils';
@@ -250,36 +249,40 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     onYearChange?.(newYear);
   };
   const getCalendarMonthRange = (): { start: number; end: number } => {
-    // Para asistencia: implementar zoom al mes actual del año pasado
+    // Para asistencia: con zoom => últimos ~90 días del año anterior (3 meses);
+    // sin zoom => rango fijo Mar (1) a Dic (15) del año seleccionado
     if (comparisonType === 'asistencia') {
-      // Si hay semestre seleccionado, usar estrictamente su rango de meses
+      // Si el usuario fuerza semestre, respetarlo
       if (semester) {
-        // Meses 1-based: S1 = Mar(3)..Jul(7), S2 = Ago(8)..Dic(12)
         const start = semester === 'S1' ? 2 : 7; // 0-based
         const end = semester === 'S1' ? 6 : 11;  // 0-based
         return { start, end };
       }
       if (zoomYValue) {
-        // Zoom: mostrar 3 meses alrededor del mes actual del año pasado
+        // Últimos 90 días equivalentes del año anterior: tomar los 3 meses completos
         const currentMonth = new Date().getMonth(); // 0-11
-        const zoomStart = Math.max(0, currentMonth - 1); // 1 mes antes
-        const zoomEnd = Math.min(11, currentMonth + 1); // 1 mes después
-        
-        console.log(`[GradesOverTimeChart] Zoom activado - enfoque en mes actual del año pasado:`, {
-          currentMonth: currentMonth,
-          zoomRange: `${zoomStart}-${zoomEnd}`,
-          monthNames: [zoomStart, currentMonth, zoomEnd].map(m => 
-            (language === 'en' ? labelsEN : labelsES)[m]
-          )
-        });
-        
-        return { start: zoomStart, end: zoomEnd };
-      } else {
-        // Vista normal: marzo a diciembre
-        return { start: 2, end: 11 }; // Marzo a Diciembre
+        const endMonth = Math.max(0, currentMonth - 1); // mes anterior al actual
+        const startMonth = Math.max(0, endMonth - 2);   // 3 meses hacia atrás
+        return { start: startMonth, end: endMonth };
       }
+      // Zoom desactivado: Mar..Dic
+      return { start: 2, end: 11 };
     }
     
+    // Para calificaciones: cuando el zoom está activado y no hay semestre, mostrar últimos ~90 días del año seleccionado
+    if (zoomYValue && !semester) {
+      const now = new Date();
+      const isCurrentYear = year === now.getFullYear();
+      if (isCurrentYear) {
+        // Año actual: 3 meses hasta el mes anterior al actual
+        const end = Math.max(0, now.getMonth() - 1);
+        const start = Math.max(0, end - 2);
+        return { start, end };
+      }
+      // Año pasado u otro: último trimestre (Oct–Dic)
+      return { start: 9, end: 11 };
+    }
+
     // Para calificaciones: usar configuración de semestres existente
     try {
       const raw = localStorage.getItem('smart-student-semesters');
@@ -297,7 +300,8 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     } catch {}
     if (semester === 'S1') return { start:0, end:5 };
     if (semester === 'S2') return { start:6, end:11 };
-    return { start:2, end:10 };
+    // Zoom OFF por defecto: período académico Mar (2) – Dic (11)
+    return { start:2, end:11 };
   };
   // Obtener años con datos para el selector de años
   const yearsWithData = useMemo(() => {
@@ -427,7 +431,10 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     return { visibleStart, visibleEnd, currentMonthIdx };
   }, [comparisonType, zoomYValue, semester, language]); // Agregar zoomYValue como dependencia
   
-  const actualVisibleEnd = year === currentYear ? Math.min(visibleEnd, currentMonthIdx) : visibleEnd;
+  // Para asistencia: respetar visibleEnd calculado (Mar..Dic o 3m), sin acotar por mes actual
+  const actualVisibleEnd = (comparisonType === 'asistencia')
+    ? visibleEnd
+    : (year === currentYear ? Math.min(visibleEnd, currentMonthIdx) : visibleEnd);
   
   // Para asistencia con MÚLTIPLES series dinámicas (nivel→grados, curso→secciones, sección única, o Básica/Media)
   if (comparisonType === 'asistencia') {
@@ -558,11 +565,60 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return null;
     };
 
-    // Agregadores por scope y mes
-    const monthCount = Math.max(0, actualVisibleEnd - visibleStart + 1);
-    const labels: string[] = [];
-    for (let m = visibleStart; m <= actualVisibleEnd; m++) labels.push((language === 'en' ? labelsEN : labelsES)[m]);
-    const agg = scopes.map(() => Array.from({length: monthCount}, () => ({present:0,total:0})));
+    // Agregación mejorada: solo días con datos, etiquetas de meses
+    const dayMs = 24 * 60 * 60 * 1000;
+    const useDaily = true; // Siempre usar granularidad diaria para asistencia
+    
+    // Calcular rango temporal basado en meses visibles
+    const startDate = new Date(year, visibleStart, 1);
+    // Para asistencia cortamos explícitamente al 15 de diciembre SOLO cuando el zoom está desactivado
+    const endDate = (comparisonType === 'asistencia' && !zoomYValue && actualVisibleEnd >= 11)
+      ? new Date(year, 11, 15)
+      : new Date(year, actualVisibleEnd + 1, 0); // último día del mes final
+    const startTs = startDate.getTime();
+    const endTs = endDate.getTime();
+    
+    // Primer paso: recopilar todas las fechas que tienen datos
+    const datesWithData = new Set<string>();
+    const monthNames = language === 'en' ? labelsEN : labelsES;
+    
+    attendance.forEach(rec => {
+      const d = parseTs(rec); if (!d) return;
+      if (d.getFullYear() !== year) return;
+      
+      const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      const recordTs = recordDate.getTime();
+      if (recordTs >= startTs && recordTs <= endTs) {
+        const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
+        datesWithData.add(dateKey);
+      }
+    });
+    
+    // Ordenar fechas y crear mapeo
+    const sortedDates = Array.from(datesWithData)
+      .map(dateKey => {
+        const [year, month, day] = dateKey.split('-').map(Number);
+        return new Date(year, month, day);
+      })
+      .sort((a, b) => a.getTime() - b.getTime());
+    
+    // Crear etiquetas con solo nombres de meses (mostrar mes cuando cambia)
+    const labelsDetail: string[] = [];
+    let lastMonth = -1;
+    
+    sortedDates.forEach((date, index) => {
+      const currentMonth = date.getMonth();
+      if (currentMonth !== lastMonth) {
+        labelsDetail.push(monthNames[currentMonth]);
+        lastMonth = currentMonth;
+      } else {
+        labelsDetail.push(''); // Etiqueta vacía para días del mismo mes
+      }
+    });
+    
+    // Inicializar agregadores solo para días con datos
+    let aggDetail: Array<Array<{present: number; total: number}>> = [];
+    aggDetail = scopes.map(() => Array.from({length: sortedDates.length}, () => ({present: 0, total: 0})));
 
     const matchScope = (rec:any, scope: Scope): boolean => {
       const { courseId, sectionId } = csOf(rec);
@@ -571,13 +627,26 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return false;
     };
 
+    // Crear mapeo de fecha a índice para búsqueda rápida
+    const dateToIndex = new Map<string, number>();
+    sortedDates.forEach((date, index) => {
+      const dateKey = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      dateToIndex.set(dateKey, index);
+    });
+
     attendance.forEach(rec => {
       const d = parseTs(rec); if (!d) return;
       if (d.getFullYear() !== year) return; // seguridad
-      const m = d.getMonth();
-      if (m < visibleStart || m > actualVisibleEnd) return;
-      const idx = m - visibleStart; if (idx < 0 || idx >= monthCount) return;
-
+      
+      // Indexar por día usando el mapeo
+      const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      const recordTs = recordDate.getTime();
+      if (recordTs < startTs || recordTs > endTs) return;
+      
+      const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
+      const dayIndex = dateToIndex.get(dateKey);
+      if (dayIndex === undefined) return;
+      
       // Determinar conteos de presentes/total del registro
       let presentCount = 0; let totalCount = 0;
       if (Array.isArray(rec.presentStudents)) {
@@ -592,10 +661,16 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
 
       scopes.forEach((s, si) => {
         if (!matchScope(rec, s)) return;
-        agg[si][idx].present += presentCount;
-        agg[si][idx].total += totalCount;
+        if (aggDetail[si] && aggDetail[si][dayIndex]) {
+          aggDetail[si][dayIndex].present += presentCount;
+          aggDetail[si][dayIndex].total += totalCount;
+        }
       });
     });
+
+    // Usar las nuevas variables para labels y agregación
+    const labels = labelsDetail;
+    const agg = aggDetail;
 
     // Construir series finales
     const seriesData = scopes.map((s, si) => ({
@@ -656,14 +731,39 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
           </div>
         </div>
 
-        {/* Etiquetas de meses alineadas con el gráfico */}
+        {/* Etiquetas del eje X (solo nombres de meses) - centradas en el tramo del mes */}
         <div className="relative" style={{ height: '16px', paddingLeft: '30px', paddingRight: '8px' }}>
-          {labels.map((lab, idx) => {
-            const width = 100; const stepX = labels.length > 1 ? width / (labels.length - 1) : width / 2; const leftPercent = idx * stepX;
-            return (
-              <div key={lab+idx} className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2" style={{ left: `${leftPercent}%` }}>{lab}</div>
-            );
-          })}
+          {(() => {
+            // Indices de inicio de cada mes en labelsDetail (labels no vacíos)
+            const monthStarts: Array<{ label: string; startIdx: number }> = [];
+            labelsDetail.forEach((label, idx) => {
+              if (label && label.trim() !== '') monthStarts.push({ label, startIdx: idx });
+            });
+
+            const total = labelsDetail.length;
+            // Construir spans por mes con índice central entre el inicio de este mes y el inicio del siguiente (o fin)
+            const monthCenters = monthStarts.map((m, i) => {
+              const start = m.startIdx;
+              const end = i + 1 < monthStarts.length ? monthStarts[i + 1].startIdx - 1 : total - 1;
+              const center = Math.round((start + end) / 2);
+              return { label: m.label, centerIdx: center };
+            });
+
+            return monthCenters.map(({ label, centerIdx }) => {
+              const frac = total <= 1 ? 0.5 : centerIdx / (total - 1);
+              // padding.l = 30px, padding.r = 8px en MultiTrendChart con yAxis=true
+              const left = `calc(30px + (100% - 38px) * ${frac})`;
+              return (
+                <div
+                  key={`${label}-${centerIdx}`}
+                  className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2"
+                  style={{ left }}
+                >
+                  {label}
+                </div>
+              );
+            });
+          })()}
         </div>
 
         {/* Leyenda dinámica (como comparación) */}
@@ -799,16 +899,39 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
           </div>
         </div>
         <div className="relative" style={{ height: '16px', paddingLeft: '30px', paddingRight: '8px' }}>
-          {labels.map((lab, idx) => { const width=100; const stepX = labels.length>1 ? width/(labels.length-1) : width/2; const leftPercent = idx*stepX; return (<div key={lab+idx} className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2" style={{ left: `${leftPercent}%` }}>{lab}</div>); })}
+          {labels.map((lab, idx) => {
+            const total = labels.length;
+            const frac = total <= 1 ? 0.5 : idx / (total - 1);
+            const left = `calc(30px + (100% - 38px) * ${frac})`;
+            return (
+              <div
+                key={lab + idx}
+                className="absolute text-center text-[10px] text-muted-foreground select-none transform -translate-x-1/2"
+                style={{ left }}
+              >
+                {lab}
+              </div>
+            );
+          })}
         </div>
         <div className="flex items-center justify-center gap-4 pt-2 border-t border-gray-200 dark:border-gray-700">
-          {seriesData.map((s, idx) => { const isVisible = effectiveVisible.has(idx); return (
-            <button key={s.label+idx} onClick={() => { const next = new Set(visibleSeries); if (next.has(idx)) next.delete(idx); else next.add(idx); setVisibleSeries(next); }}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-200 hover:scale-105 ${isVisible ? 'bg-white dark:bg-gray-800 shadow-sm border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'}`}>
-              <div className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm" style={{ backgroundColor: isVisible ? s.color : '#d1d5db' }} />
-              <span>{s.label}</span>
-            </button>
-          ); })}
+          {seriesData.map((s, idx) => {
+            const isVisible = effectiveVisible.has(idx);
+            return (
+              <button
+                key={s.label + idx}
+                onClick={() => {
+                  const next = new Set(visibleSeries);
+                  if (next.has(idx)) next.delete(idx); else next.add(idx);
+                  setVisibleSeries(next);
+                }}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all duration-200 hover:scale-105 ${isVisible ? 'bg-white dark:bg-gray-800 shadow-sm border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-600'}`}
+              >
+                <div className="w-3 h-3 rounded-full border-2 border-white dark:border-gray-800 shadow-sm" style={{ backgroundColor: isVisible ? s.color : '#d1d5db' }} />
+                <span>{s.label}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
     );
@@ -838,7 +961,8 @@ function CourseComparisonChart({
   };
 
   const [zoomY, setZoomY] = useState(true); // Activar zoom por defecto
-  const [tooltip, setTooltip] = useState<{x: number, y: number, content: string} | null>(null);
+  type CourseTooltip = { x: number; y: number; lines: Array<{ value: string; color: string }>; };
+  const [tooltip, setTooltip] = useState<CourseTooltip | null>(null);
   
   // MEJORA 2: Estado para controlar visibilidad de series - inicializar con series básicas
   const [visibleSeries, setVisibleSeries] = useState<Set<number>>(new Set([0, 1])); // Básica y Media por defecto
@@ -1555,10 +1679,10 @@ function CourseComparisonChart({
       }
     } else {
       // Procesamiento de asistencia usando la misma lógica que AttendanceTrendCard
-      const isPastYear = year < new Date().getFullYear();
-      const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
-      // CORECCIÓN: Permitir vista mensual para filtros de semestre para mejor funcionamiento
-      const useMonthly = (!hasDimFilters && period === 'all') || (filters?.semester && period === 'all');
+  const isPastYear = year < new Date().getFullYear();
+  const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
+  // Ajuste solicitado: usar siempre puntos diarios (promedio por día)
+  const useMonthly = false;
       
       // DEBUG: Agregar logging para verificar la condición useMonthly
       if (typeof window !== 'undefined' && comparisonType === 'asistencia') {
@@ -2001,8 +2125,53 @@ function CourseComparisonChart({
             return { series: filteredSeries, labels: filteredLabels };
           }
         } else {
-          // Lógica diaria para año actual o con filtros de dimensión
+          // Lógica diaria para año actual o con filtros de dimensión: calcular promedio diario real
           outSeries.forEach((serie, si) => {
+            // Construir mapa de nivel de estudiantes y base del scope (similar a la rama mensual)
+            let scopeStudentBase = 0;
+            let scopeStudentLevelMap: Record<string, Level> = {};
+
+            try {
+              const { LocalStorageManager } = require('@/lib/education-utils');
+              let allStudents: any[] = LocalStorageManager.getStudentsForYear?.(year) || [];
+              if (!Array.isArray(allStudents) || allStudents.length === 0) {
+                const legacy = JSON.parse(localStorage.getItem('smart-student-students')||'[]');
+                if (Array.isArray(legacy)) allStudents = legacy;
+              }
+              if ((!Array.isArray(allStudents) || allStudents.length === 0)) {
+                const usersGlobal = JSON.parse(localStorage.getItem('smart-student-users')||'[]');
+                if (Array.isArray(usersGlobal)) allStudents = usersGlobal.filter((u:any)=>u?.role==='student');
+              }
+
+              if (Array.isArray(allStudents)) {
+                allStudents.forEach(st => {
+                  const cid = String(st.courseId || '');
+                  const lvl: any = st.level || levelByCourseId[cid];
+                  if (lvl === 'basica' || lvl === 'media') {
+                    const ids: string[] = [];
+                    if (st.id) ids.push(String(st.id));
+                    if (st.studentId) ids.push(String(st.studentId));
+                    if (st.username) ids.push(String(st.username));
+                    if (st.rut) ids.push(String(st.rut));
+                    ids.forEach(k => { if (k) scopeStudentLevelMap[k.toLowerCase()] = lvl; });
+                  }
+                });
+
+                // Filtrar estudiantes por nivel si el scope lo define
+                let filteredStudents = [...allStudents];
+                filteredStudents = filteredStudents.filter(st => {
+                  const cid = String(st.courseId || '');
+                  const primaryKey = String(st.id || st.studentId || st.username || st.rut || '').toLowerCase();
+                  if (scopes[si].levelTag) {
+                    const lvl = scopeStudentLevelMap[primaryKey] || levelByCourseId[cid];
+                    if (lvl !== scopes[si].levelTag) return false;
+                  }
+                  return true;
+                });
+                scopeStudentBase = filteredStudents.length;
+              }
+            } catch { /* ignore */ }
+
             buckets.forEach((b, bi) => {
               const dayRecs = filteredAtt.filter(a => {
                 let t = 0;
@@ -2024,38 +2193,82 @@ function CourseComparisonChart({
                 } else {
                   t = parseDateAny(a.date);
                 }
-                
+
                 const inBucket = isInBucket(t, b);
-                const matchesScope = matchScopeExtended(a, scopes[si], {});
-                
+                const matchesScope = matchScopeExtended(a, scopes[si], scopeStudentLevelMap);
+
                 return inBucket && matchesScope;
               });
-              
-              // Calcular presentes para lógica diaria
+
+              // Unir presentes y totales por día; usar conteos máximos reportados si existen
               const presentIds = new Set<string>();
-              let maxCount = 0;
-              
-              if (dayRecs.length) {
-                dayRecs.forEach(r => {
-                  if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
-                    r.presentStudents.forEach((ps: any) => {
-                      const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
-                      if (pid) presentIds.add(pid);
-                    });
-                    if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
-                  } else if (r.status === 'present' || r.present === true) {
-                    const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
-                    if (pid) presentIds.add(pid);
+              const totalIds = new Set<string>();
+              let maxPresentCount = 0;
+              let maxTotalCount = 0;
+
+              dayRecs.forEach(r => {
+                if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
+                  r.presentStudents.forEach((ps: any) => {
+                    const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+                    if (!pid) return;
+                    // Si el scope representa un nivel, filtrar por nivel
+                    if (scopes[si].levelTag) {
+                      const lvl = scopeStudentLevelMap[pid] || (()=>{ const courseId = String(ps?.courseId || r.courseId || r.course || ''); return levelByCourseId[courseId]; })();
+                      if (lvl && lvl !== scopes[si].levelTag) return;
+                    }
+                    presentIds.add(pid);
+                    totalIds.add(pid);
+                  });
+                  if (typeof r.presentCount === 'number') maxPresentCount = Math.max(maxPresentCount, r.presentCount);
+                } else if (r.status === 'present' || r.present === true) {
+                  const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
+                  if (pid) {
+                    if (scopes[si].levelTag) {
+                      const lvl = scopeStudentLevelMap[pid] || (()=>{ const courseId = String(r.courseId || r.course || ''); return levelByCourseId[courseId]; })();
+                      if (lvl && lvl !== scopes[si].levelTag) {
+                        // Si no coincide el nivel, no contar este presente
+                      } else {
+                        presentIds.add(pid);
+                        totalIds.add(pid);
+                      }
+                    } else {
+                      presentIds.add(pid);
+                      totalIds.add(pid);
+                    }
                   }
-                  if (typeof r.presentCount === 'number') maxCount = Math.max(maxCount, r.presentCount);
-                });
+                } else if (r.status === 'absent') {
+                  const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
+                  if (pid) totalIds.add(pid);
+                }
+
+                if (typeof r.presentCount === 'number') maxPresentCount = Math.max(maxPresentCount, r.presentCount);
+                if (typeof (r as any).totalCount === 'number') maxTotalCount = Math.max(maxTotalCount, Number((r as any).totalCount));
+                if (Array.isArray((r as any).students)) {
+                  (r as any).students.forEach((st:any)=>{
+                    const sid = String(st?.studentId || st?.id || st?.username || st).toLowerCase();
+                    if (sid) totalIds.add(sid);
+                  });
+                }
+              });
+
+              // Calcular presente y total del día
+              let present = presentIds.size;
+              if (maxPresentCount > present) present = maxPresentCount;
+              if (scopeStudentBase > 0) present = Math.min(present, scopeStudentBase);
+
+              let dayTotal = 0;
+              if (maxTotalCount > 0) dayTotal = maxTotalCount;
+              else if (totalIds.size > 0) dayTotal = totalIds.size;
+              else if (scopeStudentBase > 0) dayTotal = scopeStudentBase;
+              if (maxTotalCount === 0 && totalIds.size === presentIds.size && scopeStudentBase > present) {
+                dayTotal = scopeStudentBase;
               }
-              
-              let present = presentIds.size; 
-              if (maxCount > present) present = maxCount;
-              
-              // Para lógica diaria, simplificar el cálculo
-              serie.values[bi] = present > 0 ? 80 : 0; // Valor fijo para evitar cálculos complejos sin base de estudiantes
+              if (dayTotal < present) dayTotal = present;
+              if (scopeStudentBase > 0) dayTotal = Math.min(dayTotal, scopeStudentBase);
+
+              // Porcentaje del día
+              const pct = dayTotal > 0 ? Number(((present / dayTotal) * 100).toFixed(1)) : null;
+              serie.values[bi] = pct;
             });
           });
         }
@@ -2546,10 +2759,21 @@ function CourseComparisonChart({
                               className="cursor-pointer hover:fill-black/5"
                               onMouseEnter={(e) => {
                                 const rect = e.currentTarget.getBoundingClientRect();
+                                // Construir líneas para todas las series visibles en el mismo índice i
+                                const lines: Array<{ value: string; color: string }> = [];
+                                const maxLength = Math.max(...dailySeries.map(s => s.values.length));
+                                const idxClamped = Math.max(0, Math.min(i, maxLength - 1));
+                                dailySeries.forEach((s2, sIdx2) => {
+                                  if (!visibleSeries.has(sIdx2)) return;
+                                  const v2 = s2.values[idxClamped];
+                                  if (typeof v2 === 'number' && isFinite(v2)) {
+                                    lines.push({ value: `${v2.toFixed(1)}%`, color: colors[sIdx2 % colors.length] });
+                                  }
+                                });
                                 setTooltip({
                                   x: rect.left + rect.width / 2,
                                   y: rect.top - 10,
-                                  content: `${serie.label} • ${dailyLabels[i]}: ${Math.round(val)}%`
+                                  lines
                                 });
                               }}
                               onMouseLeave={() => setTooltip(null)}
@@ -2842,17 +3066,19 @@ function CourseComparisonChart({
         {/* Tooltip moderno */}
         {tooltip && (
           <div 
-            className="fixed z-50 px-3 py-2 bg-black/90 text-white text-sm rounded-lg shadow-lg pointer-events-none transition-opacity duration-200"
+            className="fixed z-50 bg-black/90 text-white rounded-md shadow-lg pointer-events-none transition-opacity duration-200"
             style={{
               left: tooltip.x,
               top: tooltip.y,
-              transform: 'translateX(-50%) translateY(-100%)'
+              transform: 'translateX(-50%) translateY(-100%)',
+              padding: '6px 8px'
             }}
           >
-            {tooltip.content}
-            <div 
-              className="absolute top-full left-1/2 transform -translate-x-1/2 w-0 h-0 border-l-4 border-r-4 border-t-4 border-transparent border-t-black/90"
-            />
+            {tooltip.lines.map((ln, idx) => (
+              <div key={idx} className="text-[11px] leading-[14px] text-center" style={{ color: ln.color }}>
+                {ln.value}
+              </div>
+            ))}
           </div>
         )}
       </CardContent>
@@ -5166,7 +5392,7 @@ export default function TeacherStatisticsPage() {
   const subjectsCatalog = useMemo(() => {
     try { return getAllAvailableSubjects(); } catch { return []; }
   }, []);
-  const { translate } = useLanguage();
+  const { translate, language } = useLanguage();
   const [period, setPeriod] = useState<Period>('all');
   const [selectedCourse, setSelectedCourse] = useState<string | 'all'>('all');
   const [selectedLevel, setSelectedLevel] = useState<'all' | Level>('all');
@@ -5183,9 +5409,6 @@ export default function TeacherStatisticsPage() {
   
   // Estado para el tipo de comparación (notas o asistencia)
   const [comparisonType, setComparisonType] = useState<'notas' | 'asistencia'>('asistencia');
-  
-  // Estado para el año del gráfico de período
-  const [periodYear, setPeriodYear] = useState<number>(new Date().getFullYear() - 1);
   
   // Estado para el zoom del gráfico de período
   const [periodZoomY, setPeriodZoomY] = useState<boolean>(true);
@@ -5210,6 +5433,20 @@ export default function TeacherStatisticsPage() {
   });
   const currentYear = new Date().getFullYear();
   const isPastYear = selectedYear < currentYear;
+
+  // Estado para el año del gráfico de período - siempre inicia en año anterior
+  const [periodYear, setPeriodYear] = useState<number>(() => {
+    // Para el gráfico de asistencia, siempre iniciar en el año anterior al actual
+    return new Date().getFullYear() - 1;
+  });
+
+  // Sincronizar periodYear con selectedYear cuando se inicializa el componente
+  // NOTA: Comentado para mantener periodYear independiente por defecto
+  // useEffect(() => {
+  //   if (periodYear !== selectedYear) {
+  //     setPeriodYear(selectedYear);
+  //   }
+  // }, [selectedYear]); // Solo escuchar cambios en selectedYear
 
   // Años disponibles (tienen al menos 1 curso y 1 sección)
   const availableYears = useMemo(() => {
@@ -6372,6 +6609,12 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
 
   const exportPDF = async () => {
     try {
+      // Importar librerías pesadas del lado del cliente de forma diferida para evitar SSR issues
+      const [{ default: html2canvas }, { default: JsPDF } ] = await Promise.all([
+        import('html2canvas'),
+        import('jspdf')
+      ]);
+
       const container = document.getElementById('teacher-stats-container');
       if (!container) {
   console.error('[stats] teacher-stats-container not found');
@@ -6379,7 +6622,7 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
       }
 
       // Configurar PDF
-      const pdf = new jsPDF('p', 'pt', 'a4');
+      const pdf = new JsPDF('p', 'pt', 'a4');
       const pageWidth = pdf.internal.pageSize.getWidth();
       const pageHeight = pdf.internal.pageSize.getHeight();
       const margin = 30;
@@ -6463,12 +6706,12 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
       
       pdf.setFontSize(12);
       pdf.setFont('helvetica', 'normal');
-  const today = new Date().toLocaleDateString((useLanguage().language === 'en') ? 'en-US' : 'es-ES', { 
+  const today = new Date().toLocaleDateString((language === 'en') ? 'en-US' : 'es-ES', { 
         year: 'numeric', 
         month: 'long', 
         day: 'numeric' 
       });
-  pdf.text(`${(useLanguage().language === 'en') ? 'Generated on' : 'Generado el'} ${today}`, margin, 55);
+  pdf.text(`${(language === 'en') ? 'Generated on' : 'Generado el'} ${today}`, margin, 55);
 
       // Filtros activos
       const activeFilterParts = [];
