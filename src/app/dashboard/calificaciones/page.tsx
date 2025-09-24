@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getHeaderBgClass, getHeaderBorderClass, getTitleTextClass, getBodyTextClass } from '@/lib/ui-colors';
 import { Badge } from '@/components/ui/badge';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
+import { useGradesSQL } from '@/hooks/useGradesSQL';
 
 // Tipos básicos
 type TestGrade = {
@@ -80,6 +81,10 @@ export default function GradesPage() {
   const { user } = useAuth();
   const { translate } = useLanguage();
   const COLOR = 'indigo' as const;
+  
+  // Hook SQL para cargar calificaciones
+  const { isConnected: isSQLConnected, getGradesByYear, getActivitiesByYear } = useGradesSQL();
+  
   // Tick para forzar recomputar memos basados en localStorage
   const [refreshTick, setRefreshTick] = useState(0);
   // Año global (sin selector visual aún): sincronizado con admin-selected-year
@@ -145,12 +150,22 @@ export default function GradesPage() {
   const [pendingTasks, setPendingTasks] = useState<PendingTask[]>([]);
   // Timeline completo (todas las tareas/evaluaciones/pruebas relevantes para mostrar burbujas N1..N10, no solo pendientes)
   const [timelineTasks, setTimelineTasks] = useState<PendingTask[]>([]);
+  // Actividades SQL (cuando hay conexión)
+  const [activitiesSQL, setActivitiesSQL] = useState<any[]>([]);
+  // Normalizador robusto para nombres de asignaturas (sin tildes ni puntuación)
+  const normSubj = (s: any) => String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '') // elimina comas y otros signos
+    .replace(/\s+/g, ' ')
+    .trim();
 
   // Filtros (combinar curso+sección en un solo filtro usando sectionId)
   const [levelFilter, setLevelFilter] = useState<'all' | 'basica' | 'media'>('all');
   const [comboSectionId, setComboSectionId] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
-  const [semester, setSemester] = useState<'all' | '1' | '2'>('2');
+  const [semester, setSemester] = useState<'all' | '1' | '2'>('all');
   // Calendario de semestres (configurable en Admin)
   type SemestersCfg = { first: { start: string; end: string }; second: { start: string; end: string } };
   const [semestersCfg, setSemestersCfg] = useState<SemestersCfg | null>(null);
@@ -166,26 +181,72 @@ export default function GradesPage() {
 
   // Carga inicial
   useEffect(() => {
-    const { LocalStorageManager } = require('@/lib/education-utils');
-    // Cargar año actual desde admin-selected-year (si cambia en otra pestaña)
-    try {
-      const saved = Number(localStorage.getItem('admin-selected-year') || '');
-      if (Number.isFinite(saved) && saved > 0 && saved !== selectedYear) setSelectedYear(saved);
-    } catch {}
-    // Cargar y limpiar cualquier nota de demostración (testId que comienza con 'demo-')
-    const loaded = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
-    const cleaned = Array.isArray(loaded)
-      ? loaded.filter(g => !String(g?.testId || '').startsWith('demo-'))
-      : [];
-    if (cleaned.length !== loaded.length) {
+    const loadGradesData = async () => {
+      const { LocalStorageManager } = require('@/lib/education-utils');
+      
+      // Cargar año actual desde admin-selected-year (si cambia en otra pestaña)
       try {
-        LocalStorageManager.setTestGradesForYear(selectedYear, cleaned, { preferSession: true });
-        // Notificar a otros listeners en la app (clave segmentada por año)
-        const key = LocalStorageManager.keyForTestGrades(selectedYear);
-        try { window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(cleaned) })); } catch {}
+        const saved = Number(localStorage.getItem('admin-selected-year') || '');
+        if (Number.isFinite(saved) && saved > 0 && saved !== selectedYear) setSelectedYear(saved);
       } catch {}
-    }
-    setGrades(cleaned);
+      
+      // Cargar calificaciones desde LocalStorage
+      const localGrades = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+      const cleanedLocal = Array.isArray(localGrades)
+        ? localGrades.filter(g => !String(g?.testId || '').startsWith('demo-'))
+        : [];
+      
+      // Debug: Estado de conexión SQL
+      console.log(`🔍 [DEBUG] SQL Connection State:`, {
+        isSQLConnected,
+        hasGetGradesByYear: !!getGradesByYear,
+        selectedYear
+      });
+      
+      // Cargar calificaciones desde SQL si está conectado
+      let sqlGrades: any[] = [];
+      if (isSQLConnected) {
+        try {
+          console.log(`🔍 Loading SQL grades for year ${selectedYear}...`);
+          sqlGrades = await getGradesByYear(selectedYear);
+          console.log(`📊 Found ${sqlGrades.length} SQL grades:`, sqlGrades.slice(0, 3));
+          
+          // Convertir formato SQL a formato esperado por la UI
+          sqlGrades = sqlGrades.map(grade => ({
+            ...grade,
+            gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
+          }));
+          
+          console.log(`✅ SQL grades converted for UI:`, sqlGrades.slice(0, 2));
+        } catch (e) {
+          console.error('❌ Error loading SQL grades:', e);
+        }
+      } else {
+        console.log(`❌ SQL not connected (${isSQLConnected}), skipping SQL grades load`);
+      }
+      
+      // En modo SQL, usar SOLO datos SQL para la vista.
+      if (isSQLConnected) {
+        setGrades(sqlGrades);
+        console.log(`📋 Using SQL-only grades: ${sqlGrades.length}`);
+      } else {
+        // Sin SQL: usar y depurar LocalStorage
+        // Actualizar LocalStorage si hay cambios (limpieza de demos)
+        if (cleanedLocal.length !== localGrades.length) {
+          try {
+            LocalStorageManager.setTestGradesForYear(selectedYear, cleanedLocal, { preferSession: true });
+            const key = LocalStorageManager.keyForTestGrades(selectedYear);
+            try { window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(cleanedLocal) })); } catch {}
+          } catch {}
+        }
+        setGrades(cleanedLocal);
+        console.log(`📋 Using Local grades only: ${cleanedLocal.length}`);
+      }
+    };
+    
+    loadGradesData();
+    
+    // Cargar otros datos
     try {
       const { LocalStorageManager } = require('@/lib/education-utils');
       setCourses(LocalStorageManager.getCoursesForYear(selectedYear));
@@ -316,14 +377,51 @@ export default function GradesPage() {
       setRefreshTick(t => t + 1);
     };
     const onTaskNotificationsUpdated = () => setRefreshTick(t => t + 1);
+    const onSQLGradesUpdated = () => {
+      console.log('📊 SQL grades updated - refreshing calificaciones...');
+      setRefreshTick(t => t + 1);
+    };
+    const onSQLActivitiesUpdated = () => {
+      console.log('🫧 SQL activities updated - refreshing bubbles...');
+      // recargar actividades y pendientes
+      try {
+        if (isSQLConnected) {
+          getActivitiesByYear(selectedYear).then(res => {
+            setActivitiesSQL(res || []);
+            loadPendingTasks();
+          }).catch(() => {});
+        }
+      } catch {}
+      setRefreshTick(t => t + 1);
+    };
+    
     window.addEventListener('evaluationCompleted', onEvaluationCompleted as any);
     window.addEventListener('taskNotificationsUpdated', onTaskNotificationsUpdated as any);
+  window.addEventListener('sqlGradesUpdated', onSQLGradesUpdated as any);
+  window.addEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('evaluationCompleted', onEvaluationCompleted as any);
       window.removeEventListener('taskNotificationsUpdated', onTaskNotificationsUpdated as any);
+      window.removeEventListener('sqlGradesUpdated', onSQLGradesUpdated as any);
+      window.removeEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
     };
-  }, []);
+  }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
+
+  // Cargar actividades SQL cuando cambian año o conexión
+  useEffect(() => {
+    const loadActivities = async () => {
+      try {
+        if (!isSQLConnected) { setActivitiesSQL([]); return; }
+        const acts = await getActivitiesByYear(selectedYear);
+        setActivitiesSQL(Array.isArray(acts) ? acts : []);
+      } catch (e) {
+        console.warn('No se pudieron cargar actividades SQL:', e);
+        setActivitiesSQL([]);
+      }
+    };
+    loadActivities();
+  }, [isSQLConnected, selectedYear, getActivitiesByYear]);
 
   // Generar calificaciones derivadas de evaluaciones existentes al cargar o cambiar de año
   useEffect(() => {
@@ -844,11 +942,22 @@ export default function GradesPage() {
       const removed = beforeCleanup - updatedGrades.length;
 
       if (newGrades.length > 0 || replacements > 0 || removed > 0) {
-        LocalStorageManager.setTestGradesForYear(selectedYear, updatedGrades, { preferSession: true });
-        setGrades(updatedGrades);
-        // Emitir evento para sincronizar otras partes de la app (clave por año)
-        const key = LocalStorageManager.keyForTestGrades(selectedYear);
-        window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(updatedGrades) }));
+        if (isSQLConnected) {
+          // Evitar sobreescribir la fuente SQL; fusionar en memoria
+          const mergeById = (a: TestGrade[], b: TestGrade[]) => {
+            const idx = new Map<string, TestGrade>();
+            (a || []).forEach(g => idx.set(`${g.testId}-${g.studentId}`, g));
+            (b || []).forEach(g => idx.set(`${g.testId}-${g.studentId}`, g));
+            return Array.from(idx.values());
+          };
+          setGrades(prev => mergeById(prev, updatedGrades));
+        } else {
+          LocalStorageManager.setTestGradesForYear(selectedYear, updatedGrades, { preferSession: true });
+          setGrades(updatedGrades);
+          // Emitir evento para sincronizar otras partes de la app (clave por año)
+          const key = LocalStorageManager.keyForTestGrades(selectedYear);
+          window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(updatedGrades) }));
+        }
         // Notificar a sistema de notificaciones para reflejar cambios inmediatos
         try { window.dispatchEvent(new CustomEvent('taskNotificationsUpdated', { detail: { reason: 'gradesSynced', count: newGrades.length, removed } })); } catch {}
         console.log(`🎯 Sincronizadas ${newGrades.length} nuevas calificaciones, ${replacements} actualizaciones, ${removed} eliminadas`);
@@ -885,7 +994,27 @@ export default function GradesPage() {
   // Función para cargar tareas pendientes de calificación
   const loadPendingTasks = () => {
     try {
-      const rawTasks: any[] = loadJson<any[]>('smart-student-tasks', []);
+      const rawTasks: any[] = isSQLConnected
+        ? (activitiesSQL || []).filter((a: any) => String(a.taskType) === 'tarea').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Tarea'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'pending'),
+            priority: 'medium',
+            taskType: 'tarea' as const,
+          }))
+        : loadJson<any[]>('smart-student-tasks', []);
       const tasks: Task[] = Array.isArray(rawTasks) ? rawTasks.map((t: any) => {
         const id = String(t.id ?? t.taskId ?? t.uid ?? Math.random().toString(36).slice(2));
         const statusRaw = String(t.status || '').toLowerCase();
@@ -939,7 +1068,26 @@ export default function GradesPage() {
         } as Task;
       }) : [];
       // Incluir evaluaciones como tareas pendientes también
-      const evalsRaw: any[] = loadJson<any[]>('smart-student-evaluations', []);
+      const evalsRaw: any[] = isSQLConnected
+        ? (activitiesSQL || []).filter((a: any) => String(a.taskType) === 'evaluacion').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Evaluación'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'finished'),
+            priority: 'medium',
+            taskType: 'evaluacion' as const,
+          }))
+        : loadJson<any[]>('smart-student-evaluations', []);
       const evaluations: Task[] = Array.isArray(evalsRaw) ? evalsRaw.map((e: any) => ({
         id: String(e.id ?? e.evaluationId ?? e.uid ?? Math.random().toString(36).slice(2)),
         title: String(e.title ?? e.name ?? 'Evaluación'),
@@ -959,22 +1107,32 @@ export default function GradesPage() {
         taskType: 'evaluacion',
       })) : [];
       // Agregar Pruebas (smart-student-tests_*) como elementos tipo 'prueba'
-      const testsRaw: any[] = (() => {
-        const acc: any[] = [];
-        try {
-          for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (!key || !key.startsWith('smart-student-tests')) continue;
-            const arr = JSON.parse(localStorage.getItem(key) || '[]');
-            if (Array.isArray(arr)) acc.push(...arr);
-          }
-        } catch {}
-        try {
-          const base = JSON.parse(localStorage.getItem('smart-student-tests') || '[]');
-          if (Array.isArray(base)) acc.push(...base);
-        } catch {}
-        return acc;
-      })();
+      const testsRaw: any[] = isSQLConnected
+        ? (activitiesSQL || []).filter((a: any) => String(a.taskType) === 'prueba').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Prueba'),
+            subjectName: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            courseId: a.courseId ?? null,
+            sectionId: a.sectionId ?? null,
+            createdAt: new Date(a.createdAt || Date.now()).getTime(),
+          }))
+        : (() => {
+          const acc: any[] = [];
+          try {
+            for (let i = 0; i < localStorage.length; i++) {
+              const key = localStorage.key(i);
+              if (!key || !key.startsWith('smart-student-tests')) continue;
+              const arr = JSON.parse(localStorage.getItem(key) || '[]');
+              if (Array.isArray(arr)) acc.push(...arr);
+            }
+          } catch {}
+          try {
+            const base = JSON.parse(localStorage.getItem('smart-student-tests') || '[]');
+            if (Array.isArray(base)) acc.push(...base);
+          } catch {}
+          return acc;
+        })();
   const testsAsTasks: Task[] = Array.isArray(testsRaw) ? testsRaw.map((t: any) => ({
         id: String(t.id || ''),
         title: String(t.title || 'Prueba'),
@@ -997,7 +1155,7 @@ export default function GradesPage() {
       })) : [];
   // Cargar notas ya registradas por año (per-year) - siempre obtener las más actuales
   const { LocalStorageManager } = require('@/lib/education-utils');
-  const existingGrades = (LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[]) || [];
+  const existingGrades = isSQLConnected ? (grades as TestGrade[]) : ((LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[]) || []);
   console.log(`📊 Cargando pendientes: ${existingGrades.length} calificaciones existentes para ${selectedYear}`);
       const sectionsLS: any[] = loadJson<any[]>('smart-student-sections', []);
       const assignsLS: any[] = loadJson<any[]>('smart-student-student-assignments', []);
@@ -1107,15 +1265,39 @@ export default function GradesPage() {
           let needsGrading = false;
           
           if (task.assignedTo === 'course') {
-            // Criterio refinado: pendiente SOLO si no hay NI UNA calificación válida (score finito >= 0).
-            // Si existe al menos una válida se considera ya calificada (aunque queden entradas inválidas residuales).
+            // Nuevo criterio por sección: pendiente si falta al menos un estudiante de la sección por calificar para este testId
             if (task.taskType === 'prueba' || task.taskType === 'evaluacion' || task.taskType === 'tarea') {
-              const validCount = taskGrades.filter(g => Number.isFinite(g.score) && g.score >= 0).length;
-              let effectiveValidCount = validCount;
+              // Notas que corresponden a ESTE test en ESTA sección
+              const inSectionGrades = taskGrades.filter(g => {
+                let gSec: string | null = g.sectionId ? String(g.sectionId) : null;
+                if (!gSec) {
+                  const asg = studentAssignments.find(as => String(as.studentId) === String(g.studentId) || String(as.studentUsername) === String(g.studentId));
+                  gSec = asg?.sectionId ? String(asg.sectionId) : null;
+                }
+                return gSec && secId && String(gSec) === String(secId);
+              });
+              const validInSection = inSectionGrades.filter(g => Number.isFinite(g.score) && g.score >= 0);
+              // Estudiantes esperados en la sección
+              const expected = studentAssignments
+                .filter(a => secId && String(a.sectionId) === String(secId))
+                .map(a => String(a.studentId || a.studentUsername))
+                .filter(Boolean);
+              const expectedSet = new Set(expected);
+              const gradedSet = new Set(validInSection.map(g => String(g.studentId)));
 
-              // Heurística extra para evaluaciones: si no se encontró nota por id/título,
-              // buscar cualquier calificación del mismo subject (subjectId) alrededor de la fecha.
-              if (effectiveValidCount === 0 && task.taskType === 'evaluacion') {
+              // Si tenemos un total esperado (>0), exigir que todos estén calificados; si no, usar regla anterior (al menos una)
+              if (expectedSet.size > 0) {
+                // Falta alguno si algún esperado no está en gradedSet
+                let missing = false;
+                for (const sid of expectedSet) { if (!gradedSet.has(sid)) { missing = true; break; } }
+                needsGrading = missing;
+              } else {
+                // Sin información de asignaciones: considerar pendiente solo si no hay NINGUNA calificación
+                needsGrading = validInSection.length === 0;
+              }
+
+              // Heurística extra solo para evaluaciones: si aún parece pendiente, buscar coincidencias por subject en la ventana temporal
+              if (needsGrading && task.taskType === 'evaluacion') {
                 try {
                   const createdTime = new Date(task.createdAt || task.dueDate || Date.now()).getTime();
                   const WINDOW_MS = 1000 * 60 * 60 * 24 * 45; // 45 días
@@ -1123,32 +1305,27 @@ export default function GradesPage() {
                     .toLowerCase()
                     .normalize('NFD')
                     .replace(/[^a-z0-9\s]/g,'')
-                    .replace(/\s+/g,' ') 
+                    .replace(/\s+/g,' ')
                     .trim();
                   const subjNorm = norm(task.subject);
                   const possible = existingGrades.filter(g => {
                     if (!Number.isFinite(g.score)) return false;
+                    // Restringir a la misma sección
+                    let gSec: string | null = g.sectionId ? String(g.sectionId) : null;
+                    if (!gSec) { const asg = studentAssignments.find(as => String(as.studentId) === String(g.studentId) || String(as.studentUsername) === String(g.studentId)); gSec = asg?.sectionId ? String(asg.sectionId) : null; }
+                    if (!gSec || !secId || String(gSec) !== String(secId)) return false;
                     const when = Number(g.gradedAt)||0;
                     if (Math.abs(when - createdTime) > WINDOW_MS) return false;
-                    // Comparar por subjectId directo o por coincidencia textual en título
                     const gSubjNorm = norm(g.subjectId || '');
                     const titleNorm = norm(g.title || '');
                     return (g.subjectId && String(g.subjectId) === String(task.subject)) ||
                            (subjNorm && (gSubjNorm === subjNorm || titleNorm.includes(subjNorm)));
                   });
                   if (possible.length > 0) {
-                    effectiveValidCount = possible.length; // Considerar evaluada
-                    try { console.debug(`[PENDIENTES] Evaluación '${task.title}' marcada como completada por heurística de subject (${possible.length} nota(s) halladas).`); } catch {}
+                    // Si encontramos calificaciones en la misma sección por heurística, no marcar pendiente
+                    needsGrading = false;
                   }
                 } catch {/* ignore heuristic errors */}
-              }
-              needsGrading = effectiveValidCount === 0; // usar effectiveValidCount que incluye heurísticas
-              if (!needsGrading && validCount === 0 && effectiveValidCount > 0) {
-                // Heurística resolvió la evaluación; no marcar pendiente
-              }
-              if (!needsGrading && taskGrades.length > validCount) {
-                // Hay registros inválidos mezclados; opcional: limpieza futura.
-                // console.debug(`[DEBUG] ${task.taskType} ${task.id} tiene ${validCount} válidas y ${taskGrades.length - validCount} inválidas (no se marca pendiente).`);
               }
             }
           } else if (task.assignedTo === 'student' && task.assignedStudentIds) {
@@ -1199,6 +1376,11 @@ export default function GradesPage() {
       setPendingTasks([]);
     }
   };
+
+  // Recalcular pendientes cuando cambien las actividades SQL o la conexión/año o las calificaciones
+  useEffect(() => {
+    try { loadPendingTasks(); } catch {}
+  }, [activitiesSQL, isSQLConnected, selectedYear, grades]);
 
   // Helpers de nivel
   const getCourseLevel = (name?: string): 'basica' | 'media' | null => {
@@ -1410,6 +1592,20 @@ export default function GradesPage() {
       const names: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
       names.forEach(n => { if (n) nameSet.add(String(n)); });
     });
+    // Incluir asignaturas detectadas desde actividades SQL para secciones visibles
+    if (isSQLConnected && Array.isArray(activitiesSQL) && activitiesSQL.length) {
+      const subjectNameFromId = (sid?: string | number) => {
+        if (!sid) return 'General';
+        const found = subjects.find(su => String(su.id) === String(sid));
+        return found?.name || String(sid);
+      };
+      activitiesSQL.forEach((a: any) => {
+        const secId = a?.sectionId ? String(a.sectionId) : null;
+        if (!secId || !targetSectionIds.has(secId)) return;
+        const name = String(a.subjectName || subjectNameFromId(a.subjectId) || 'General');
+        if (name) nameSet.add(name);
+      });
+    }
     let names = Array.from(nameSet);
     // Profesor: mostrar TODAS las asignaturas disponibles del curso (secciones visibles).
     // Si no hay asignaturas desde teacherAssignments (catálogo vacío para esas secciones), usar el catálogo global.
@@ -1431,7 +1627,7 @@ export default function GradesPage() {
     names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
     names.forEach(n => opts.push({ value: n, label: n }));
     return opts;
-  }, [translate, visibleSectionIds, teacherAssignments, user, allowed.subjects, subjects]);
+  }, [translate, visibleSectionIds, teacherAssignments, user, allowed.subjects, subjects, isSQLConnected, activitiesSQL]);
 
   // Niveles permitidos para el profesor según sus secciones activas
   const teacherLevelsAllowed = useMemo(() => {
@@ -1602,12 +1798,7 @@ export default function GradesPage() {
     } catch {}
 
     // Índices de ayuda para profesor: asignaturas por sección
-    const norm = (s: string) => String(s || '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/\s+/g, ' ')
-      .trim();
+    const norm = (s: string) => normSubj(s);
     const subjNameById = new Map<string, string>();
     subjects.forEach(su => { subjNameById.set(String(su.id), String(su.name)); });
     const teacherSubjectsBySection = new Map<string, Set<string>>();
@@ -1621,17 +1812,36 @@ export default function GradesPage() {
         const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
         list.forEach(n => { if (n) set.add(norm(String(n))); });
       });
+      // Extender con asignaturas detectadas desde actividades SQL para secciones visibles
+      try {
+        if (isSQLConnected && Array.isArray(activitiesSQL) && activitiesSQL.length) {
+          activitiesSQL.forEach((a: any) => {
+            const secId = a?.sectionId ? String(a.sectionId) : null;
+            if (!secId || !visibleSectionIds.has(secId)) return;
+            if (!teacherSubjectsBySection.has(secId)) teacherSubjectsBySection.set(secId, new Set<string>());
+            const set = teacherSubjectsBySection.get(secId)!;
+            const name = a.subjectName || a.subjectId || 'General';
+            set.add(norm(String(name)));
+          });
+        }
+      } catch {}
     }
 
   const list = grades.filter(g => {
-      // Filtrar por sección visible; si no hay sectionId en la nota, inferir por asignación del estudiante
+      // Filtrar por sección visible; si no hay sectionId en la nota, inferir por asignación del estudiante.
+      // Relajación para Admin: si no se puede inferir (faltan asignaciones), NO excluir la nota por sección.
       if (g.sectionId) {
         if (!visibleSectionIds.has(String(g.sectionId))) return false;
       } else {
         // Inferir sección del estudiante
         const assign = studentAssignments.find(as => String(as.studentId) === String(g.studentId) || String(as.studentUsername) === String(g.studentId));
         const secId = assign?.sectionId ? String(assign.sectionId) : null;
-        if (!secId || !visibleSectionIds.has(secId)) return false;
+        if (secId) {
+          if (!visibleSectionIds.has(secId)) return false;
+        } else {
+          // Admin puede ver notas sin sección asignada; para otros roles mantener restricción
+          if (user?.role !== 'admin') return false;
+        }
       }
       // Para profesor: restringir a sus asignaturas asignadas en esa sección
       if (user?.role === 'teacher') {
@@ -1646,9 +1856,10 @@ export default function GradesPage() {
         }
       }
       if (subjectFilter !== 'all') {
+        const norm = (s: string) => normSubj(s);
         const found = subjects.find(su => String(su.id) === String(g.subjectId));
         const name = found?.name || (g.subjectId ? String(g.subjectId) : '');
-        if (name !== subjectFilter) return false;
+        if (norm(name) !== norm(subjectFilter)) return false;
       }
       if (semester !== 'all') {
         // Usar primero la fecha propia de la calificación (gradedAt) y luego la fecha de creación de la tarea/evaluación
@@ -1660,11 +1871,11 @@ export default function GradesPage() {
           if (!start || !end) return false;
           if (!(dt >= start && dt <= end)) return false;
         } else {
-          // Fallback por mes si no hay config guardada
+          // Ventanas fijas solicitadas: 1er Semestre = Mar(2)–Jun(5); 2do Semestre = Jul(6)–Dic(11)
           const dt = new Date(createdTs);
           const m = dt.getMonth();
-          if (semester === '1' && m > 5) return false; // Ene(0)..Jun(5)
-          if (semester === '2' && m < 6) return false; // Jul(6)..Dic(11)
+          if (semester === '1' && (m < 2 || m > 5)) return false; // Mar..Jun
+          if (semester === '2' && (m < 6 || m > 11)) return false; // Jul..Dic
         }
       }
       if (user?.role === 'student' && String(g.studentId) !== String((user as any).id)) return false;
@@ -1682,7 +1893,7 @@ export default function GradesPage() {
       const cb = b.gradedAt ?? createdMap.get(String(b.testId));
       return ca - cb;
     });
-  }, [grades, visibleSectionIds, subjectFilter, semester, semestersCfg, user, allowed, subjects, studentFilter, refreshTick]);
+  }, [grades, visibleSectionIds, subjectFilter, semester, semestersCfg, user, allowed, subjects, studentFilter, refreshTick, isSQLConnected, activitiesSQL]);
 
   // Índice N1..N10 por estudiante (mantenido para otros usos)
   const gradeMap = useMemo(() => {
@@ -1812,6 +2023,19 @@ export default function GradesPage() {
         const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
         list.forEach(n => { if (n) set.add(norm(String(n))); });
       });
+      // Extender con asignaturas detectadas desde actividades SQL para secciones visibles
+      try {
+        if (isSQLConnected && Array.isArray(activitiesSQL) && activitiesSQL.length) {
+          activitiesSQL.forEach((a: any) => {
+            const secId = a?.sectionId ? String(a.sectionId) : null;
+            if (!secId || !visibleSectionIds.has(secId)) return;
+            if (!teacherSubjectsBySection.has(secId)) teacherSubjectsBySection.set(secId, new Set<string>());
+            const set = teacherSubjectsBySection.get(secId)!;
+            const name = a.subjectName || a.subjectId || 'General';
+            set.add(norm(String(name)));
+          });
+        }
+      } catch {}
     }
 
     return list.filter(task => {
@@ -1887,7 +2111,16 @@ export default function GradesPage() {
           if (!subjOk) return false;
         }
       }
-      if (subjectFilter !== 'all' && String(task.subject || '').toLowerCase() !== subjectFilter.toLowerCase()) return false;
+      if (subjectFilter !== 'all') {
+        const norm = (s: string) => String(s||'')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/\s+/g,' ')
+          .trim();
+        const tname = String(task.subject || '');
+        if (norm(tname) !== norm(subjectFilter)) return false;
+      }
       if (studentFilter !== 'all' && task.assignedTo === 'student') {
         const ids = (task.assignedStudentIds || []).map(String);
         if (!ids.includes(String(studentFilter))) return false;
@@ -1900,14 +2133,15 @@ export default function GradesPage() {
           if (!start || !end) return false;
           if (!(dt >= start && dt <= end)) return false;
         } else {
+          // Ventanas fijas: Mar(2)–Jun(5) y Jul(6)–Dic(11)
           const m = ref.getMonth();
-          if (semester === '1' && m > 5) return false;
-          if (semester === '2' && m < 6) return false;
+          if (semester === '1' && (m < 2 || m > 5)) return false;
+          if (semester === '2' && (m < 6 || m > 11)) return false;
         }
       }
       return true;
     }).sort((a,b)=> new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-  }, [timelineTasks, visibleSectionIds, subjectFilter, semester, semestersCfg, comboSectionId, cascadeCourseId, cascadeSectionId, levelFilter, studentFilter, sections, courses, studentAssignments]);
+  }, [timelineTasks, visibleSectionIds, subjectFilter, semester, semestersCfg, comboSectionId, cascadeCourseId, cascadeSectionId, levelFilter, studentFilter, sections, courses, studentAssignments, user, teacherAssignments, isSQLConnected, activitiesSQL]);
 
   // Construcción de calificaciones visibles (máx 10 por grupo) alineada con la tabla
   // (Eliminado visibleGradesCalc legacy)
@@ -2017,23 +2251,81 @@ export default function GradesPage() {
             return { ...item, originalId: base, id: `${base}__dup${seen}` };
         });
       };
-      // Cargar tareas (NO deduplicar; preservar filas repetidas)
-      const tasks = ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-tasks') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-tasks') || '[]') : []);
-      // Cargar evaluaciones
-      const evaluations = ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]') : []);
-      // Cargar pruebas (todas las claves)
-      const tests: any[] = (() => {
-        const acc: any[] = [];
-        try {
-          for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (!key || !key.startsWith('smart-student-tests')) continue;
-            const arr = JSON.parse(localStorage.getItem(key) || '[]');
-            if (Array.isArray(arr)) acc.push(...arr);
-          }
-        } catch {}
-        return ensureUnique(acc);
-      })();
+      // Cargar desde SQL si está conectado; si no, LocalStorage
+      const tasks = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'tarea').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Tarea'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'pending'),
+            priority: 'medium',
+            taskType: 'tarea' as const,
+          })))
+        : ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-tasks') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-tasks') || '[]') : []);
+      const evaluations = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'evaluacion').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Evaluación'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'finished'),
+            priority: 'medium',
+            taskType: 'evaluacion' as const,
+          })))
+        : ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]') : []);
+      const tests: any[] = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'prueba').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Prueba'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: toIso(a.createdAt || Date.now()),
+            createdAt: toIso(a.createdAt || Date.now()),
+            status: 'pending',
+            priority: 'medium',
+            taskType: 'prueba' as const,
+            topic: String(a.title || ''),
+          })))
+        : (() => {
+            const acc: any[] = [];
+            try {
+              for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (!key || !key.startsWith('smart-student-tests')) continue;
+                const arr = JSON.parse(localStorage.getItem(key) || '[]');
+                if (Array.isArray(arr)) acc.push(...arr);
+              }
+            } catch {}
+            return ensureUnique(acc);
+          })();
   const { LocalStorageManager } = require('@/lib/education-utils');
   const grades = (LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[]) || [];
       
@@ -2241,6 +2533,8 @@ export default function GradesPage() {
     courses,
   // Fallback derivado de notas
   filteredGrades,
+  isSQLConnected,
+  activitiesSQL,
   ]);
 
   // Mapa rápido de resultados de evaluaciones (taskId + studentId/username)
@@ -2770,8 +3064,20 @@ export default function GradesPage() {
                               const found = subjects.find(su => String(su.id) === String(g.subjectId));
                               return found?.name || (g.subjectId ? String(g.subjectId) : '');
                             };
-                            // Filtro por asignatura (si corresponde)
-                            const listBySubject = listAll.filter(g => (subjectFilter === 'all' ? nameOf(g) === subjName : true));
+                            // Filtro por asignatura (si corresponde) usando comparación normalizada (ignora tildes/plural)
+                            const normName = (s?: string) => {
+                              const base = String(s || 'General')
+                                .normalize('NFD')
+                                .replace(/[\u0300-\u036f]/g, '')
+                                .toLowerCase()
+                                .replace(/\s+/g, ' ')
+                                .trim();
+                              return base.endsWith('s') ? base.slice(0, -1) : base;
+                            };
+                            const listBySubject = listAll.filter(g => {
+                              if (subjectFilter !== 'all') return true; // ya filtra arriba cuando hay subjectFilter
+                              return normName(nameOf(g)) === normName(subjName);
+                            });
                             // Alinear con N1..N10 según orden de tareas/evaluaciones/pruebas por asignatura+sección
                             const normSubj = (s?: string) => {
                               const base = String(s || 'General')
@@ -2892,7 +3198,6 @@ export default function GradesPage() {
                                           {pendingTask ? (
                                             <span
                                               className={`inline-flex items-center justify-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${bubble.bg} ${bubble.text}`}
-                                              title={`${bubble.title} • ${pendingTask.title || pendingTask.topic || 'Sin título'} • ${formatDate(pendingTask.createdAt)}`}
                                               aria-label={`${bubble.title}; título: ${pendingTask.title || pendingTask.topic || 'Sin título'}; fecha de creación: ${formatDate(pendingTask.createdAt)}`}
                                             >
                                               {`N${i + 1}`}

@@ -29,13 +29,16 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { LocalStorageManager, UsernameGenerator, EducationCodeGenerator, EducationAutomation } from '@/lib/education-utils';
 import { getGradingConfig, toPercentFromConfigured } from '@/lib/grading';
-import { getAllAvailableSubjects, getSubjectsForLevel, SubjectColor } from '@/lib/subjects-colors';
+import { getAllAvailableSubjects, getSubjectsForLevel, SubjectColor, getSubjectColor } from '@/lib/subjects-colors';
 import { SystemConfig } from '@/types/education';
 import { validateRut, cleanRut } from '@/lib/rut';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
 import { UserFormDialog } from './UserFormDialog';
 import NewYearDialog from './NewYearDialog';
+import { useGradesSQL } from '@/hooks/useGradesSQL';
+import GradesImportProgress from '@/components/admin/GradesImportProgress';
+import GradesDeleteProgress from '@/components/admin/GradesDeleteProgress';
 
 export default function Configuration() {
   const { toast } = useToast();
@@ -57,6 +60,33 @@ export default function Configuration() {
   const [showGradesProgress, setShowGradesProgress] = useState(false);
   const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string }>({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
   const gradesImportCancelRef = useRef(false);
+  
+  // ====== SQL: estados y handlers aislados ======
+  const {
+    isConnected: isSQLConnected,
+    uploadProgress: sqlProgress,
+    isUploading: isSQLUploading,
+    deleteProgress: sqlDeleteProgress,
+    gradesCount,
+    totalGrades,
+    uploadGradesToSQL,
+    uploadActivitiesToSQL,
+    deleteGradesByYear: deleteSQLByYear,
+    clearAllSQLData,
+    resetProgress,
+    resetDeleteProgress,
+    countGradesByYear,
+    countAllGrades,
+  } = useGradesSQL();
+  const [showSQLModal, setShowSQLModal] = useState(false);
+
+  // Cargar contadores de calificaciones SQL al inicio y cuando cambie el año
+  useEffect(() => {
+    if (isSQLConnected) {
+      countGradesByYear(selectedYear);
+      countAllGrades();
+    }
+  }, [isSQLConnected, selectedYear, countGradesByYear, countAllGrades]);
   // Utilidades auxiliares reintroducidas (stubs simplificados) para evitar errores de compilación tras refactor
   const safeGet = <T,>(key: string, fallback: T): T => {
     try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return (v ?? fallback) as T; } catch { return fallback; }
@@ -115,6 +145,419 @@ export default function Configuration() {
     const headers = ['nombre','rut','curso','seccion','asignatura','tipo','fecha','nota'];
     const blob = new Blob([headers.join(',')+'\n'], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'plantilla-calificaciones.csv'; a.click();
+  };
+
+  // Normalizador de texto para arreglar mojibake de UTF-8 mal decodificado (ej: MatemÃ¡ticas → Matemáticas)
+  const fixMojibake = (val: any): string => {
+    try {
+      let s = String(val ?? '');
+      if (!s) return s;
+      const map: Record<string, string> = {
+        'Ã¡': 'á', 'Ã©': 'é', 'Ã­': 'í', 'Ã³': 'ó', 'Ãº': 'ú',
+        'Ã': 'Á', 'Ã‰': 'É', 'Ã': 'Í', 'Ã“': 'Ó', 'Ãš': 'Ú',
+        'Ã±': 'ñ', 'Ã‘': 'Ñ', 'Ã¼': 'ü', 'Ãœ': 'Ü',
+        'Â¿': '¿', 'Â¡': '¡', 'Â°': '°', 'Âº': 'º', 'Âª': 'ª',
+      };
+      // Reemplazar todas las apariciones conocidas
+      const pattern = /(Ã¡|Ã©|Ã­|Ã³|Ãº|Ã|Ã‰|Ã|Ã“|Ãš|Ã±|Ã‘|Ã¼|Ãœ|Â¿|Â¡|Â°|Âº|Âª)/g;
+      s = s.replace(pattern, (m) => map[m] || m);
+      // Limpiezas adicionales comunes en CSVs con doble-espaciado
+      s = s.replace(/\s+/g, ' ').trim();
+      return s;
+    } catch { return String(val ?? ''); }
+  };
+
+  // Parseo robusto de fechas disponible para todos los handlers (incluye serial Excel)
+  const parseFechaCSV = (raw?: string | number): string => {
+    try {
+      if (raw == null) return new Date().toISOString();
+      if (typeof raw === 'number' && isFinite(raw)) {
+        // Serial de Excel ~ días desde 1899-12-30
+        if (raw > 40000 && raw < 80000) {
+          const epoch = new Date(Date.UTC(1899, 11, 30));
+          const dt = new Date(epoch.getTime() + raw * 86400000);
+          if (isFinite(dt.getTime())) return dt.toISOString();
+        }
+      }
+      const val = String(raw).trim();
+      if (!val) return new Date().toISOString();
+      // DD-MM-YYYY o DD/MM/YYYY
+      let m = val.match(/^([0-3]?\d)[\/\-]([0-1]?\d)[\/\-](\d{4})$/);
+      if (m) {
+        const d = parseInt(m[1], 10);
+        const mm = parseInt(m[2], 10) - 1;
+        const y = parseInt(m[3], 10);
+        const dt = new Date(y, mm, d, 12, 0, 0, 0);
+        if (isFinite(dt.getTime())) return dt.toISOString();
+      }
+      // YYYY-MM-DD o YYYY/MM/DD
+      m = val.match(/^(\d{4})[\-\/]([0-1]?\d)[\-\/]([0-3]?\d)$/);
+      if (m) {
+        const y = parseInt(m[1], 10);
+        const mm = parseInt(m[2], 10) - 1;
+        const d = parseInt(m[3], 10);
+        const dt = new Date(y, mm, d, 12, 0, 0, 0);
+        if (isFinite(dt.getTime())) return dt.toISOString();
+      }
+      // Fallback: Date.parse
+      const nat = new Date(val);
+      if (isFinite(nat.getTime())) return nat.toISOString();
+      return new Date().toISOString();
+    } catch { return new Date().toISOString(); }
+  };
+
+  // ====== Funciones SQL para carga masiva ======
+  const parseCSVforSQL = (text: string) => {
+    // Normalizar saltos de línea SIN eliminar tildes/ñ (preservar nombres originales)
+    // Cualquier corrección de mojibake se hará a nivel de campo con fixMojibake
+    const cleanText = text
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+
+    const lines = cleanText.split('\n').filter(l => l.trim());
+    
+    // Parser CSV mejorado que maneja comillas y caracteres especiales
+    const parseCSVLine = (line: string): string[] => {
+      const result: string[] = [];
+      let current = '';
+      let inQuotes = false;
+      let i = 0;
+      
+      while (i < line.length) {
+        const char = line[i];
+        const nextChar = line[i + 1];
+        
+        if (char === '"') {
+          if (inQuotes && nextChar === '"') {
+            // Comilla escapada
+            current += '"';
+            i += 2;
+          } else {
+            // Inicio o fin de comillas
+            inQuotes = !inQuotes;
+            i++;
+          }
+        } else if (char === ',' && !inQuotes) {
+          // Separador de columna
+          result.push(current.trim());
+          current = '';
+          i++;
+        } else {
+          current += char;
+          i++;
+        }
+      }
+      
+      // Agregar el último campo
+      result.push(current.trim());
+      
+      // Limpiar comillas de los campos
+      return result.map(field => {
+        field = field.trim();
+        if (field.startsWith('"') && field.endsWith('"')) {
+          field = field.slice(1, -1).replace(/""/g, '"');
+        }
+        return field;
+      });
+    };
+    
+    if (lines.length === 0) {
+      throw new Error('El archivo CSV está vacío');
+    }
+    
+    // Parsear headers
+    const headers = parseCSVLine(lines[0]).map(h => h.toLowerCase().trim());
+    
+    // Validar que hay headers
+    if (headers.length === 0) {
+      throw new Error('No se encontraron columnas en el archivo CSV');
+    }
+    
+    // Parsear filas de datos
+    const rows = lines.slice(1).map((line, index) => {
+      const fields = parseCSVLine(line);
+      const row: any = {};
+      
+      // Mapear campos a headers
+      headers.forEach((header, i) => {
+        row[header] = fields[i] || '';
+      });
+      
+      // Validar que la fila tiene al menos algunos datos
+      const hasData = Object.values(row).some(val => String(val).trim() !== '');
+      if (!hasData && line.trim() !== '') {
+        console.warn(`Fila ${index + 2} parece estar vacía o mal formateada: "${line}"`);
+      }
+      
+      return row;
+    });
+    
+    console.log(`📊 CSV parseado: ${headers.length} columnas, ${rows.length} filas`);
+    console.log(`📋 Headers encontrados:`, headers);
+    console.log(`📄 Primeras 3 filas:`, rows.slice(0, 3));
+    
+    return { headers, rows };
+  };
+
+  const handleUploadGradesSQL = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target?.files?.[0]; 
+    if (!file) return;
+    
+    try {
+      setShowSQLModal(true);
+      
+      // Leer archivo con codificación UTF-8
+      const text = await file.text();
+      console.log(`📁 Archivo cargado: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
+      
+      const { headers, rows } = parseCSVforSQL(text);
+
+      // Construir catálogos por año seleccionado para mapear a IDs internos
+      const norm = (s: any) => String(s || '')
+        .normalize('NFD').replace(/\p{Diacritic}/gu, '')
+        .toLowerCase()
+        .replace(/\bsecci[oó]n\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const year = selectedYear;
+  const courses = LocalStorageManager.getCoursesForYear(year) || [];
+  const sections = LocalStorageManager.getSectionsForYear(year) || [];
+  let subjects = LocalStorageManager.getSubjectsForYear(year) || [];
+      const students = LocalStorageManager.getStudentsForYear(year) || [];
+      const studentAssignments = LocalStorageManager.getStudentAssignmentsForYear(year) || [];
+      const courseByName = new Map<string, any>(courses.map((c: any) => [norm(c.name), c] as const));
+      const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => String(s.courseId) === String(c.id))]));
+      const subjectByName = new Map<string, any>(subjects.map((s: any) => [norm(s.name), s] as const));
+
+      // Asegurar que una asignatura exista en el catálogo del año; crearla si falta
+      const ensureSubjectForYear = (nameRaw: string, courseId?: string | null) => {
+        const name = fixMojibake(String(nameRaw || '').trim());
+        if (!name) return null as any;
+        const key = norm(name);
+        let found = subjectByName.get(key);
+        if (found) return found;
+        try {
+          const color = getSubjectColor(name);
+          const now = new Date();
+          const newSubject = {
+            id: crypto.randomUUID(),
+            uniqueCode: EducationCodeGenerator.generateSubjectCode(),
+            name,
+            abbreviation: color.abbreviation,
+            description: `Asignatura generada automáticamente desde importación (${name})`,
+            courseId: courseId ? String(courseId) : (courses[0]?.id ? String(courses[0].id) : ''),
+            color: color.color,
+            bgColor: color.bgColor,
+            textColor: color.textColor,
+            createdAt: now,
+            updatedAt: now,
+          } as any;
+          subjects = [...subjects, newSubject];
+          LocalStorageManager.setSubjectsForYear(year, subjects);
+          subjectByName.set(key, newSubject);
+          return newSubject;
+        } catch {
+          return null as any;
+        }
+      };
+      const cleanRUT = (rut: string) => {
+        try { return cleanRut(rut) || String(rut).replace(/\./g, '').toLowerCase(); } catch { return String(rut).replace(/\./g, '').toLowerCase(); }
+      };
+      const studentByRut = new Map<string, any>(students.map((s: any) => [cleanRUT(String(s.rut || '')), s] as const));
+      const studentByName = new Map<string, any>(students.map((s: any) => [norm(s.displayName || s.name || s.username), s] as const));
+      const sectionForStudent = (sid: string): string | null => {
+        const asg = studentAssignments.find((a: any) => String(a.studentId) === String(sid) || String(a.studentUsername) === String(sid));
+        return asg?.sectionId ? String(asg.sectionId) : null;
+      };
+      
+      // Función helper mejorada para obtener valores
+      const get = (obj: any, keys: string[]): string => {
+        const key = Object.keys(obj).find(k => 
+          keys.some(searchKey => 
+            String(k).toLowerCase().trim().includes(searchKey.toLowerCase())
+          )
+        );
+        const value = key ? String(obj[key]).trim() : '';
+        return value;
+      };
+      
+      console.log(`🔍 Procesando ${rows.length} filas...`);
+
+      // 1) Preproceso: normalizar filas y agrupar por actividad base (día/tipo/asignatura/curso/sección + hint opcional)
+      type RowInfo = {
+        rowNumber: number;
+        student: any;
+        courseId: string | null;
+        sectionId: string | null;
+        subjectId: string | null;
+        subjectName: string;
+        tipoNorm: 'tarea' | 'prueba' | 'evaluacion';
+        fechaISO: string;
+        dayKey: string;
+        score: number;
+        titleHint?: string;
+      };
+      const groups = new Map<string, { baseKey: string; rows: RowInfo[] }>();
+
+      rows.forEach((row: any, index: number) => {
+        const rowNumber = index + 2;
+        // Campos base
+        const nombre = get(row, ['nombre', 'name', 'estudiante', 'student', 'alumno']);
+        const rut = get(row, ['rut', 'id', 'cedula', 'identificacion']);
+        const curso = get(row, ['curso', 'course', 'grade', 'nivel', 'grado']);
+        const seccion = get(row, ['seccion', 'sección', 'section', 'sala']);
+        const asignatura = fixMojibake(get(row, ['asignatura', 'subject', 'materia', 'subject_name']));
+    const fecha = get(row, ['fecha', 'date', 'timestamp']);
+        const tipo = get(row, ['tipo', 'type', 'categoria', 'category']);
+        const nota = get(row, ['nota', 'score', 'calificacion', 'grade', 'puntos', 'calificación']);
+        const titleHintRaw = get(row, ['actividad', 'titulo', 'título', 'detalle', 'descripcion', 'descripción', 'unidad', 'nro', 'numero', 'bloque', 'periodo', 'bloque_horario', 'hora']);
+
+        if (index < 3) {
+          console.log(`📝 Fila ${rowNumber}:`, { nombre, rut, curso, seccion, asignatura, fecha, tipo, nota, titleHintRaw });
+        }
+
+        if (!nombre && !rut) throw new Error(`Fila ${rowNumber}: Falta Nombre o RUT`);
+        if (!curso || !asignatura || !nota) throw new Error(`Fila ${rowNumber}: Falta Curso/Asignatura/Nota`);
+
+        // Nota → 0..100
+        const notaLimpia = String(nota).replace(/,/g, '.');
+        const mFrac = notaLimpia.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+        const mPct = notaLimpia.match(/(\d+(?:\.\d+)?)\s*%/);
+        let scoreNum: number | null = null;
+        if (mFrac) { const num = parseFloat(mFrac[1]); const den = parseFloat(mFrac[2]); scoreNum = den > 0 ? (num/den)*100 : null; }
+        else if (mPct) { scoreNum = parseFloat(mPct[1]); }
+        else { const raw = parseFloat(notaLimpia.replace(/[^\d.-]/g, '')); scoreNum = isNaN(raw) ? null : raw; }
+        if (scoreNum == null || !isFinite(scoreNum)) throw new Error(`Fila ${rowNumber}: Nota inválida: ${nota}`);
+        if (scoreNum < 0 || scoreNum > 100) throw new Error(`Fila ${rowNumber}: Nota fuera de rango (0-100): ${scoreNum}`);
+
+        // Fecha → ISO (robusto)
+        const fechaISO = parseFechaCSV(fecha);
+        const d = new Date(fechaISO);
+        const dayKey = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+
+        // Mapear IDs
+        const courseObj = curso ? courseByName.get(norm(curso)) : null;
+        if (!courseObj) throw new Error(`Fila ${rowNumber}: Curso no encontrado: ${curso}`);
+        const secs = sectionsByCourse.get(String(courseObj.id)) || [];
+        const secObj = seccion ? secs.find((s: any) => norm(s.name) === norm(seccion)) : null;
+  let subjObj = asignatura ? subjectByName.get(norm(asignatura)) : null;
+        if (!subjObj && asignatura) {
+          subjObj = ensureSubjectForYear(asignatura, courseObj?.id);
+        }
+        const studentObj = (function(){
+          if (rut) {
+            const byRut = studentByRut.get(cleanRUT(rut));
+            if (byRut) return byRut;
+          }
+          return studentByName.get(norm(nombre));
+        })();
+        if (!studentObj) throw new Error(`Fila ${rowNumber}: Estudiante no encontrado (${nombre || rut})`);
+
+        const sectionId = secObj?.id ? String(secObj.id) : (sectionForStudent(String(studentObj.id)) || null);
+        const tipoNorm = ((tipo || 'tarea').toLowerCase().includes('tarea') ? 'tarea' : (String(tipo||'').toLowerCase().includes('prueba') ? 'prueba' : 'evaluacion')) as RowInfo['tipoNorm'];
+        const titleHint = titleHintRaw ? norm(titleHintRaw) : '';
+        const baseKey = `${tipoNorm}|${norm(asignatura)}|${courseObj?.id || ''}|${sectionId || ''}|${dayKey}|${titleHint}`;
+
+        const info: RowInfo = {
+          rowNumber,
+          student: studentObj,
+          courseId: courseObj?.id ? String(courseObj.id) : null,
+          sectionId,
+          subjectId: subjObj?.id ? String(subjObj.id) : (asignatura || null),
+          subjectName: asignatura || (subjObj?.name ?? 'General'),
+          tipoNorm,
+          fechaISO,
+          dayKey,
+          score: Math.round(scoreNum * 100) / 100,
+          titleHint: titleHint || undefined,
+        };
+
+        if (!groups.has(baseKey)) groups.set(baseKey, { baseKey, rows: [] });
+        groups.get(baseKey)!.rows.push(info);
+      });
+
+      // 2) Para cada grupo base, crear instancias secuenciales por ocurrencia (i1, i2, ...)
+      const grades: any[] = [];
+      const activities: any[] = [];
+      groups.forEach(({ baseKey, rows }) => {
+        // Hash base + construir mapa por estudiante
+        const hash = (() => { let h = 0; for (const c of baseKey) { h = (h*31 + c.charCodeAt(0)) >>> 0; } return h.toString(36); })();
+        const byStudent = new Map<string, RowInfo[]>();
+        rows.forEach(r => {
+          const sid = String(r.student.id);
+          if (!byStudent.has(sid)) byStudent.set(sid, []);
+          byStudent.get(sid)!.push(r);
+        });
+        // Orden por fecha de fila (aunque todas comparten día, mantiene consistencia)
+        byStudent.forEach(list => list.sort((a,b)=> a.fechaISO.localeCompare(b.fechaISO)));
+        const maxOcc = Math.max(1, ...Array.from(byStudent.values()).map(v => v.length));
+        for (let occ = 1; occ <= maxOcc; occ++) {
+          const testId = occ === 1 ? `sql-${hash}` : `sql-${hash}-i${occ}`;
+          let activityCreated = false;
+          byStudent.forEach((list, studentId) => {
+            const r = list[occ-1];
+            if (!r) return;
+            const student = r.student;
+            const rec = {
+              id: `${testId}-${student.id}`,
+              testId,
+              studentId: String(student.id),
+              studentName: student.displayName || student.name || student.username,
+              score: r.score,
+              courseId: r.courseId,
+              sectionId: r.sectionId,
+              subjectId: r.subjectId,
+                title: `${r.tipoNorm}: ${r.subjectName}` + (occ>1 ? ` #${occ}` : ''),
+              gradedAt: r.fechaISO,
+              year: selectedYear,
+              type: r.tipoNorm,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            };
+            grades.push(rec);
+            if (!activityCreated) {
+              activities.push({
+                id: testId,
+                taskType: r.tipoNorm,
+                title: `${r.tipoNorm}: ${r.subjectName}` + (occ>1 ? ` #${occ}` : ''),
+                subjectId: r.subjectId,
+                subjectName: r.subjectName,
+                courseId: r.courseId,
+                sectionId: r.sectionId,
+                createdAt: r.fechaISO,
+                startAt: r.fechaISO,
+                openAt: r.fechaISO,
+                dueDate: r.fechaISO,
+                status: r.tipoNorm === 'evaluacion' ? 'completed' : 'finished',
+                assignedById: 'system',
+                assignedByName: 'System',
+                year: selectedYear,
+              });
+              activityCreated = true;
+            }
+          });
+        }
+      });
+
+      console.log(`✅ ${grades.length} calificaciones procesadas correctamente`);
+      console.log(`🫧 ${activities.length} actividades generadas`);
+
+      // 3) Enviar a SQL: primero actividades, luego calificaciones
+      if (activities.length) { await uploadActivitiesToSQL(activities as any); }
+      await uploadGradesToSQL(grades as any);
+      try { window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { year: selectedYear, added: activities.length } })); } catch {}
+      
+    } catch (e: any) {
+      console.error('❌ Error en carga SQL:', e);
+      toast({ 
+        title: 'Error en carga SQL', 
+        description: e?.message || 'Revisa el formato del archivo CSV', 
+        variant: 'destructive' 
+      });
+      setShowSQLModal(false);
+    } finally {
+      e.target.value = '';
+    }
   };
   const exportStudentAssignmentsExcel = () => {
     // Placeholder mínimo; implementación previa probablemente eliminada en refactor
@@ -189,12 +632,45 @@ export default function Configuration() {
   const year = selectedYear;
   const courses = LocalStorageManager.getCoursesForYear(year) || [];
   const sections = LocalStorageManager.getSectionsForYear(year) || [];
-  const subjects = LocalStorageManager.getSubjectsForYear(year) || [];
+  let subjects = LocalStorageManager.getSubjectsForYear(year) || [];
   const students = LocalStorageManager.getStudentsForYear(year) || [];
 
   const courseByName = new Map<string, any>(courses.map((c: any) => [normalize(c.name), c] as const));
   const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => s.courseId === c.id)]));
   const subjectByName = new Map<string, any>(subjects.map((s: any) => [normalize(s.name), s] as const));
+
+  // Asegurar que una asignatura exista en el catálogo del año; crearla si falta (flujo LocalStorage)
+  const ensureSubjectForYear = (nameRaw: string, courseId?: string | null) => {
+    const name = fixMojibake(String(nameRaw || '').trim());
+    if (!name) return null as any;
+    const key = normalize(name);
+    let found = subjectByName.get(key);
+    if (found) return found;
+    try {
+      const color = getSubjectColor(name);
+      const now = new Date();
+      const newSubject = {
+        id: crypto.randomUUID(),
+        uniqueCode: EducationCodeGenerator.generateSubjectCode(),
+        name,
+        abbreviation: color.abbreviation,
+        description: `Asignatura generada automáticamente desde importación (${name})`,
+        courseId: courseId ? String(courseId) : (courses[0]?.id ? String(courses[0].id) : ''),
+        color: color.color,
+        bgColor: color.bgColor,
+        textColor: color.textColor,
+        createdAt: now,
+        updatedAt: now,
+      } as any;
+      subjects = [...subjects, newSubject];
+      LocalStorageManager.setSubjectsForYear(year, subjects);
+      subjectByName.set(key, newSubject);
+      try { window.dispatchEvent(new CustomEvent('subjectsChanged', { detail: { year, added: 1, name } })); } catch {}
+      return newSubject;
+    } catch {
+      return null as any;
+    }
+  };
   const studentByRut = new Map<string, any>(students.map((s: any) => [String(s.rut || '').replace(/\./g, '').toLowerCase(), s] as const));
   const studentByName = new Map<string, any>(students.map((s: any) => [normalize(s.name), s] as const));
 
@@ -258,7 +734,7 @@ export default function Configuration() {
         const rutRaw = get(row, ['rut']);
         const curso = get(row, ['curso','course']);
         const seccion = get(row, ['seccion','sección','section']);
-        const asignatura = get(row, ['asignatura','materia','subject']);
+  const asignatura = fixMojibake(get(row, ['asignatura','materia','subject']));
         const tipo = get(row, ['tipo','type']);
         const fecha = get(row, ['fecha','date']);
         const notaRaw = get(row, ['nota','grade','score']);
@@ -268,7 +744,10 @@ export default function Configuration() {
         if (!course) { errors.push(`Fila ${i}: Curso no encontrado: ${curso}`); continue; }
         const secs: any[] = sectionsByCourse.get(String(course.id)) || [];
         const section: any = seccion ? secs.find((s: any) => normalize(s.name) === normalize(seccion)) : null;
-        const subject: any = subjectByName.get(normalize(asignatura));
+        let subject: any = subjectByName.get(normalize(asignatura));
+        if (!subject && asignatura) {
+          subject = ensureSubjectForYear(asignatura, String(course.id));
+        }
         const student: any = rutRaw
           ? studentByRut.get(String(rutRaw).replace(/\./g, '').toLowerCase())
           : studentByName.get(normalize(nombre));
@@ -413,6 +892,8 @@ export default function Configuration() {
   // Confirmaciones (modales) para borrado en Carga Masiva
   const [showConfirmDeleteActivities, setShowConfirmDeleteActivities] = useState(false);
   const [showConfirmDeleteAttendance, setShowConfirmDeleteAttendance] = useState(false);
+  const [showConfirmDeleteSQL, setShowConfirmDeleteSQL] = useState(false);
+  const [showDeleteSQLProgress, setShowDeleteSQLProgress] = useState(false);
   // Nuevo: confirmación de importación dentro del proyecto (no Chrome)
   const [showImportConfirmDialog, setShowImportConfirmDialog] = useState(false);
   const [pendingImportData, setPendingImportData] = useState<any | null>(null);
@@ -4844,41 +5325,121 @@ export default function Configuration() {
   <Card className="h-full">
         <CardHeader>
           <CardTitle className="flex items-center w-full">
-            <Upload className="w-5 h-5 mr-2" />
-            {t('configBulkTasksEvaluationsTitle', 'Carga masiva: Calificaciones')}
-            <span className="ml-auto text-[10px] font-semibold px-2 py-1 rounded bg-blue-600/20 text-blue-700 dark:text-blue-300 border border-blue-400/40" title={t('records','Registros')}>
-              {gradeCount}
+            <Database className="w-5 h-5 mr-2" />
+            {t('configBulkTasksEvaluationsTitle', 'Carga masiva: Calificaciones (SQL)')}
+            <span 
+              className={`ml-auto text-[10px] font-semibold px-2 py-1 rounded border ${isSQLConnected ? 'bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 border-emerald-400/40' : 'bg-red-600/20 text-red-700 dark:text-red-300 border-red-400/40'}`}
+              title={isSQLConnected ? t('sqlConnected','SQL Conectado') : t('sqlDisconnected','SQL Desconectado')}
+            >
+              {isSQLConnected ? '✅ SQL' : '❌ SQL'}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent>
       <div className="p-4 border rounded-lg flex flex-col h-full">
             <p className="text-sm text-muted-foreground mb-3">
-              {t('configBulkTasksEvaluationsDesc', 'Registra calificaciones (notas de tareas y evaluaciones) por curso y sección desde Excel.')}
+              {t('configBulkTasksEvaluationsDesc', '🗄️ Registra calificaciones directamente en la base de datos SQL. Ventana con focus permanente, logs y cronómetro hasta completar la carga.')}
             </p>
-            <input type="file" accept=".xlsx,.xls" onChange={handleBulkTasksEvaluationsUpload} className="hidden" id="excel-tasksevals-file" />
-            {/* Nueva importación de notas */}
-            <input type="file" accept=".csv" onChange={handleBulkGradesUpload} className="hidden" id="excel-grades-file" />
+            
+            {/* Aviso de migración SQL */}
+            <div className="bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-md p-3 mb-3">
+              <div className="flex items-start gap-2">
+                <Database className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-medium text-blue-700 dark:text-blue-300 mb-1">
+                    {t('sqlMigrationTitle', 'Migración SQL Completada')}
+                  </p>
+                  <p className="text-xs text-blue-600 dark:text-blue-400">
+                    {t('sqlMigrationDesc', 'Las calificaciones ahora se guardan en base de datos SQL para evitar límites de almacenamiento LocalStorage y mejorar el rendimiento.')}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Contador de calificaciones cargadas */}
+            <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <GraduationCap className="w-4 h-4 text-emerald-600" />
+                  <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    {t('gradesCounter', 'Calificaciones en SQL')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-xs">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    <strong>{selectedYear}:</strong> {gradesCount?.year === selectedYear ? gradesCount.count.toLocaleString() : '0'} registros
+                  </span>
+                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
+                    <strong>Total:</strong> {totalGrades.toLocaleString()} registros
+                  </span>
+                </div>
+              </div>
+              {(gradesCount?.count || 0) === 0 && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1 ml-6">
+                  {t('noGradesFound', 'No hay calificaciones cargadas para este año')}
+                </p>
+              )}
+            </div>
+
+            <input type="file" accept=".csv" onChange={handleUploadGradesSQL} className="hidden" id="sql-grades-file" />
+            
+            {/* Modal de progreso SQL con focus permanente, logs y cronómetro */}
+            <GradesImportProgress
+              open={showSQLModal || Boolean(sqlProgress)}
+              progress={sqlProgress as any}
+              onClose={() => { setShowSQLModal(false); try { resetProgress(); } catch {} }}
+              title={t('sqlGradesImportTitle','🗄️ Carga Masiva: Calificaciones → SQL')}
+            />
+            <GradesDeleteProgress
+              open={showDeleteSQLProgress}
+              onOpenChange={(v) => {
+                setShowDeleteSQLProgress(v);
+                if (!v) {
+                  try { resetDeleteProgress(); } catch {}
+                }
+              }}
+              year={selectedYear}
+              progress={sqlDeleteProgress as any}
+            />
             <div className="mt-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
-                <Button onClick={downloadGradesTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200" title={t('downloadTemplate','Descargar Plantilla')}>
-                  <Download className="w-4 h-4 mr-2" /> {t('downloadTemplate','Descargar Plantilla')}
+                <Button onClick={downloadGradesTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200" title={t('downloadTemplate','Descargar Plantilla CSV')}>
+                  <Download className="w-4 h-4 mr-2" /> {t('downloadTemplate','Plantilla CSV')}
                 </Button>
-                <Button onClick={() => document.getElementById('excel-grades-file')?.click()} variant="outline" className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200" title={t('configUploadTasksEvaluationsExcel','Subir Calificaciones')}>
-                  <Upload className="w-4 h-4 mr-2" /> {t('configUploadTasksEvaluationsExcel','Subir Calificaciones')}
+                <Button 
+                  onClick={() => document.getElementById('sql-grades-file')?.click()} 
+                  variant="outline" 
+                  disabled={isSQLUploading || !isSQLConnected}
+                  className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200" 
+                  title={t('uploadToSQL','Subir Calificaciones a SQL')}
+                >
+                  <Upload className="w-4 h-4 mr-2" /> 
+                  {isSQLUploading ? t('processing','Procesando...') : t('uploadToSQL','Subir a SQL')}
                 </Button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
                 <Button onClick={exportStudentAssignmentsExcel} variant="outline" className="h-11 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200" title={t('downloadAssignments','Descargar Asignaciones')}>
-                  <Download className="w-4 h-4 mr-2" /> {t('downloadAssignments','Descargar Asignaciones')}
+                  <Download className="w-4 h-4 mr-2" /> {t('downloadAssignments','Descargar')}
                 </Button>
                 <Button
-                  onClick={() => setShowConfirmDeleteActivities(true)}
+                  onClick={() => setShowConfirmDeleteSQL(true)}
                   variant="outline"
+                  disabled={isSQLUploading}
                   className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
+                  title={t('deleteSQLGrades','Borrar Calificaciones SQL (Año)')}
                 >
-                  {t('configDeleteTasksEvaluations','Borrar Calificaciones')}
+                  <Trash2 className="w-4 h-4 mr-2" /> {t('deleteSQLGrades','Borrar SQL')}
                 </Button>
+              </div>
+              
+              {/* Estado de conexión SQL */}
+              <div className="text-xs text-muted-foreground mt-3 flex items-center gap-2">
+                <Database className="w-3 h-3" />
+                <span>{t('sqlStatus','Estado SQL')}: </span>
+                <span className={isSQLConnected ? 'text-green-600' : 'text-red-600'}>
+                  {isSQLConnected ? t('connected','Conectado') : t('disconnected','Desconectado')}
+                </span>
+                <span>• {t('year','Año')}: {selectedYear}</span>
               </div>
             </div>
           </div>
@@ -5001,6 +5562,48 @@ export default function Configuration() {
               toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar los datos'), variant: 'destructive' });
             } finally {
               setShowConfirmDeleteActivities(false);
+            }
+          }}
+        >
+          {t('delete','Eliminar')}
+        </Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+
+  {/* Dialogo de confirmación: Borrar Calificaciones en SQL (año seleccionado) */}
+  <Dialog open={showConfirmDeleteSQL} onOpenChange={setShowConfirmDeleteSQL}>
+    <DialogContent>
+      <DialogHeader>
+        <DialogTitle>{t('confirmDeleteSQLTitle','Borrar Calificaciones en SQL')}</DialogTitle>
+      </DialogHeader>
+      <p className="text-sm text-muted-foreground">
+        {t('confirmDeleteSQLDesc','Se eliminarán de la base de datos SQL todas las calificaciones del año seleccionado. Esta acción no se puede deshacer.')}
+      </p>
+      <div className="flex justify-end gap-2 mt-2">
+        <Button
+          variant="outline"
+          onClick={() => setShowConfirmDeleteSQL(false)}
+          className="border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none"
+        >
+          {t('cancel','Cancelar')}
+        </Button>
+        <Button
+          variant="destructive"
+          onClick={async () => {
+            try {
+              setShowConfirmDeleteSQL(false);
+              setShowDeleteSQLProgress(true);
+              const result = await deleteSQLByYear(selectedYear);
+              if (result) {
+                await countGradesByYear(selectedYear);
+                await countAllGrades();
+                toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
+              }
+            } catch (e) {
+              toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
+            } finally {
+              setTimeout(() => setShowDeleteSQLProgress(false), 1200);
             }
           }}
         >

@@ -2,6 +2,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
+import { useGradesSQL } from '@/hooks/useGradesSQL';
 import { useLanguage } from '@/contexts/language-context';
 import { useAuth } from '@/contexts/auth-context';
 import { useRouter } from 'next/navigation';
@@ -218,7 +219,7 @@ function YearNavigator({ year, onChange, minYear, maxYear }: { year: number; onC
   );
 }
 
-function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displayYear, onYearChange, filters, zoomY }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'>; comparisonType?: 'notas' | 'asistencia'; displayYear?: number; onYearChange?: (year: number) => void; filters?: any; zoomY?: boolean }) {
+function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displayYear, onYearChange, filters, zoomY, sqlGrades, isSQLConnected }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'>; comparisonType?: 'notas' | 'asistencia'; displayYear?: number; onYearChange?: (year: number) => void; filters?: any; zoomY?: boolean; sqlGrades?: Record<number, any[]>; isSQLConnected?: boolean }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
     const v = translate(key);
@@ -849,11 +850,19 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
     }
 
-    // Cargar calificaciones del año
+    // Cargar calificaciones del año (preferir SQL si está disponible)
     let grades: any[] = [];
-    try { grades = LocalStorageManager.getTestGradesForYear?.(year) || []; } catch { grades = []; }
+    if (isSQLConnected && sqlGrades && Array.isArray(sqlGrades[year])) {
+      grades = (sqlGrades[year] || []).map((g: any) => ({
+        ...g,
+        gradedAt: typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : 0)
+      }));
+    }
     if (!Array.isArray(grades) || grades.length === 0) {
-      try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`)||'[]'); } catch { grades = []; }
+      try { grades = LocalStorageManager.getTestGradesForYear?.(year) || []; } catch { grades = []; }
+      if (!Array.isArray(grades) || grades.length === 0) {
+        try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`)||'[]'); } catch { grades = []; }
+      }
     }
 
     // Agregación mensual por scope
@@ -948,6 +957,8 @@ function CourseComparisonChart({
   year,
   comparisonType,
   setComparisonType,
+  sqlGrades,
+  isSQLConnected,
 }: { 
   data: Array<{ label: string; avgPct?: number; attendancePct?: number; avg20?: number }>; 
   filters: any,
@@ -955,6 +966,8 @@ function CourseComparisonChart({
   year: number,
   comparisonType: 'notas' | 'asistencia',
   setComparisonType: (type: 'notas' | 'asistencia') => void,
+  sqlGrades?: Record<number, any[]>;
+  isSQLConnected?: boolean;
 }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
@@ -1591,22 +1604,26 @@ function CourseComparisonChart({
   let outSeries: Array<{ label: string; values: (number | null)[] }> = scopes.map(s => ({ label: s.label, values: new Array(buckets.length).fill(null) }));
 
     if (comparisonType === 'notas') {
-      // NUEVA LÓGICA: Usar la misma fuente que los KPIs (LocalStorageManager.getTestGradesForYear)
+      // Preferir SQL si está disponible; fallback a LocalStorage
       let testGrades: any[] = [];
-      try {
-        testGrades = LocalStorageManager.getTestGradesForYear(year) || [];
-        
-        // DEBUG: Log para calificaciones de test grades
+      if (isSQLConnected && sqlGrades && Array.isArray(sqlGrades[year])) {
+        testGrades = (sqlGrades[year] || []).map((g: any) => ({
+          ...g,
+          gradedAt: typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : 0),
+          score: typeof g.score === 'number' ? g.score : (typeof g.grade === 'number' ? toPercentFromConfigured(g.grade) : undefined)
+        }));
         if (typeof window !== 'undefined') {
-          console.log('=== DEBUG CourseComparisonChart usando TestGrades (misma fuente que KPIs) ===');
-          console.log('Test grades loaded for year', year, ':', testGrades.length);
-          console.log('Sample test grades:', testGrades.slice(0, 3));
-          console.log('Date range for filtering:', { fromTs: new Date(fromTs), toTs: new Date(toTs) });
-          console.log('Scopes:', scopes);
-          console.log('Buckets:', buckets.length);
+          console.log('CourseComparisonChart: usando SQL grades', { year, count: testGrades.length });
         }
-      } catch (err) {
-        console.warn('Error loading test grades:', err);
+      } else {
+        try {
+          testGrades = LocalStorageManager.getTestGradesForYear(year) || [];
+          if (typeof window !== 'undefined') {
+            console.log('CourseComparisonChart: usando LocalStorage test grades', { year, count: testGrades.length });
+          }
+        } catch (err) {
+          console.warn('Error loading test grades:', err);
+        }
       }
       
       // Filtrar por rango de fechas (marzo-diciembre 2025 por defecto)
@@ -5355,6 +5372,9 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
 }
 
 export default function TeacherStatisticsPage() {
+  // SQL: leer calificaciones desde backend (Supabase/IDB) si está conectado
+  const { isConnected: isSQLConnected, getGradesByYear } = useGradesSQL();
+  const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
   const { user } = useAuth();
   // Catálogo de asignaturas para badges consistentes con Gestión de Usuarios
   const subjectsCatalog = useMemo(() => {
@@ -5402,6 +5422,24 @@ export default function TeacherStatisticsPage() {
   });
   const currentYear = new Date().getFullYear();
   const isPastYear = selectedYear < currentYear;
+
+  // Cargar calificaciones SQL para el año seleccionado cuando haya conexión
+  useEffect(() => {
+    let mounted = true;
+    const load = async () => {
+      if (!isSQLConnected) return;
+      try {
+        const arr = await getGradesByYear(selectedYear);
+        if (mounted) {
+          setSqlGradesByYear(prev => ({ ...prev, [selectedYear]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    load();
+    const onSQL = () => load();
+    window.addEventListener('sqlGradesUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlGradesUpdated', onSQL as any); };
+  }, [isSQLConnected, getGradesByYear, selectedYear]);
 
   // Estado para el año del gráfico de período - siempre inicia en año anterior
   const [periodYear, setPeriodYear] = useState<number>(() => {
@@ -7931,6 +7969,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             year={selectedYear}
             comparisonType={comparisonType}
             setComparisonType={setComparisonType}
+            sqlGrades={sqlGradesByYear}
+            isSQLConnected={isSQLConnected}
           />
         )}
 
@@ -8047,6 +8087,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                   sectionId: adminSection !== 'all' ? adminSection : undefined,
                 }}
                 zoomY={periodZoomY}
+                sqlGrades={sqlGradesByYear}
+                isSQLConnected={isSQLConnected}
               />
             </CardContent>
           </Card>

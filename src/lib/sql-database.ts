@@ -1,0 +1,174 @@
+"use client";
+
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { getSQLConfig, isSupabaseEnabled } from './sql-config';
+
+export type GradeRecord = {
+  id: string;
+  testId: string;
+  studentId: string;
+  studentName: string;
+  score: number;
+  courseId: string | null;
+  sectionId: string | null;
+  subjectId: string | null;
+  title: string;
+  gradedAt: string; // ISO
+  year: number;
+  type: 'tarea' | 'prueba' | 'evaluacion';
+  createdAt: string;
+  updatedAt: string;
+};
+
+export class SQLDatabaseService {
+  private static _instance: SQLDatabaseService | null = null;
+  private client: SupabaseClient | null = null;
+
+  static instance() {
+    if (!this._instance) this._instance = new SQLDatabaseService();
+    return this._instance;
+  }
+
+  connect() {
+    if (!isSupabaseEnabled()) return null;
+    if (this.client) return this.client;
+    const cfg = getSQLConfig();
+    this.client = createClient(cfg.supabaseUrl!, cfg.supabaseAnonKey!, { auth: { persistSession: false } });
+    return this.client;
+  }
+
+  async testConnection(): Promise<{ success: boolean; error?: string }>{
+    try {
+      const client = this.connect();
+      if (!client) return { success: false, error: 'Supabase no configurado' };
+      // pequeña query select 1 usando RPC o una tabla mínima; aquí probamos obtener tablas
+      const { data, error } = await client.from('grades').select('id').limit(1);
+      if (error && error.code !== 'PGRST116') { // 116 = relation not found
+        return { success: false, error: error.message };
+      }
+      return { success: true };
+    } catch (e: any) { return { success: false, error: e?.message || 'error' }; }
+  }
+
+  async createTables(): Promise<{ success: boolean; error?: string }>{
+    // No podemos crear tablas desde el cliente pública de Supabase; se asume migración en servidor.
+    // Retornamos ok para no bloquear el flujo.
+    return { success: true };
+  }
+
+  async insertGrades(grades: GradeRecord[]) {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    // Upsert por lotes de 1000
+    const batchSize = 1000;
+    for (let i = 0; i < grades.length; i += batchSize) {
+      const batch = grades.slice(i, i + batchSize);
+      const { error } = await client.from('grades').upsert(batch, { onConflict: 'id' });
+      if (error) throw error;
+    }
+    return { success: true, logs: [`📤 Insertados ${grades.length} registros en Supabase`] };
+  }
+
+  async getGradesByYear(year: number) {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { data, error } = await client
+      .from('grades')
+      .select('*')
+      .eq('year', year);
+    if (error) throw error;
+    return { grades: data as GradeRecord[] };
+  }
+
+  async deleteGradesByYear(year: number) {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client
+      .from('grades')
+      .delete({ count: 'exact' })
+      .eq('year', year);
+    if (error) throw error;
+    return { success: true, deleted: count || 0 };
+  }
+
+  async clearAllData() {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client.from('grades').delete({ count: 'exact' }).neq('id', '');
+    if (error) throw error;
+    return { success: true, logs: [`🗑️ Eliminados ${count || 0} registros de grades`] };
+  }
+
+  async countGradesByYear(year: number) {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client.from('grades').select('id', { count: 'exact', head: true }).eq('year', year);
+    if (error) throw error;
+    return { count: count || 0, year };
+  }
+
+  async countAllGrades() {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client.from('grades').select('id', { count: 'exact', head: true });
+    if (error) throw error;
+    return { total: count || 0 };
+  }
+}
+
+export const sqlDatabase = SQLDatabaseService.instance();
+ 
+// Extensiones: actividades académicas (tarea/evaluación/prueba)
+export type ActivityRecord = {
+  id: string;
+  taskType: 'tarea' | 'prueba' | 'evaluacion';
+  title: string;
+  subjectId: string | null;
+  subjectName?: string | null;
+  courseId: string | null;
+  sectionId: string | null;
+  createdAt: string; // ISO
+  startAt?: string | null;
+  openAt?: string | null;
+  dueDate?: string | null;
+  status?: string | null;
+  assignedById?: string | null;
+  assignedByName?: string | null;
+  year: number;
+};
+
+declare module './sql-database' {
+  interface SQLDatabaseService {
+    insertActivities(activities: ActivityRecord[]): Promise<{ success: boolean; logs: string[] }>
+    getActivitiesByYear(year: number): Promise<{ activities: ActivityRecord[] }>
+    deleteActivitiesByYear(year: number): Promise<{ success: boolean; deleted: number }>
+  }
+}
+
+SQLDatabaseService.prototype.insertActivities = async function(activities: ActivityRecord[]) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const batchSize = 1000;
+  for (let i = 0; i < activities.length; i += batchSize) {
+    const batch = activities.slice(i, i + batchSize);
+    const { error } = await client.from('activities').upsert(batch, { onConflict: 'id' });
+    if (error) throw error;
+  }
+  return { success: true, logs: [`📤 Insertadas ${activities.length} actividades en Supabase`] };
+};
+
+SQLDatabaseService.prototype.getActivitiesByYear = async function(year: number) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { data, error } = await client.from('activities').select('*').eq('year', year);
+  if (error) throw error;
+  return { activities: (data || []) as ActivityRecord[] };
+};
+
+SQLDatabaseService.prototype.deleteActivitiesByYear = async function(year: number) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { count, error } = await client.from('activities').delete({ count: 'exact' }).eq('year', year);
+  if (error) throw error;
+  return { success: true, deleted: count || 0 };
+};

@@ -1,0 +1,198 @@
+"use client";
+import React, { useEffect, useMemo, useState } from 'react';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Progress } from '@/components/ui/progress';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import { Clock, Database, CheckCircle2, XCircle } from 'lucide-react';
+import type { UploadProgress } from '@/hooks/useGradesSQL';
+
+interface Props {
+  open: boolean;
+  progress: UploadProgress | null;
+  onClose: () => void;
+  title?: string;
+}
+
+export function GradesImportProgress({ 
+  open, 
+  progress, 
+  onClose, 
+  title = 'Carga Masiva de Calificaciones SQL' 
+}: Props) {
+  const [timer, setTimer] = useState(0);
+  const canClose = useMemo(() => 
+    !progress || progress.phase === 'completado' || progress.phase === 'error', 
+    [progress]
+  );
+
+  useEffect(() => {
+    let iv: any;
+    if (progress && !canClose) {
+      iv = setInterval(() => setTimer(Date.now() - progress.startTime), 100);
+    } else if (progress) {
+      setTimer(progress.elapsedTime);
+    }
+    return () => iv && clearInterval(iv);
+  }, [progress, canClose]);
+
+  const fmt = (ms: number) => {
+    const s = Math.floor(ms / 1000);
+    const m = Math.floor(s / 60);
+    const rs = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rs).padStart(2, '0')}`;
+  };
+
+  const phaseIcon = (ph?: string) => {
+    switch (ph) {
+      case 'conectando':
+      case 'procesando':
+      case 'finalizando':
+        return <Database className="w-4 h-4 text-blue-500 animate-pulse" />;
+      case 'completado':
+        return <CheckCircle2 className="w-4 h-4 text-green-600" />;
+      case 'error':
+        return <XCircle className="w-4 h-4 text-red-600" />;
+      default:
+        return <Database className="w-4 h-4 text-gray-500" />;
+    }
+  };
+
+  const phaseLabel = (ph?: string) => {
+    switch (ph) {
+      case 'conectando': return 'Conectando a SQL';
+      case 'procesando': return 'Procesando calificaciones';
+      case 'finalizando': return 'Finalizando carga';
+      case 'completado': return 'Completado';
+      case 'error': return 'Error';
+      default: return 'Iniciando...';
+    }
+  };
+
+  return (
+    <Dialog 
+      open={open} 
+      onOpenChange={(o) => { 
+        if (o === false && canClose) onClose(); 
+      }}
+    >
+      <DialogContent 
+        className="sm:max-w-2xl max-h-[80vh] overflow-hidden" 
+        onPointerDownOutside={(e) => { 
+          if (!canClose) e.preventDefault(); 
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Database className="w-5 h-5 text-blue-500" />
+            {title}
+          </DialogTitle>
+        </DialogHeader>
+
+        {progress && (
+          <div className="space-y-6">
+            {/* Fase actual y cronómetro */}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {phaseIcon(progress.phase)}
+                <span className="font-medium">{phaseLabel(progress.phase)}</span>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="flex items-center gap-1 text-sm text-muted-foreground">
+                  <Clock className="w-4 h-4" />
+                  <span className="font-mono">{fmt(timer)}</span>
+                </div>
+                <Badge variant="outline" className="font-mono">
+                  {progress.current}/{progress.total}
+                </Badge>
+              </div>
+            </div>
+
+            {/* Barra de progreso */}
+            <div className="space-y-2">
+              <Progress 
+                value={progress.total ? (progress.current / progress.total) * 100 : 0} 
+                className="h-3" 
+              />
+              <div className="flex justify-between text-xs text-muted-foreground">
+                <span>
+                  {progress.total ? Math.round((progress.current / progress.total) * 100) : 0}% completado
+                </span>
+                <span>✅ {progress.success} | ❌ {progress.errors}</span>
+              </div>
+            </div>
+
+            {/* Estadísticas */}
+            <div className="grid grid-cols-3 gap-4 text-center">
+              <div className="p-3 bg-green-50 dark:bg-green-950 rounded-lg">
+                <div className="text-lg font-bold text-green-600">{progress.success}</div>
+                <div className="text-xs text-green-600">Exitosas</div>
+              </div>
+              <div className="p-3 bg-red-50 dark:bg-red-950 rounded-lg">
+                <div className="text-lg font-bold text-red-600">{progress.errors}</div>
+                <div className="text-xs text-red-600">Errores</div>
+              </div>
+              <div className="p-3 bg-blue-50 dark:bg-blue-950 rounded-lg">
+                <div className="text-lg font-bold text-blue-600">{progress.total}</div>
+                <div className="text-xs text-blue-600">Total</div>
+              </div>
+            </div>
+
+            {/* Logs */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium">Registro de Actividad</span>
+                {progress.logs?.length ? (
+                  <Badge variant="secondary" className="text-xs">
+                    {progress.logs.length} eventos
+                  </Badge>
+                ) : null}
+              </div>
+              <ScrollArea className="h-48 w-full border rounded-md p-3 bg-muted/30">
+                <div className="space-y-1">
+                  {(!progress.logs || progress.logs.length === 0) ? (
+                    <div className="text-sm text-muted-foreground italic">
+                      Esperando eventos...
+                    </div>
+                  ) : (
+                    progress.logs.map((log, i) => (
+                      <div 
+                        key={i} 
+                        className={`text-xs font-mono p-1 rounded ${
+                          log.includes('❌') ? 'text-red-600 bg-red-50 dark:bg-red-950' :
+                          log.includes('✅') ? 'text-green-600 bg-green-50 dark:bg-green-950' :
+                          log.includes('⚠️') ? 'text-yellow-600 bg-yellow-50 dark:bg-yellow-950' :
+                          'text-foreground'
+                        }`}
+                      >
+                        {log}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </ScrollArea>
+            </div>
+
+            {/* Botón de cierre */}
+            <div className="flex justify-end">
+              {canClose ? (
+                <Button onClick={onClose} className="bg-blue-600 hover:bg-blue-500">
+                  <CheckCircle2 className="w-4 h-4 mr-2" />
+                  Cerrar
+                </Button>
+              ) : (
+                <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+                  Procesando... Por favor espere
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export default GradesImportProgress;
