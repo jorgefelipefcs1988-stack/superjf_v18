@@ -36,9 +36,23 @@ export interface ActivityRecord {
   year: number;
 }
 
+export interface AttendanceRecord {
+  id: string;
+  date: string; // ISO
+  courseId: string | null;
+  sectionId: string | null;
+  studentId: string;
+  status: 'present' | 'absent' | 'late' | 'excused';
+  present?: boolean;
+  comment?: string;
+  createdAt: string;
+  updatedAt: string;
+  year: number;
+}
+
 const DB_NAME = 'smart-student-sql';
 const STORE = 'grades';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -57,6 +71,12 @@ function openDB(): Promise<IDBDatabase> {
           act.createIndex('year', 'year', { unique: false });
           act.createIndex('sectionId', 'sectionId', { unique: false });
           act.createIndex('taskType', 'taskType', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('attendance')) {
+          const att = db.createObjectStore('attendance', { keyPath: 'id' });
+          att.createIndex('year', 'year', { unique: false });
+          att.createIndex('studentId', 'studentId', { unique: false });
+          att.createIndex('date', 'date', { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -101,6 +121,24 @@ async function withActivityStore<T>(mode: IDBTransactionMode, fn: (store: IDBObj
   });
 }
 
+// Helper específico para el store 'attendance'
+async function withAttendanceStore<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => Promise<T> | T): Promise<T> {
+  const db = await openDB();
+  return new Promise<T>((resolve, reject) => {
+    try {
+      const tx = db.transaction('attendance', mode);
+      const store = tx.objectStore('attendance');
+      Promise.resolve(fn(store)).then((result) => {
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      }).catch(reject);
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
 export const sqlDB = {
   async testConnection(): Promise<{ success: boolean }>{
     try {
@@ -112,16 +150,13 @@ export const sqlDB = {
   },
 
   async insertGrades(grades: GradeRecord[]): Promise<{ success: boolean; logs: string[] }>{
-    const BATCH = 500; // transactional batches
+    // No hacer await/yields dentro de una transacción: puede cerrarse automáticamente
+    // Procesamos todo en una sola transacción (el caller ya suele trocear en lotes)
     let written = 0;
-    await withStore('readwrite', async (store) => {
+    await withStore('readwrite', (store) => {
       for (let i = 0; i < grades.length; i++) {
         store.put(grades[i]);
         written++;
-        // Optional yield: split large writes across event loop
-        if (i > 0 && i % BATCH === 0) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
       }
     });
     return { success: true, logs: [`📤 Insertados ${written} registros en IndexedDB`] };
@@ -197,15 +232,11 @@ export const sqlDB = {
   }
   ,
   async insertActivities(activities: ActivityRecord[]): Promise<{ success: boolean; logs: string[] }>{
-    const BATCH = 500;
     let written = 0;
-    await withActivityStore('readwrite', async (actStore) => {
+    await withActivityStore('readwrite', (actStore) => {
       for (let i = 0; i < activities.length; i++) {
         actStore.put(activities[i]);
         written++;
-        if (i > 0 && i % BATCH === 0) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
       }
     });
     return { success: true, logs: [`📤 Insertadas ${written} actividades en IndexedDB`] };
@@ -246,5 +277,133 @@ export const sqlDB = {
       });
     });
     return { success: true, deleted };
+  }
+  ,
+  async insertAttendance(records: AttendanceRecord[]): Promise<{ success: boolean; logs: string[] }>{
+    // Importante: no pausar el event loop dentro de la transacción.
+    // Si se reciben grandes volúmenes, el caller ya trae lotes (p.ej. 2000).
+    let written = 0;
+    await withAttendanceStore('readwrite', (attStore) => {
+      for (let i = 0; i < records.length; i++) {
+        attStore.put(records[i]);
+        written++;
+      }
+    });
+    return { success: true, logs: [`📤 Insertados ${written} registros de asistencia en IndexedDB`] };
+  },
+  async getAttendanceByYear(year: number): Promise<{ attendance: AttendanceRecord[] }>{
+    const rows = await withAttendanceStore('readonly', async (attStore) => {
+      const idx = attStore.index('year');
+      const out: AttendanceRecord[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const req = idx.openCursor(IDBKeyRange.only(year));
+        req.onsuccess = () => {
+          const cursor = req.result as IDBCursorWithValue | null;
+          if (!cursor) return resolve();
+          out.push(cursor.value as AttendanceRecord);
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error);
+      });
+      return out;
+    });
+    return { attendance: rows };
+  },
+  async deleteAttendanceByYear(year: number, onProgress?: (deleted: number) => void): Promise<{ success: boolean; deleted: number }>{
+    // Borrado optimizado manteniendo la transacción activa
+    let deleted = 0;
+    
+    await withAttendanceStore('readwrite', (attStore) => {
+      const idx = attStore.index('year');
+      return new Promise<void>((resolve, reject) => {
+        const range = IDBKeyRange.only(year);
+        const req = idx.openKeyCursor(range);
+        
+        req.onsuccess = () => {
+          const cursor = req.result as IDBCursor | null;
+          if (!cursor) {
+            return resolve();
+          }
+          
+          // Borrar inmediatamente usando la clave primaria
+          const pk = (cursor as any).primaryKey;
+          if (pk !== undefined) {
+            try {
+              attStore.delete(pk);
+              deleted++;
+              // Reportar progreso cada 100 borrados para no sobrecargar
+              if (deleted % 100 === 0) {
+                try { if (onProgress) onProgress(deleted); } catch {}
+              }
+            } catch (e) {
+              // Si hay error individual, continuar con el siguiente
+              console.warn('Error borrando registro:', pk, e);
+            }
+          }
+          
+          // Continuar al siguiente registro
+          cursor.continue();
+        };
+        
+        req.onerror = () => reject(req.error);
+      });
+    });
+    
+    // Reportar progreso final
+    try { if (onProgress) onProgress(deleted); } catch {}
+    return { success: true, deleted };
+  },
+  async deleteAttendanceByDateCourseSection(
+    year: number,
+    ymd: string,
+    courseId: string | null,
+    sectionId: string | null,
+    onProgress?: (deleted: number) => void
+  ): Promise<{ success: boolean; deleted: number }>{
+    let deleted = 0;
+    const dayKey = String(ymd).slice(0, 10);
+    await withAttendanceStore('readwrite', async (attStore) => {
+      const idx = attStore.index('year');
+      await new Promise<void>((resolve, reject) => {
+        const req = idx.openCursor(IDBKeyRange.only(year));
+        req.onsuccess = () => {
+          const cursor = req.result as IDBCursorWithValue | null;
+          if (!cursor) return resolve();
+          const val = cursor.value as AttendanceRecord;
+          const sameDay = String(val.date).slice(0, 10) === dayKey;
+          const sameCourse = String(val.courseId || '') === String(courseId || '');
+          const sameSection = String(val.sectionId || '') === String(sectionId || '');
+          if (sameDay && sameCourse && sameSection) {
+            cursor.delete();
+            deleted++;
+            try { if (onProgress) onProgress(deleted); } catch {}
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+    return { success: true, deleted };
+  },
+  async countAttendanceByYear(year: number): Promise<{ count: number; year: number }>{
+    const count = await withAttendanceStore('readonly', async (attStore) => {
+      const idx = attStore.index('year');
+      return await new Promise<number>((resolve, reject) => {
+        const req = idx.count(IDBKeyRange.only(year));
+        req.onsuccess = () => resolve(req.result || 0);
+        req.onerror = () => reject(req.error);
+      });
+    });
+    return { count, year };
+  },
+  async countAllAttendance(): Promise<{ total: number }>{
+    const total = await withAttendanceStore('readonly', async (attStore) => {
+      return await new Promise<number>((resolve, reject) => {
+        const req = attStore.count();
+        req.onsuccess = () => resolve(req.result || 0);
+        req.onerror = () => reject(req.error);
+      });
+    });
+    return { total };
   }
 };

@@ -13,13 +13,15 @@ interface Props {
   progress: UploadProgress | null;
   onClose: () => void;
   title?: string;
+  kind?: 'grades' | 'attendance';
 }
 
 export function GradesImportProgress({ 
   open, 
   progress, 
   onClose, 
-  title = 'Carga Masiva de Calificaciones SQL' 
+  title = 'Carga Masiva de Calificaciones SQL',
+  kind = 'grades'
 }: Props) {
   const [timer, setTimer] = useState(0);
   const canClose = useMemo(() => 
@@ -62,7 +64,7 @@ export function GradesImportProgress({
   const phaseLabel = (ph?: string) => {
     switch (ph) {
       case 'conectando': return 'Conectando a SQL';
-      case 'procesando': return 'Procesando calificaciones';
+      case 'procesando': return kind === 'attendance' ? 'Procesando asistencia' : 'Procesando calificaciones';
       case 'finalizando': return 'Finalizando carga';
       case 'completado': return 'Completado';
       case 'error': return 'Error';

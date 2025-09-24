@@ -340,8 +340,23 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
   // Obtener datos procesados para el gráfico
   const processedMonthlyData = useMemo(() => {
     if (comparisonType === 'asistencia') {
-      // Obtener datos de asistencia para el año específico
-      const attendanceData = LocalStorageManager.getAttendanceForYear(year);
+      // Obtener datos de asistencia para el año específico (SQL primero, fallback LocalStorage)
+      let attendanceData: any[] = [];
+      try {
+        if (isSQLConnected && sqlGrades && sqlGrades[year]) {
+          // TODO: Implementar carga desde SQL cuando esté disponible
+          attendanceData = LocalStorageManager.getAttendanceForYear(year) || [];
+        } else {
+          attendanceData = LocalStorageManager.getAttendanceForYear(year) || [];
+        }
+      } catch {
+        attendanceData = [];
+      }
+      
+      // Garantizar que sea un array
+      if (!Array.isArray(attendanceData)) {
+        attendanceData = [];
+      }
       
       // Debug para verificar carga de datos
       if (typeof window !== 'undefined') {
@@ -349,7 +364,8 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
           totalRecords: attendanceData?.length || 0,
           year: year,
           displayYear: displayYear,
-          sampleRecords: attendanceData?.slice(0, 3) || []
+          sampleRecords: attendanceData?.slice(0, 3) || [],
+          isSQLConnected: isSQLConnected || false
         });
       }
       
@@ -547,11 +563,35 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
     }
 
-    // Cargar asistencia del año seleccionado
+    // Cargar asistencia del año seleccionado (SQL primero, fallback a LocalStorage)
     let attendance: any[] = [];
-    try { attendance = LocalStorageManager.getAttendanceForYear(year) || []; } catch { attendance = []; }
+    try {
+      // Intentar cargar desde SQL primero si está disponible
+      if (isSQLConnected && sqlGrades && sqlGrades[year]) {
+        // Si tenemos datos SQL para ese año, intentar obtener asistencia también
+        const { useAttendanceSQL } = require('@/hooks/useAttendanceSQL');
+        // Para obtener datos SQL de asistencia, necesitamos usar el hook adecuado
+        // Por ahora fallback a LocalStorage mientras implementamos la carga SQL
+        attendance = LocalStorageManager.getAttendanceForYear(year) || [];
+      } else {
+        attendance = LocalStorageManager.getAttendanceForYear(year) || [];
+      }
+    } catch { 
+      attendance = []; 
+    }
+    
+    // Fallback secundario si no hay datos
     if (!Array.isArray(attendance) || attendance.length === 0) {
-      try { attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`)||'[]'); } catch { attendance = []; }
+      try { 
+        attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`)||'[]'); 
+      } catch { 
+        attendance = []; 
+      }
+    }
+    
+    // Garantizar que attendance siempre sea un array
+    if (!Array.isArray(attendance)) {
+      attendance = [];
     }
 
     // Helper para parsear fecha y obtener mes
@@ -585,17 +625,20 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     const datesWithData = new Set<string>();
     const monthNames = language === 'en' ? labelsEN : labelsES;
     
-    attendance.forEach(rec => {
-      const d = parseTs(rec); if (!d) return;
-      if (d.getFullYear() !== year) return;
-      
-      const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-      const recordTs = recordDate.getTime();
-      if (recordTs >= startTs && recordTs <= endTs) {
-        const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
-        datesWithData.add(dateKey);
-      }
-    });
+    // Asegurar que attendance sea un array antes de usar forEach
+    if (Array.isArray(attendance)) {
+      attendance.forEach(rec => {
+        const d = parseTs(rec); if (!d) return;
+        if (d.getFullYear() !== year) return;
+        
+        const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        const recordTs = recordDate.getTime();
+        if (recordTs >= startTs && recordTs <= endTs) {
+          const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
+          datesWithData.add(dateKey);
+        }
+      });
+    }
     
     // Ordenar fechas y crear mapeo
     const sortedDates = Array.from(datesWithData)
@@ -637,39 +680,42 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       dateToIndex.set(dateKey, index);
     });
 
-    attendance.forEach(rec => {
-      const d = parseTs(rec); if (!d) return;
-      if (d.getFullYear() !== year) return; // seguridad
-      
-      // Indexar por día usando el mapeo
-      const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-      const recordTs = recordDate.getTime();
-      if (recordTs < startTs || recordTs > endTs) return;
-      
-      const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
-      const dayIndex = dateToIndex.get(dateKey);
-      if (dayIndex === undefined) return;
-      
-      // Determinar conteos de presentes/total del registro
-      let presentCount = 0; let totalCount = 0;
-      if (Array.isArray(rec.presentStudents)) {
-        presentCount = rec.presentCount || rec.presentStudents.length || 0;
-        totalCount = rec.totalCount || (Array.isArray(rec.students) ? rec.students.length : presentCount);
-      } else if (typeof rec.status === 'string') {
-        totalCount = 1; presentCount = (rec.status === 'present' || rec.present === true) ? 1 : 0;
-      } else if (typeof rec.present === 'boolean') {
-        totalCount = 1; presentCount = rec.present ? 1 : 0;
-      }
-      if (totalCount <= 0) return;
-
-      scopes.forEach((s, si) => {
-        if (!matchScope(rec, s)) return;
-        if (aggDetail[si] && aggDetail[si][dayIndex]) {
-          aggDetail[si][dayIndex].present += presentCount;
-          aggDetail[si][dayIndex].total += totalCount;
+    // Asegurar que attendance sea un array antes de usar forEach
+    if (Array.isArray(attendance)) {
+      attendance.forEach(rec => {
+        const d = parseTs(rec); if (!d) return;
+        if (d.getFullYear() !== year) return; // seguridad
+        
+        // Indexar por día usando el mapeo
+        const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        const recordTs = recordDate.getTime();
+        if (recordTs < startTs || recordTs > endTs) return;
+        
+        const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
+        const dayIndex = dateToIndex.get(dateKey);
+        if (dayIndex === undefined) return;
+        
+        // Determinar conteos de presentes/total del registro
+        let presentCount = 0; let totalCount = 0;
+        if (Array.isArray(rec.presentStudents)) {
+          presentCount = rec.presentCount || rec.presentStudents.length || 0;
+          totalCount = rec.totalCount || (Array.isArray(rec.students) ? rec.students.length : presentCount);
+        } else if (typeof rec.status === 'string') {
+          totalCount = 1; presentCount = (rec.status === 'present' || rec.present === true) ? 1 : 0;
+        } else if (typeof rec.present === 'boolean') {
+          totalCount = 1; presentCount = rec.present ? 1 : 0;
         }
+        if (totalCount <= 0) return;
+
+        scopes.forEach((s, si) => {
+          if (!matchScope(rec, s)) return;
+          if (aggDetail[si] && aggDetail[si][dayIndex]) {
+            aggDetail[si][dayIndex].present += presentCount;
+            aggDetail[si][dayIndex].total += totalCount;
+          }
+        });
       });
-    });
+    }
 
     // Usar las nuevas variables para labels y agregación
     const labels = labelsDetail;
@@ -4682,7 +4728,8 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     };
 
     // Recorrer registros aplicando filtros y semestre
-    attendance.forEach((rec:any) => {
+    if (Array.isArray(attendance)) {
+      attendance.forEach((rec:any) => {
       if (!rec) return;
       const t = parseWhen(rec);
       if (!t) return;
@@ -4718,6 +4765,7 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         if (sid) ds.presentIds.add(sid);
       }
     });
+    }
 
     // Calcular presentes acumulados únicos por día (max entre individuales y agregado)
     let sumPresentAcrossDays = 0;
@@ -4785,63 +4833,66 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
         // Si period === 'all', no aplicamos filtro de tiempo adicional (ya cubierto por semestre/año)
       }
       
-      (attendance || []).forEach(rec => {
-        // Detectar año de la fecha ISO string directamente
-        const dateStr = rec?.date;
-        let recYear;
-        let recTimestamp;
-        
-        if (typeof dateStr === 'string') {
-          if (dateStr.includes('2024')) recYear = 2024;
-          else if (dateStr.includes('2025')) recYear = 2025;
-          else if (dateStr.includes('2023')) recYear = 2023;
-          else return; // skip si no detecta año común
+      // Asegurar que attendance sea un array
+      if (Array.isArray(attendance)) {
+        attendance.forEach(rec => {
+          // Detectar año de la fecha ISO string directamente
+          const dateStr = rec?.date;
+          let recYear;
+          let recTimestamp;
           
-          // Para filtro de semestre, también necesitamos el timestamp
-          if (filterSemester) {
-            recTimestamp = new Date(dateStr).getTime();
-            if (semesterFromTs && semesterToTs) {
-              if (recTimestamp < semesterFromTs || recTimestamp > semesterToTs) return; // fuera del rango del semestre
+          if (typeof dateStr === 'string') {
+            if (dateStr.includes('2024')) recYear = 2024;
+            else if (dateStr.includes('2025')) recYear = 2025;
+            else if (dateStr.includes('2023')) recYear = 2023;
+            else return; // skip si no detecta año común
+            
+            // Para filtro de semestre, también necesitamos el timestamp
+            if (filterSemester) {
+              recTimestamp = new Date(dateStr).getTime();
+              if (semesterFromTs && semesterToTs) {
+                if (recTimestamp < semesterFromTs || recTimestamp > semesterToTs) return; // fuera del rango del semestre
+              }
             }
+            
+            // Para filtro de período, también necesitamos el timestamp
+            if (filters?.period && filters.period !== 'all') {
+              if (!recTimestamp) recTimestamp = new Date(dateStr).getTime();
+              if (periodFromTs && periodToTs) {
+                if (recTimestamp < periodFromTs || recTimestamp > periodToTs) return; // fuera del rango del período
+              }
+            }
+          } else {
+            return; // skip si no hay fecha string
           }
           
-          // Para filtro de período, también necesitamos el timestamp
-          if (filters?.period && filters.period !== 'all') {
-            if (!recTimestamp) recTimestamp = new Date(dateStr).getTime();
-            if (periodFromTs && periodToTs) {
-              if (recTimestamp < periodFromTs || recTimestamp > periodToTs) return; // fuera del rango del período
-            }
+          if (filterYear && recYear !== filterYear) return; // filtrar por año específico
+          
+          // Filtrar por sección específica si está especificado (tiene prioridad máxima)
+          if (filterSectionId) {
+            const recSectionId = String(rec?.sectionId || '');
+            if (recSectionId !== filterSectionId) return; // skip si no es la sección especificada
           }
-        } else {
-          return; // skip si no hay fecha string
-        }
-        
-        if (filterYear && recYear !== filterYear) return; // filtrar por año específico
-        
-        // Filtrar por sección específica si está especificado (tiene prioridad máxima)
-        if (filterSectionId) {
-          const recSectionId = String(rec?.sectionId || '');
-          if (recSectionId !== filterSectionId) return; // skip si no es la sección especificada
-        }
-        // Filtrar por curso específico si está especificado y no hay filtro de sección
-        else if (filterCourseId) {
-          const recCourseId = String(rec?.courseId || '');
-          if (recCourseId !== filterCourseId) return; // skip si no es el curso especificado
-        }
-        // Filtrar por nivel si está especificado y no hay filtros de curso/sección
-        else if (filterLevel && levelCourseIds) {
-          const recCourseId = String(rec?.courseId || '');
-          if (!levelCourseIds.has(recCourseId)) return; // skip si no es del nivel especificado
-        }
-        
-        // Contar registros individuales con status
-        if (rec.status === 'present') {
-          presentRecords++;
-          totalRecords++;
-        } else if (rec.status === 'absent') {
-          totalRecords++;
-        }
-      });
+          // Filtrar por curso específico si está especificado y no hay filtro de sección
+          else if (filterCourseId) {
+            const recCourseId = String(rec?.courseId || '');
+            if (recCourseId !== filterCourseId) return; // skip si no es el curso especificado
+          }
+          // Filtrar por nivel si está especificado y no hay filtros de curso/sección
+          else if (filterLevel && levelCourseIds) {
+            const recCourseId = String(rec?.courseId || '');
+            if (!levelCourseIds.has(recCourseId)) return; // skip si no es del nivel especificado
+          }
+          
+          // Contar registros individuales con status
+          if (rec.status === 'present') {
+            presentRecords++;
+            totalRecords++;
+          } else if (rec.status === 'absent') {
+            totalRecords++;
+          }
+        });
+      }
       
       const recordsPct = totalRecords > 0 ? (presentRecords / totalRecords) * 100 : 0;
       attendancePct = recordsPct;

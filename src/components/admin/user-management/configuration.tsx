@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -39,6 +39,7 @@ import NewYearDialog from './NewYearDialog';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
 import GradesImportProgress from '@/components/admin/GradesImportProgress';
 import GradesDeleteProgress from '@/components/admin/GradesDeleteProgress';
+import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
 
 export default function Configuration() {
   const { toast } = useToast();
@@ -79,6 +80,23 @@ export default function Configuration() {
     countAllGrades,
   } = useGradesSQL();
   const [showSQLModal, setShowSQLModal] = useState(false);
+  // Estados para Asistencia SQL
+  const {
+    isConnected: isAttendanceSQLConnected,
+    uploadProgress: attSQLProgress,
+    isUploading: isAttSQLUploading,
+    deleteProgress: attDeleteProgress,
+    attendanceCount: attYearCount,
+    totalAttendance: attTotal,
+    uploadAttendanceToSQL,
+    deleteAttendanceByYear: deleteAttendanceSQLByYear,
+    resetProgress: resetAttProgress,
+    resetDeleteProgress: resetAttDeleteProgress,
+    countAttendanceByYear,
+    countAllAttendance,
+    getAttendanceByYear: getAttendanceByYearSQL
+  } = useAttendanceSQL();
+  const [showAttendanceSQLModal, setShowAttendanceSQLModal] = useState(false);
 
   // Cargar contadores de calificaciones SQL al inicio y cuando cambie el año
   useEffect(() => {
@@ -86,7 +104,13 @@ export default function Configuration() {
       countGradesByYear(selectedYear);
       countAllGrades();
     }
-  }, [isSQLConnected, selectedYear, countGradesByYear, countAllGrades]);
+    if (isAttendanceSQLConnected) {
+      countAttendanceByYear(selectedYear);
+      countAllAttendance();
+    }
+  }, [isSQLConnected, isAttendanceSQLConnected, selectedYear, countGradesByYear, countAllGrades, countAttendanceByYear, countAllAttendance]);
+
+  
   // Utilidades auxiliares reintroducidas (stubs simplificados) para evitar errores de compilación tras refactor
   const safeGet = <T,>(key: string, fallback: T): T => {
     try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return (v ?? fallback) as T; } catch { return fallback; }
@@ -893,7 +917,9 @@ export default function Configuration() {
   const [showConfirmDeleteActivities, setShowConfirmDeleteActivities] = useState(false);
   const [showConfirmDeleteAttendance, setShowConfirmDeleteAttendance] = useState(false);
   const [showConfirmDeleteSQL, setShowConfirmDeleteSQL] = useState(false);
+  const [showConfirmDeleteAttendanceSQL, setShowConfirmDeleteAttendanceSQL] = useState(false);
   const [showDeleteSQLProgress, setShowDeleteSQLProgress] = useState(false);
+  const [showAttendanceDeleteSQLProgress, setShowAttendanceDeleteSQLProgress] = useState(false);
   // Nuevo: confirmación de importación dentro del proyecto (no Chrome)
   const [showImportConfirmDialog, setShowImportConfirmDialog] = useState(false);
   const [pendingImportData, setPendingImportData] = useState<any | null>(null);
@@ -1268,6 +1294,41 @@ export default function Configuration() {
       return count;
     } catch { return 0; }
   };
+
+  // Recalcular tarjeta "Asistencia %" usando SQL por año cuando esté disponible (después de calendarTick)
+  useEffect(() => {
+    if (!isAttendanceSQLConnected) return;
+    let cancelled = false;
+    const recalcFromSQL = async () => {
+      try {
+        const rows = await getAttendanceByYearSQL(selectedYear);
+        const present = (rows || []).filter((r: any) => r.present === true || r.status === 'present').length;
+        const total = (rows || []).length;
+        const availableDays = computeAvailableDaysForYear(selectedYear);
+        const students = LocalStorageManager.getStudentsForYear(selectedYear) || [];
+        const assignedStudentsCount = students.filter((s: any) => s.courseId && s.sectionId).length;
+        const capacity = availableDays * assignedStudentsCount;
+        const percent = capacity > 0 ? Math.round((present / capacity) * 100) : 0;
+        if (!cancelled) {
+          setSystemStats((prev: any) => ({
+            ...prev,
+            attendancePercent: percent,
+            attendancePresent: present,
+            attendanceTotal: total
+          }));
+        }
+      } catch (e) {
+        console.warn('[CONFIG] No se pudo recalcular Asistencia % desde SQL:', e);
+      }
+    };
+    recalcFromSQL();
+    const onSqlUpdated = () => recalcFromSQL();
+    try { window.addEventListener('sqlAttendanceUpdated', onSqlUpdated as any); } catch {}
+    return () => {
+      cancelled = true;
+      try { window.removeEventListener('sqlAttendanceUpdated', onSqlUpdated as any); } catch {}
+    };
+  }, [isAttendanceSQLConnected, selectedYear, calendarTick, getAttendanceByYearSQL]);
 
   const getSystemStatistics = () => {
     try {
@@ -3018,8 +3079,8 @@ export default function Configuration() {
         return { created, errorsCount };
       };
 
-      let resultCreated = 0;
-      let resultErrors = 0;
+  let resultCreated = 0;
+  let resultErrors = 0;
 
       if (attendanceWorkerRef.current) {
         const w = attendanceWorkerRef.current;
@@ -3057,46 +3118,28 @@ export default function Configuration() {
         const cleanup = () => {
           try { w.removeEventListener('message', onMessage as any); } catch {}
         };
-        const finalize = () => {
+        const finalize = async () => {
           cleanup();
-          // Guardar segmentado por año para evitar sobreescritura y límites
+          // Enviar a SQL en vez de LocalStorage
           try {
             const yearFromData = inferYearFromRows(rows) || selectedYear;
-            const sliceYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-            // Liberar clave legacy global si existe para ganar espacio
-            LocalStorageManager.purgeLegacyGlobalAttendance();
-            LocalStorageManager.setAttendanceForYear(yearFromData, sliceYear);
+            const toSQL = attendance
+              .filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'))
+              .map(a => ({
+                ...a,
+                year: Number(String(a.date).slice(0,4))
+              }));
+            setShowAttendanceSQLModal(true);
+            await uploadAttendanceToSQL(toSQL as any);
+            await countAttendanceByYear(yearFromData);
+            await countAllAttendance();
+            try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: yearFromData, added: toSQL.length } })); } catch {}
           } catch (e) {
-            console.warn('Quota while saving attendance, attempting chunked write failed:', e);
-            toast({ title: 'Advertencia', description: 'El almacenamiento de asistencia alcanzó el límite del navegador.', variant: 'destructive' });
-            try {
-              const yearFromData = inferYearFromRows(rows) || selectedYear;
-              const ofYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-              const total = ofYear.length; const present = ofYear.filter(r=> r.present === true || r.status === 'present').length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
-              LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present });
-            } catch {}
+            console.warn('No se pudo subir asistencia a SQL, flujo LocalStorage omitido:', e);
+          } finally {
+            setShowAttendanceProgress(false);
+            try { event.target.value = ''; } catch {}
           }
-          try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { created: resultCreated } })); } catch {}
-          // Calcular y persistir resumen de asistencia basado en Calendario
-          const yearFromData = inferYearFromRows(rows) || selectedYear;
-          const ofYear = LocalStorageManager.getAttendanceForYear(yearFromData);
-          let total = ofYear.length; let present = ofYear.filter((r: any)=> r.present === true || r.status === 'present').length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
-          try { LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present }); } catch {}
-          if (!total) {
-            const sum = LocalStorageManager.getAttendanceSummary(yearFromData);
-            if (sum) {
-              days = sum.days; const students = sum.students; total = sum.total; present = sum.present;
-              percent = total ? Math.round((present / total) * 100) : 0;
-              setAttendanceComplete({ yearLabel: String(yearFromData), days, students, percent, total, present });
-            } else {
-              setAttendanceComplete({ yearLabel: String(yearFromData), days, students: studentsCount, percent, total, present });
-            }
-          } else {
-            setAttendanceComplete({ yearLabel: String(yearFromData), days, students: studentsCount, percent, total, present });
-          }
-          setShowAttendanceProgress(false);
-          setShowAttendanceComplete(true);
-          try { event.target.value = ''; } catch {}
         };
         w.addEventListener('message', onMessage as any);
         // Enviar payload
@@ -3107,39 +3150,20 @@ export default function Configuration() {
         resultErrors = errorsCount;
         try {
           const yearFromData = inferYearFromRows(rows) || selectedYear;
-          const sliceYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-          LocalStorageManager.purgeLegacyGlobalAttendance();
-          LocalStorageManager.setAttendanceForYear(yearFromData, sliceYear);
+          const toSQL = attendance
+            .filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'))
+            .map(a => ({ ...a, year: Number(String(a.date).slice(0,4)) }));
+          setShowAttendanceSQLModal(true);
+          await uploadAttendanceToSQL(toSQL as any);
+          await countAttendanceByYear(yearFromData);
+          await countAllAttendance();
+          try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: yearFromData, added: toSQL.length } })); } catch {}
         } catch (e) {
-          console.warn('Quota while saving attendance, attempting chunked write failed:', e);
-          toast({ title: 'Advertencia', description: 'El almacenamiento de asistencia alcanzó el límite del navegador.', variant: 'destructive' });
-          try {
-            const yearFromData = inferYearFromRows(rows) || selectedYear;
-            const ofYear = attendance.filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'));
-              const total = ofYear.length; const present = ofYear.filter(r=> r.present === true || r.status === 'present').length; const studentsCount = new Set(ofYear.map(r=>r.studentId)).size; const days = 0;
-            LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present });
-          } catch {}
+          console.warn('No se pudo subir asistencia a SQL (fallback principal):', e);
+        } finally {
+          setShowAttendanceProgress(false);
+          try { event.target.value = ''; } catch {}
         }
-    try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { created } })); } catch {}
-  // Calcular y persistir resumen de asistencia basado en Calendario
-  const yearFromData = inferYearFromRows(rows) || selectedYear;
-  const ofYear = LocalStorageManager.getAttendanceForYear(yearFromData);
-  let total = ofYear.length; let present = ofYear.filter((r: any)=> r.present === true || r.status === 'present').length; let studentsCount = new Set(ofYear.map((r: any)=>r.studentId)).size; let days = 0; let percent = total ? (present/total)*100 : 0;
-  try { LocalStorageManager.setAttendanceSummary(yearFromData, { days, students: studentsCount, total, present }); } catch {}
-  if (!total) {
-    const sum = LocalStorageManager.getAttendanceSummary(yearFromData);
-    if (sum) {
-      const percent2 = sum.total ? Math.round((sum.present / sum.total) * 100) : 0;
-      setAttendanceComplete({ yearLabel: String(yearFromData), days: sum.days, students: sum.students, percent: percent2, total: sum.total, present: sum.present });
-    } else {
-      setAttendanceComplete({ yearLabel: String(yearFromData), days, students: studentsCount, percent, total, present });
-    }
-  } else {
-    setAttendanceComplete({ yearLabel: String(yearFromData), days, students: studentsCount, percent, total, present });
-  }
-  setShowAttendanceProgress(false);
-  setShowAttendanceComplete(true);
-        try { event.target.value = ''; } catch {}
       }
     } catch (e) {
       console.error('Error al importar asistencia:', e);
@@ -3148,6 +3172,122 @@ export default function Configuration() {
       try { event.target.value = ''; } catch {}
     }
   };
+
+  // ============ UI: Tarjeta SQL Asistencia (paridad con Calificaciones) ==========
+  const AttendanceSQLCard = useMemo(() => {
+    const connected = isAttendanceSQLConnected;
+    const yearCount = attYearCount?.count ?? 0;
+    const total = attTotal ?? 0;
+    return (
+      <Card className="h-full">
+        <CardHeader>
+          <CardTitle className="flex items-center w-full">
+            <Upload className="w-5 h-5 mr-2" />
+            {t('configBulkAttendanceTitle', 'Carga Masiva: Asistencia (SQL)')}
+            <span
+              className={`ml-auto text-[10px] font-semibold px-2 py-1 rounded border ${connected ? 'bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 border-emerald-400/40' : 'bg-red-600/20 text-red-700 dark:text-red-300 border-red-400/40'}`}
+              title={connected ? t('sqlConnected','SQL Conectado') : t('sqlDisconnected','SQL Desconectado')}
+            >
+              {connected ? '✅ SQL' : '❌ SQL'}
+            </span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="p-4 border rounded-lg flex flex-col h-full">
+            <p className="text-sm text-muted-foreground mb-3">
+              {t('configBulkAttendanceDesc', '🗄️ Usa el Excel para registrar asistencia de forma masiva directamente en la base de datos SQL. Ventana con focus permanente, logs y cronómetro hasta completar la carga.')}
+            </p>
+            <div className="bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 rounded-md p-3 mb-3">
+              <div className="flex items-start gap-3">
+                <div className="rounded-md bg-blue-100 dark:bg-blue-900 p-2">
+                  <Database className="w-4 h-4 text-blue-600 dark:text-blue-300" />
+                </div>
+                <div className="text-xs">
+                  <div className="font-semibold text-blue-800 dark:text-blue-200">
+                    {t('sqlMigrationAttendanceCompleted','Migración SQL Completada')}
+                  </div>
+                  <p className="text-blue-700 dark:text-blue-300/90 mt-1">
+                    {t('sqlAttendanceMigrationDesc', 'La asistencia ahora se guarda en base de datos SQL para evitar límites de almacenamiento LocalStorage y mejorar el rendimiento.')}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Contador de asistencia cargada */}
+            <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <CheckCircle className="w-4 h-4 text-emerald-600" />
+                  <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    {t('attendanceCounter', 'Asistencia en SQL')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-xs">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    <strong>{selectedYear}:</strong> {yearCount.toLocaleString()} {t('records','registros')}
+                  </span>
+                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
+                    <strong>{t('total','Total')}:</strong> {total.toLocaleString()} {t('records','registros')}
+                  </span>
+                </div>
+              </div>
+              {yearCount === 0 && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1 ml-6">
+                  {t('noAttendanceFound', 'No hay asistencia cargada para este año')}
+                </p>
+              )}
+            </div>
+
+            {/* Input oculto para archivo */}
+            <input type="file" accept=".csv,.xlsx,.xls" onChange={handleBulkAttendanceUpload} className="hidden" id="sql-attendance-file" />
+
+            {/* Fila de acciones 1 */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
+              <Button onClick={downloadAttendanceTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200" title={t('downloadTemplate','Descargar Plantilla CSV')}>
+                <Download className="w-4 h-4 mr-2" /> {t('downloadTemplate','Plantilla CSV')}
+              </Button>
+              <Button 
+                onClick={() => document.getElementById('sql-attendance-file')?.click()} 
+                variant="outline"
+                disabled={isAttSQLUploading || !connected}
+                className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200"
+                title={t('uploadToSQL','Subir a SQL')}
+              >
+                <Upload className="w-4 h-4 mr-2" /> {isAttSQLUploading ? t('processing','Procesando...') : t('uploadToSQL','Subir a SQL')}
+              </Button>
+            </div>
+
+            {/* Fila de acciones 2 */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
+              <Button onClick={downloadAttendanceStudentsTemplate} variant="outline" className="h-11 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200" title={t('configDownloadStudentsTemplate','Descargar Estudiantes')}>
+                <Download className="w-4 h-4 mr-2" /> {t('configDownloadStudentsTemplate','Descargar Estudiantes')}
+              </Button>
+              <Button
+                onClick={() => setShowConfirmDeleteAttendanceSQL(true)}
+                variant="outline"
+                disabled={isAttSQLUploading || !connected}
+                className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
+                title={t('deleteSQLAttendance','Borrar Asistencia SQL (Año)')}
+              >
+                <Trash2 className="w-4 h-4 mr-2" /> {t('deleteSQL','Borrar SQL')}
+              </Button>
+            </div>
+
+            {/* Estado de conexión SQL */}
+            <div className="text-xs text-muted-foreground mt-3 flex items-center gap-2">
+              <Database className="w-3 h-3" />
+              <span>{t('sqlStatus','Estado SQL')}: </span>
+              <span className={connected ? 'text-green-600' : 'text-red-600'}>
+                {connected ? t('connected','Conectado') : t('disconnected','Desconectado')}
+              </span>
+              <span>• {t('year','Año')}: {selectedYear}</span>
+            </div>
+
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }, [isAttendanceSQLConnected, attYearCount, attTotal, selectedYear, isAttSQLUploading]);
 
   const handleBulkTeacherAssignmentsUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -5401,6 +5541,25 @@ export default function Configuration() {
               year={selectedYear}
               progress={sqlDeleteProgress as any}
             />
+            {/* Modales SQL para Asistencia */}
+            <GradesImportProgress
+              open={showAttendanceSQLModal || Boolean(attSQLProgress)}
+              progress={attSQLProgress as any}
+              onClose={() => { setShowAttendanceSQLModal(false); try { resetAttProgress(); } catch {} }}
+              title={t('sqlAttendanceImportTitle','🗄️ Carga Masiva: Asistencia → SQL')}
+              kind="attendance"
+            />
+            <GradesDeleteProgress
+              open={showAttendanceDeleteSQLProgress}
+              onOpenChange={(v) => {
+                setShowAttendanceDeleteSQLProgress(v);
+                if (!v) {
+                  try { resetAttDeleteProgress(); } catch {}
+                }
+              }}
+              year={selectedYear}
+              progress={attDeleteProgress as any}
+            />
             <div className="mt-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
                 <Button onClick={downloadGradesTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200" title={t('downloadTemplate','Descargar Plantilla CSV')}>
@@ -5447,93 +5606,7 @@ export default function Configuration() {
       </Card>
 
   {/* Sección: Carga masiva Asistencia */}
-  <Card className="h-full">
-        <CardHeader>
-          <CardTitle className="flex items-center w-full">
-            <Upload className="w-5 h-5 mr-2" />
-            {t('configBulkAttendanceTitle', 'Carga Masiva: Asistencia')}
-            <span className="ml-auto text-[10px] font-semibold px-2 py-1 rounded bg-green-600/20 text-green-700 dark:text-green-300 border border-green-400/40" title={t('records','Registros')}>
-              {attendanceCount}
-            </span>
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-      <div className="p-4 border rounded-lg flex flex-col h-full">
-            <p className="text-sm text-muted-foreground mb-3">
-              {t('configBulkAttendanceDesc', 'Registra asistencia por alumno, fecha y sección. Estados: presente, ausente, atraso.')}
-            </p>
-            <input type="file" accept=".csv,.xlsx,.xls" onChange={handleBulkAttendanceUpload} className="hidden" id="excel-attendance-file" />
-            {/* Progreso de importación de asistencia */}
-            <Dialog open={showAttendanceProgress} onOpenChange={setShowAttendanceProgress}>
-              <DialogContent>
-                <DialogHeader>
-                  <DialogTitle>{t('attendanceImportProgress','Importando asistencia')}</DialogTitle>
-                </DialogHeader>
-                <div className="space-y-3">
-                  <div className="text-sm text-muted-foreground">
-                    {attendanceProgress.current}/{attendanceProgress.total} · {t('created','creados')}: {attendanceProgress.created} · {t('errors','errores')}: {attendanceProgress.errors}
-                  </div>
-                  <Progress value={attendanceProgress.total ? Math.round((attendanceProgress.current/attendanceProgress.total)*100) : 0} />
-                  <div className="flex justify-end">
-                    <Button
-                      variant="outline"
-                      className="border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 transition-colors dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200"
-                      onClick={() => {
-                        try {
-                          attendanceWorkerRef.current?.terminate?.();
-                        } catch {}
-                        attendanceWorkerRef.current = null;
-                        setShowAttendanceProgress(false);
-                      }}
-                    >
-                      {t('cancel','Cancelar')}
-                    </Button>
-                  </div>
-                </div>
-              </DialogContent>
-            </Dialog>
-            {/* Diálogo de Carga Completada (Resumen) */}
-            <Dialog open={showAttendanceComplete} onOpenChange={setShowAttendanceComplete}>
-              <DialogContent>
-                <DialogHeader>
-                  <DialogTitle>{t('attendanceImportDone','Carga Completada')}</DialogTitle>
-                </DialogHeader>
-                <div className="space-y-2 text-sm">
-                  <div><strong>{t('attendanceSummaryYear','Año')}:</strong> {attendanceComplete.yearLabel}</div>
-                  <div><strong>{t('attendanceSummaryDays','Días')}:</strong> {attendanceComplete.days}</div>
-                  <div><strong>{t('attendanceSummaryStudents','Estudiantes')}:</strong> {attendanceComplete.students}</div>
-                  <div><strong>{t('attendanceSummaryPercent','% Asistencia')}:</strong> {attendanceComplete.percent}% ({attendanceComplete.present}/{attendanceComplete.total})</div>
-                </div>
-                <div className="flex justify-end pt-2">
-                  <Button onClick={() => setShowAttendanceComplete(false)}>{t('close','Cerrar')}</Button>
-                </div>
-              </DialogContent>
-            </Dialog>
-            <div className="mt-auto">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
-                <Button onClick={downloadAttendanceTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200">
-                  <Download className="w-4 h-4 mr-2" /> {t('downloadTemplate','Descargar Plantilla')}
-                </Button>
-                <Button onClick={() => document.getElementById('excel-attendance-file')?.click()} variant="outline" className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200">
-                  <Upload className="w-4 h-4 mr-2" /> {t('uploadAttendance','Subir Asistencia')}
-                </Button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
-                <Button onClick={downloadAttendanceStudentsTemplate} variant="outline" className="h-11 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200">
-                  <Download className="w-4 h-4 mr-2" /> {t('configDownloadStudentsTemplate','Descargar Estudiantes')}
-                </Button>
-                <Button
-                  onClick={() => setShowConfirmDeleteAttendance(true)}
-                  variant="outline"
-                  className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
-                >
-                  {t('deleteAttendance','Borrar Asistencia')}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+  {AttendanceSQLCard}
 
   {/* Dialogo de confirmación: Borrar Calificaciones (antes Actividades) */}
   <Dialog open={showConfirmDeleteActivities} onOpenChange={setShowConfirmDeleteActivities}>
@@ -5604,6 +5677,48 @@ export default function Configuration() {
               toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
             } finally {
               setTimeout(() => setShowDeleteSQLProgress(false), 1200);
+            }
+          }}
+        >
+          {t('delete','Eliminar')}
+        </Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+
+  {/* Dialogo de confirmación: Borrar Asistencia SQL (año seleccionado) */}
+  <Dialog open={showConfirmDeleteAttendanceSQL} onOpenChange={setShowConfirmDeleteAttendanceSQL}>
+    <DialogContent>
+      <DialogHeader>
+        <DialogTitle>{t('confirmDeleteAttendanceSQLTitle','Borrar Asistencia en SQL')}</DialogTitle>
+      </DialogHeader>
+      <p className="text-sm text-muted-foreground">
+        {t('confirmDeleteAttendanceSQLDesc','Se eliminarán de la base de datos SQL todos los registros de asistencia del año seleccionado. Esta acción no se puede deshacer.')}
+      </p>
+      <div className="flex justify-end gap-2 mt-2">
+        <Button
+          variant="outline"
+          onClick={() => setShowConfirmDeleteAttendanceSQL(false)}
+          className="border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none"
+        >
+          {t('cancel','Cancelar')}
+        </Button>
+        <Button
+          variant="destructive"
+          onClick={async () => {
+            try {
+              setShowConfirmDeleteAttendanceSQL(false);
+              setShowAttendanceDeleteSQLProgress(true);
+              const result = await deleteAttendanceSQLByYear(selectedYear);
+              if (result) {
+                await countAttendanceByYear(selectedYear);
+                await countAllAttendance();
+                toast({ title: t('deleted','Eliminado'), description: t('sqlAttendanceDeleted','Asistencia SQL eliminada del año seleccionado.') });
+              }
+            } catch (e) {
+              toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar los registros de asistencia SQL'), variant: 'destructive' });
+            } finally {
+              setTimeout(() => setShowAttendanceDeleteSQLProgress(false), 1200);
             }
           }}
         >

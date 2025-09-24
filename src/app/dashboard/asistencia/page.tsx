@@ -31,6 +31,7 @@ import { es as esLocale, enGB } from 'date-fns/locale';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { LocalStorageManager } from '@/lib/education-utils';
+import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
 
 // Tipos de datos
 interface Student {
@@ -144,6 +145,11 @@ export default function AttendancePage() {
   const { translate, language } = useLanguage();
   const { user } = useAuth();
   const dateLocale: Locale = language === 'es' ? esLocale : enGB;
+  const {
+    getAttendanceByYear: getAttendanceByYearSQL,
+    upsertAttendance: upsertAttendanceSQL,
+    deleteAttendanceByDateCourseSection: deleteDaySQL
+  } = useAttendanceSQL();
   
   // Helper de traducción con fallback: si translate devuelve la clave tal cual, usamos el valor por defecto
   const t = useCallback((key: string, def?: string) => {
@@ -491,15 +497,13 @@ export default function AttendancePage() {
     }
   };
 
-  const loadAttendanceRecords = () => {
+  const loadAttendanceRecords = async () => {
     try {
-      // Cargar asistencia por año desde el Admin (Configuration) usando almacenamiento segmentado
-      const yearRecords = LocalStorageManager.getAttendanceForYear(selectedYear) || [];
-      // Mapa de estudiantes por id -> username para transformar
+      const yearRows = await getAttendanceByYearSQL(selectedYear);
       const studentsYear: any[] = LocalStorageManager.getStudentsForYear(selectedYear) || [];
       const byId = new Map<string, any>();
       for (const s of studentsYear) if (s && s.id) byId.set(String(s.id), s);
-      const mapped: AttendanceRecord[] = yearRecords.map((r: any) => {
+      const mapped: AttendanceRecord[] = (yearRows || []).map((r: any) => {
         const u = byId.get(String(r.studentId));
         const studentUsername = u?.username || String(r.studentId);
         const date = toDayKey(String(r.date));
@@ -520,7 +524,7 @@ export default function AttendancePage() {
       });
       setAttendanceRecords(mapped);
     } catch (error) {
-      console.error('Error loading attendance records:', error);
+      console.error('Error loading attendance records (SQL):', error);
       setAttendanceRecords([]);
     }
   };
@@ -576,9 +580,13 @@ export default function AttendancePage() {
     const onAttChanged = () => loadAttendanceRecords();
     // @ts-ignore: evento custom desde el módulo Admin
     window.addEventListener('attendanceChanged', onAttChanged);
+    // @ts-ignore: evento desde SQL
+    window.addEventListener('sqlAttendanceUpdated', onAttChanged);
     return () => {
       // @ts-ignore
       window.removeEventListener('attendanceChanged', onAttChanged);
+      // @ts-ignore
+      window.removeEventListener('sqlAttendanceUpdated', onAttChanged);
     };
   }, [selectedYear]);
 
@@ -631,42 +639,33 @@ export default function AttendancePage() {
     };
   }, [user, selectedYear]);
 
-  const saveAttendanceRecord = (record: AttendanceRecord) => {
+  const saveAttendanceRecord = async (record: AttendanceRecord) => {
     try {
-      // Persistir también en almacenamiento por año (único por día/estudiante)
       const { courseId, sectionId } = selectedCourseIds;
       const studentsYear: any[] = LocalStorageManager.getStudentsForYear(selectedYear) || [];
       const byUsername = new Map<string, any>(studentsYear.map((s: any) => [String(s.username || '').toLowerCase(), s]));
       const student = byUsername.get(String(record.studentUsername || '').toLowerCase());
       const studentId = student?.id || record.studentUsername; // fallback
       const iso = `${record.date}T00:00:00.000Z`;
-
-      const existing = LocalStorageManager.getAttendanceForYear(selectedYear) || [];
-      const key = `${toDayKey(iso)}:${studentId}`;
-      const index = existing.findIndex((r: any) => `${toDayKey(String(r.date))}:${String(r.studentId)}` === key);
       const canonical = {
-        id: index >= 0 ? existing[index].id : `att-${studentId}-${sectionId}-${toDayKey(iso)}`,
+        id: `att-${studentId}-${sectionId}-${toDayKey(iso)}`,
         date: iso,
-        courseId: courseId || (existing[index]?.courseId ?? ''),
-        sectionId: sectionId || (existing[index]?.sectionId ?? ''),
-        studentId,
+        courseId: courseId || null,
+        sectionId: sectionId || null,
+        studentId: String(studentId),
         status: record.status,
         comment: record.notes,
-        createdAt: index >= 0 ? (existing[index].createdAt || new Date().toISOString()) : new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        year: selectedYear
       };
-      if (index >= 0) existing[index] = canonical; else existing.push(canonical);
-      LocalStorageManager.setAttendanceForYear(selectedYear, existing);
-
-      // Mantener compatibilidad: refrescar estado local mapeado
-      loadAttendanceRecords();
-
-      // Notificaciones UI
+      await upsertAttendanceSQL([canonical as any]);
+      await loadAttendanceRecords();
       try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'save', year: selectedYear } })); } catch {}
       try { window.dispatchEvent(new CustomEvent('updateDashboardCounts', { detail: { source: 'attendance', action: 'save' } })); } catch {}
       try { window.dispatchEvent(new CustomEvent('notificationsUpdated', { detail: { source: 'attendance', action: 'save' } })); } catch {}
     } catch (error) {
-      console.error('Error saving attendance record:', error);
+      console.error('Error saving attendance record (SQL):', error);
     }
   };
 
@@ -695,32 +694,20 @@ export default function AttendancePage() {
   };
 
   // Limpiar marcas del día: elimina registros persistidos y refresca el calendario
-  const clearMarks = useCallback(() => {
+  const clearMarks = useCallback(async () => {
     try {
-      // Borrar registros del día/curso seleccionado en almacenamiento por año
       const { courseId, sectionId } = selectedCourseIds;
-      const all = LocalStorageManager.getAttendanceForYear(selectedYear) || [];
-      const before = all.length;
-      const filtered = all.filter((r: any) => !(
-        toDayKey(String(r.date)) === selectedDate &&
-        String(r.courseId || '') === String(courseId || '') &&
-        String(r.sectionId || '') === String(sectionId || '')
-      ));
-      if (filtered.length !== before) {
-        LocalStorageManager.setAttendanceForYear(selectedYear, filtered);
-        try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'clear', year: selectedYear } })); } catch {}
-        try { window.dispatchEvent(new CustomEvent('updateDashboardCounts', { detail: { source: 'attendance', action: 'clear' } })); } catch {}
-        try { window.dispatchEvent(new CustomEvent('notificationsUpdated', { detail: { source: 'attendance', action: 'clear' } })); } catch {}
-      }
-
-      // Reset estado local y recargar
+      await deleteDaySQL(selectedYear, selectedDate, courseId || null, sectionId || null);
       setDailyAttendance({});
-      loadAttendanceRecords();
+      await loadAttendanceRecords();
+      try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'clear', year: selectedYear } })); } catch {}
+      try { window.dispatchEvent(new CustomEvent('updateDashboardCounts', { detail: { source: 'attendance', action: 'clear' } })); } catch {}
+      try { window.dispatchEvent(new CustomEvent('notificationsUpdated', { detail: { source: 'attendance', action: 'clear' } })); } catch {}
     } catch (e) {
-      console.error('Error clearing attendance marks:', e);
+      console.error('Error clearing attendance marks (SQL):', e);
       setDailyAttendance({});
     }
-  }, [user?.username, selectedDate, selectedCourse, selectedSubject]);
+  }, [deleteDaySQL, selectedYear, selectedDate, selectedCourseIds.courseId, selectedCourseIds.sectionId]);
 
   const getAttendanceForDate = (date: string) => {
     // ✅ Asistencia compartida: considerar solo fecha y curso (ignorar asignatura y profesor)
@@ -953,9 +940,11 @@ export default function AttendancePage() {
     const onChanged = () => loadAttendanceRecords();
     window.addEventListener('storage', onStorage);
     window.addEventListener('attendanceChanged', onChanged as any);
+    window.addEventListener('sqlAttendanceUpdated', onChanged as any);
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('attendanceChanged', onChanged as any);
+      window.removeEventListener('sqlAttendanceUpdated', onChanged as any);
     };
   }, []);
 

@@ -172,3 +172,98 @@ SQLDatabaseService.prototype.deleteActivitiesByYear = async function(year: numbe
   if (error) throw error;
   return { success: true, deleted: count || 0 };
 };
+
+// ======================
+// Extensiones: Asistencia
+// ======================
+export type AttendanceRecord = {
+  id: string;
+  date: string; // ISO
+  courseId: string | null;
+  sectionId: string | null;
+  studentId: string;
+  status: 'present' | 'absent' | 'late' | 'excused';
+  present?: boolean;
+  comment?: string;
+  createdAt: string;
+  updatedAt: string;
+  year: number;
+};
+
+declare module './sql-database' {
+  interface SQLDatabaseService {
+    insertAttendance(records: AttendanceRecord[]): Promise<{ success: boolean; logs: string[] }>;
+    getAttendanceByYear(year: number): Promise<{ attendance: AttendanceRecord[] }>;
+    deleteAttendanceByYear(year: number): Promise<{ success: boolean; deleted: number }>;
+    countAttendanceByYear(year: number): Promise<{ count: number; year: number }>;
+    countAllAttendance(): Promise<{ total: number }>;
+    deleteAttendanceByDateCourseSection(year: number, ymd: string, courseId: string | null, sectionId: string | null): Promise<{ success: boolean; deleted: number }>;
+  }
+}
+
+SQLDatabaseService.prototype.insertAttendance = async function(records: AttendanceRecord[]) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  // Lotes optimizados para máximo rendimiento
+  const batchSize = 8000;
+  for (let i = 0; i < records.length; i += batchSize) {
+    const batch = records.slice(i, i + batchSize);
+    const { error } = await client.from('attendance').upsert(batch, { 
+      onConflict: 'id',
+      count: 'exact'
+    });
+    if (error) throw error;
+  }
+  return { success: true, logs: [`� Insertados ${records.length} registros de asistencia en Supabase (optimizado)`] };
+};
+
+SQLDatabaseService.prototype.getAttendanceByYear = async function(year: number) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { data, error } = await client.from('attendance').select('*').eq('year', year);
+  if (error) throw error;
+  return { attendance: (data || []) as AttendanceRecord[] };
+};
+
+SQLDatabaseService.prototype.deleteAttendanceByYear = async function(year: number) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  // Borrado directo y contabilizado en una sola operación
+  const { count, error } = await client
+    .from('attendance')
+    .delete({ count: 'exact' })
+    .eq('year', year);
+  if (error) throw error;
+  return { success: true, deleted: count || 0 };
+};
+
+SQLDatabaseService.prototype.countAttendanceByYear = async function(year: number) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { count, error } = await client.from('attendance').select('id', { count: 'exact', head: true }).eq('year', year);
+  if (error) throw error;
+  return { count: count || 0, year };
+};
+
+SQLDatabaseService.prototype.countAllAttendance = async function() {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { count, error } = await client.from('attendance').select('id', { count: 'exact', head: true });
+  if (error) throw error;
+  return { total: count || 0 };
+};
+
+SQLDatabaseService.prototype.deleteAttendanceByDateCourseSection = async function(year: number, ymd: string, courseId: string | null, sectionId: string | null) {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const datePrefix = String(ymd).slice(0, 10);
+  // Filtrar por rango de fecha del día para cubrir posibles tiempos
+  const from = `${datePrefix}T00:00:00.000Z`;
+  const to = `${datePrefix}T23:59:59.999Z`;
+  let query = client.from('attendance').delete({ count: 'exact' }).eq('year', year).gte('date', from).lte('date', to);
+  if (courseId != null) query = query.eq('courseId', courseId);
+  if (sectionId != null) query = query.eq('sectionId', sectionId);
+  const { count, error } = await query;
+  if (error) throw error;
+  return { success: true, deleted: count || 0 };
+};
