@@ -41,7 +41,8 @@ const attendanceAPI = {
   deleteAttendanceByDateCourseSection: (year: number, ymd: string, courseId: string | null, sectionId: string | null) => (backend() as any).deleteAttendanceByDateCourseSection(year, ymd, courseId, sectionId),
   countAttendanceByYear: (year: number) => (backend() as any).countAttendanceByYear(year),
   countAllAttendance: () => (backend() as any).countAllAttendance(),
-  getAttendanceByYear: (year: number) => (backend() as any).getAttendanceByYear(year)
+  getAttendanceByYear: (year: number) => (backend() as any).getAttendanceByYear(year),
+  clearAllAttendance: () => (backend() as any).clearAllAttendance?.()
 };
 
 export function useAttendanceSQL() {
@@ -244,6 +245,22 @@ export function useAttendanceSQL() {
 
   const getStorageInfo = useCallback(() => ({ sqlSize: 'N/D', totalRecords: totalAttendance, storageUsage: 'N/D' }), [totalAttendance]);
 
+  const clearAllAttendance = useCallback(async () => {
+    try {
+      if (!isConnected) await checkConnection();
+      if (!attendanceAPI.clearAllAttendance) return true; // backend IndexedDB ya se limpia con clearAllData de grades
+      const res = await attendanceAPI.clearAllAttendance();
+      await countAll();
+      setAttendanceCount(null);
+      try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { clearedAll: true } })); } catch {}
+      toast({ title: 'Asistencia SQL reiniciada', description: (res?.logs || []).join('\n') || 'Attendance limpia', variant: 'default' });
+      return true;
+    } catch (e: any) {
+      toast({ title: 'Error al reiniciar asistencia', description: e?.message || 'No se pudo limpiar', variant: 'destructive' });
+      return false;
+    }
+  }, [isConnected, checkConnection, countAll, toast]);
+
   return {
     // estado
     isConnected,
@@ -266,6 +283,7 @@ export function useAttendanceSQL() {
     deleteAttendanceByDateCourseSection,
     upsertAttendance,
     getStorageInfo,
+    clearAllAttendance,
   };
 }
 

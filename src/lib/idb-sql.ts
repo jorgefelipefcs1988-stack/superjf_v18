@@ -185,8 +185,11 @@ export const sqlDB = {
   },
 
   async clearAllData(): Promise<{ success: boolean; logs: string[] }>{
+    // Limpiar todos los object stores relevantes: grades, activities y attendance
     await withStore('readwrite', async (store) => { store.clear(); });
-    return { success: true, logs: ['🗑️ IndexedDB limpiada'] };
+    try { await withActivityStore('readwrite', async (act) => { act.clear(); }); } catch (e) { console.warn('No se pudo limpiar activities:', e); }
+    try { await withAttendanceStore('readwrite', async (att) => { att.clear(); }); } catch (e) { console.warn('No se pudo limpiar attendance:', e); }
+    return { success: true, logs: ['🗑️ IndexedDB limpiada (grades, activities, attendance)'] };
   },
 
   async countGradesByYear(year: number): Promise<{ count: number; year: number }>{
@@ -405,5 +408,25 @@ export const sqlDB = {
       });
     });
     return { total };
+  }
+};
+
+// Extensiones utilitarias explícitas para limpiar por completo actividades y asistencia
+export const sqlDBExtra = {
+  async clearAllActivities(): Promise<{ success: boolean; logs: string[] }>{
+    try {
+      await withActivityStore('readwrite', async (act) => { act.clear(); });
+      return { success: true, logs: ['🗑️ Activities limpiadas'] };
+    } catch (e: any) {
+      return { success: false, logs: ['❌ No se pudieron limpiar activities: ' + (e?.message || String(e))] };
+    }
+  },
+  async clearAllAttendance(): Promise<{ success: boolean; logs: string[] }>{
+    try {
+      await withAttendanceStore('readwrite', async (att) => { att.clear(); });
+      return { success: true, logs: ['🗑️ Attendance limpiada'] };
+    } catch (e: any) {
+      return { success: false, logs: ['❌ No se pudo limpiar attendance: ' + (e?.message || String(e))] };
+    }
   }
 };

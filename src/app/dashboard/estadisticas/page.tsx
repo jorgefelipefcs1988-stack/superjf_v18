@@ -3,6 +3,7 @@
 
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
+import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
 import { useLanguage } from '@/contexts/language-context';
 import { useAuth } from '@/contexts/auth-context';
 import { useRouter } from 'next/navigation';
@@ -42,57 +43,46 @@ const getCachedData = (key: string, fetcher: () => any, ttl: number = CACHE_TTL)
 const parseTimestampOptimized = (value: any): number => {
   if (!value) return 0;
   if (typeof value === 'number') return value;
-  
   const strValue = String(value);
   if (dateParseCache.has(strValue)) {
     return dateParseCache.get(strValue)!;
   }
-  
   let result = 0;
-  
-  // dd-mm-yyyy format
+  // dd-mm-yyyy
   if (/^\d{2}-\d{2}-\d{4}$/.test(strValue)) {
     const [dd, mm, yyyy] = strValue.split('-').map(Number);
     result = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0).getTime();
   }
-  // dd/mm/yyyy format
+  // dd/mm/yyyy
   else if (/^\d{2}\/\d{2}\/\d{4}$/.test(strValue)) {
     const [dd, mm, yyyy] = strValue.split('/').map(Number);
     result = new Date(yyyy, (mm || 1) - 1, dd || 1, 0, 0, 0, 0).getTime();
   }
-  // yyyy-mm-dd format
+  // yyyy-mm-dd
   else if (/^\d{4}-\d{2}-\d{2}$/.test(strValue)) {
     result = new Date(strValue + 'T00:00:00').getTime();
   }
-  // Other formats
+  // Otros formatos
   else {
     const parsed = Date.parse(strValue);
     result = Number.isNaN(parsed) ? 0 : parsed;
   }
-  
   if (result && !isNaN(result)) {
     dateParseCache.set(strValue, result);
   }
-  
   return result;
 };
 
-// Hook de debounce optimizado
+// Hook de debounce optimizado (local a esta página)
 function useDebounce<T>(value: T, delay: number): T {
   const [debouncedValue, setDebouncedValue] = useState<T>(value);
-  
   useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedValue(value);
-    }, delay);
-    
-    return () => {
-      clearTimeout(handler);
-    };
+    const handler = setTimeout(() => setDebouncedValue(value), delay);
+    return () => clearTimeout(handler);
   }, [value, delay]);
-  
   return debouncedValue;
 }
+
 // --- Utilidad centralizada para obtener rango de un semestre según configuración Calendario ---
 function __getSemesterRange(year: number, sem: 'S1'|'S2'): { start?: number; end?: number } {
   const keys = [
@@ -219,7 +209,7 @@ function YearNavigator({ year, onChange, minYear, maxYear }: { year: number; onC
   );
 }
 
-function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displayYear, onYearChange, filters, zoomY, sqlGrades, isSQLConnected }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'>; comparisonType?: 'notas' | 'asistencia'; displayYear?: number; onYearChange?: (year: number) => void; filters?: any; zoomY?: boolean; sqlGrades?: Record<number, any[]>; isSQLConnected?: boolean }) {
+function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displayYear, onYearChange, filters, zoomY, sqlGrades, isSQLConnected, sqlAttendance, isAttendanceSQLConnected }: { monthlyPctByKey: Record<string, number>; semester?: Exclude<Semester,'all'>; comparisonType?: 'notas' | 'asistencia'; displayYear?: number; onYearChange?: (year: number) => void; filters?: any; zoomY?: boolean; sqlGrades?: Record<number, any[]>; isSQLConnected?: boolean; sqlAttendance?: Record<number, any[]>; isAttendanceSQLConnected?: boolean }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
     const v = translate(key);
@@ -286,19 +276,26 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return { start, end };
     }
 
-    // Para calificaciones: usar configuración de semestres existente
+    // Para calificaciones: usar configuración de semestres del Calendario si existe
     try {
-      const raw = localStorage.getItem('smart-student-semesters');
-      if (raw) {
-        const sem = JSON.parse(raw);
-        const parse = (s?: string) => { if (!s) return undefined; const [Y,M] = s.split('-').map(Number); return { Y, M }; };
-        const s1 = { start: parse(sem?.first?.start)?.M, end: parse(sem?.first?.end)?.M };
-        const s2 = { start: parse(sem?.second?.start)?.M, end: parse(sem?.second?.end)?.M };
-        if (semester === 'S1' && s1.start && s1.end) return { start: Math.min(s1.start,s1.end)-1, end: Math.max(s1.start,s1.end)-1 };
-        if (semester === 'S2' && s2.start && s2.end) return { start: Math.min(s2.start,s2.end)-1, end: Math.max(s2.start,s2.end)-1 };
+      if (semester) {
+        const yearRef = year; // tomar año actual del selector interno
+        const rng = __getSemesterRange(yearRef, semester);
+        if (rng.start && rng.end) {
+          const sM = new Date(rng.start).getMonth();
+          const eM = new Date(rng.end).getMonth();
+          return { start: Math.min(sM, eM), end: Math.max(sM, eM) };
+        }
+      } else {
+        // Rango global si hay configuración anual (tomar min y max de ambos semestres)
+        const s1 = __getSemesterRange(year, 'S1');
+        const s2 = __getSemesterRange(year, 'S2');
         const months:number[] = [];
-        [s1.start,s1.end,s2.start,s2.end].forEach(m=>{ if(m && m>=1 && m<=12) months.push(m); });
-        if(months.length) return { start: Math.min(...months)-1, end: Math.max(...months)-1 };
+        if (s1.start) months.push(new Date(s1.start).getMonth()+1);
+        if (s1.end) months.push(new Date(s1.end).getMonth()+1);
+        if (s2.start) months.push(new Date(s2.start).getMonth()+1);
+        if (s2.end) months.push(new Date(s2.end).getMonth()+1);
+        if (months.length) return { start: Math.min(...months)-1, end: Math.max(...months)-1 };
       }
     } catch {}
     if (semester === 'S1') return { start:0, end:5 };
@@ -312,7 +309,10 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       // Para asistencia, obtener años desde datos reales
       const yearSet = new Set<number>();
       for (let testYear = currentYear - 5; testYear < currentYear; testYear++) {
-        const attendanceData = LocalStorageManager.getAttendanceForYear(testYear);
+        // Preferir SQL si hay datos
+        const attendanceData = (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[testYear]) && sqlAttendance[testYear].length)
+          ? sqlAttendance[testYear]
+          : [];
         if (attendanceData && attendanceData.length > 0) {
           yearSet.add(testYear);
         }
@@ -343,11 +343,11 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       // Obtener datos de asistencia para el año específico (SQL primero, fallback LocalStorage)
       let attendanceData: any[] = [];
       try {
-        if (isSQLConnected && sqlGrades && sqlGrades[year]) {
-          // TODO: Implementar carga desde SQL cuando esté disponible
-          attendanceData = LocalStorageManager.getAttendanceForYear(year) || [];
+        // Preferir SQL attendance si está disponible
+        if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year])) {
+          attendanceData = sqlAttendance[year] || [];
         } else {
-          attendanceData = LocalStorageManager.getAttendanceForYear(year) || [];
+          attendanceData = [];
         }
       } catch {
         attendanceData = [];
@@ -1005,6 +1005,8 @@ function CourseComparisonChart({
   setComparisonType,
   sqlGrades,
   isSQLConnected,
+  sqlAttendance,
+  isAttendanceSQLConnected,
 }: { 
   data: Array<{ label: string; avgPct?: number; attendancePct?: number; avg20?: number }>; 
   filters: any,
@@ -1014,6 +1016,8 @@ function CourseComparisonChart({
   setComparisonType: (type: 'notas' | 'asistencia') => void,
   sqlGrades?: Record<number, any[]>;
   isSQLConnected?: boolean;
+  sqlAttendance?: Record<number, any[]>;
+  isAttendanceSQLConnected?: boolean;
 }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
@@ -1120,18 +1124,18 @@ function CourseComparisonChart({
       // Ajuste adicional: si se eligió un periodo corto (7d/30d/90d), intersectar
       if (period !== 'all') {
         const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
-        const baseStart = (toTs ?? Date.now()) - days(look);
+        const { from: baseStart, to: baseEnd } = getDayAlignedRange(look, toTs);
         fromTs = Math.max(fromTs ?? baseStart, baseStart);
-        toTs = Math.min(toTs ?? Date.now(), Date.now());
+        toTs = Math.min(toTs ?? baseEnd, baseEnd);
       }
     } else if (isPastYear) {
       // 2) Años anteriores sin semestre: por defecto año completo o ventana corta si se pide explícita
-      const yearStart = new Date(year,0,1).getTime();
-      const yearEnd = new Date(year,11,31,23,59,59,999).getTime();
+  const yearStart = new Date(year,0,1,0,0,0,0).getTime();
+  const yearEnd = new Date(year,11,31,23,59,59,999).getTime();
       if (period !== 'all' && timeWindow.from) {
         const anchorEnd = yearEnd;
         const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
-        const baseStart = anchorEnd - days(look);
+        const { from: baseStart } = getDayAlignedRange(look, anchorEnd);
         fromTs = Math.max(baseStart, yearStart);
         toTs = anchorEnd;
       } else {
@@ -1142,7 +1146,9 @@ function CourseComparisonChart({
       // 3) Año actual sin semestre:
       const nowTs = Date.now();
       if (period !== 'all' && timeWindow.from) {
-        fromTs = timeWindow.from; toTs = nowTs;
+        const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
+        const { from: alignedFrom, to: alignedTo } = getDayAlignedRange(look);
+        fromTs = alignedFrom; toTs = alignedTo;
       } else {
         const noDimFilters = !filters?.level && !filters?.courseId && !filters?.sectionId;
         if (noDimFilters) {
@@ -1295,6 +1301,10 @@ function CourseComparisonChart({
       const cacheKey = `attendance-${year}`;
       attendance = getCachedData(cacheKey, () => {
         try {
+          // Preferir SQL si hay datos para este año
+          if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year]) && sqlAttendance[year].length) {
+            return sqlAttendance[year];
+          }
           const { LocalStorageManager } = require('@/lib/education-utils'); 
           return LocalStorageManager.getAttendanceForYear(year) || []; 
         } catch {
@@ -3190,6 +3200,8 @@ function AttendanceTrendCard({
   titleSummary,
   blocked,
   year,
+  sqlAttendanceByYear,
+  isAttendanceSQLConnected,
   onChangePeriod,
 }: {
   period: Period;
@@ -3198,6 +3210,8 @@ function AttendanceTrendCard({
   titleSummary?: string;
   blocked?: boolean;
   year: number;
+  sqlAttendanceByYear?: Record<number, any[]>;
+  isAttendanceSQLConnected?: boolean;
   onChangePeriod?: (p: Period)=>void;
 }) {
   const { translate, language } = useLanguage();
@@ -3248,9 +3262,8 @@ function AttendanceTrendCard({
       const isCurrentYear = year === new Date().getFullYear();
       // Para año actual: si hay período 7d/30d/90d, usar esa ventana incluso cuando haya semestre, intersectando con el semestre si está configurado.
       if (isCurrentYear && period !== 'all') {
-        const nowTs = Date.now();
-        const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
-        const baseStart = nowTs - days(look);
+  const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
+  const { from: baseStart, to: nowTs } = getDayAlignedRange(look);
         if (filters?.semester) {
           const rng = __getSemesterRange(year, filters.semester);
           const semStart = rng.start || baseStart;
@@ -3384,8 +3397,8 @@ function AttendanceTrendCard({
     }
     // Años pasados: permitir period (7d/30d/90d) y semestre.
     if (year < new Date().getFullYear()) {
-      const yearStart = new Date(year,0,1).getTime();
-      const yearEnd = new Date(year,11,31,23,59,59,999).getTime();
+  const yearStart = new Date(year,0,1,0,0,0,0).getTime();
+  const yearEnd = new Date(year,11,31,23,59,59,999).getTime();
       let semStart: number | undefined; let semEnd: number | undefined;
       if (filters?.semester) {
         const rng = __getSemesterRange(year, filters.semester);
@@ -3396,8 +3409,8 @@ function AttendanceTrendCard({
       }
       if (period !== 'all') {
         const look = period === '7d' ? 7 : period === '30d' ? 30 : 90;
-        const anchorEnd = semEnd ?? yearEnd;
-        const baseStart = anchorEnd - days(look);
+  const anchorEnd = semEnd ?? yearEnd;
+  const { from: baseStart } = getDayAlignedRange(look, anchorEnd);
         const finalStart = Math.max(baseStart, semStart ?? yearStart);
         return [finalStart, anchorEnd] as [number, number];
       }
@@ -3510,57 +3523,12 @@ function AttendanceTrendCard({
         return 0;
       };
 
-      // 1. Cargar registros usando la misma base para todos los años
+      // 1. Cargar registros exclusivamente desde SQL (sin fallback a LocalStorage)
       let raw: any[] = [];
-      try {
-        const { LocalStorageManager } = require('@/lib/education-utils');
-        // Usar getAttendanceForYear para TODOS los años (incluido actual) para consistencia
-        raw = LocalStorageManager.getAttendanceForYear(year) || [];
-        
-        // Si no hay datos por año específico, intentar cargar todos y filtrar
-        if (!Array.isArray(raw) || raw.length === 0) {
-          const allAttendance = LocalStorageManager.getAttendance() || [];
-          if (Array.isArray(allAttendance)) {
-            // Filtrar por año
-            raw = allAttendance.filter(r => {
-              const ts = parseTs(r);
-              if (!ts) return false;
-              return new Date(ts).getFullYear() === year;
-            });
-          }
-        }
-      } catch {
-        // Fallback: intentar claves directas
-        try {
-          const direct = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
-          if (Array.isArray(direct) && direct.length) {
-            raw = direct;
-          } else {
-            // Último intento: global y filtrar por año
-            const global = JSON.parse(localStorage.getItem('smart-student-attendance') || '[]');
-            if (Array.isArray(global)) {
-              raw = global.filter(r => {
-                const v = r.timestamp || r.date || r.when;
-                if (!v) return false;
-                try {
-                  let ts = 0;
-                  if (typeof v === 'number') ts = v;
-                  else if (typeof v === 'string') {
-                    if (/^\d{2}-\d{2}-\d{4}$/.test(v)) {
-                      const [dd, mm, yyyy] = v.split('-').map(Number);
-                      ts = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
-                    } else {
-                      ts = Date.parse(v);
-                    }
-                  }
-                  return new Date(ts).getFullYear() === year;
-                } catch {
-                  return false;
-                }
-              });
-            }
-          }
-        } catch { /* ignore */ }
+      if (sqlAttendanceByYear && Array.isArray(sqlAttendanceByYear[year])) {
+        raw = sqlAttendanceByYear[year] || [];
+      } else {
+        raw = [];
       }
       if (!Array.isArray(raw)) return { presentSeries: [], absentSeries: [], labels: [] };
 
@@ -4260,11 +4228,21 @@ interface TimeWindow {
 const now = () => Date.now();
 const days = (n: number) => n * 24 * 60 * 60 * 1000;
 
+// Rango alineado a día: incluye hoy hasta 23:59:59.999 y retrocede (look-1) días hasta 00:00:00
+function getDayAlignedRange(look: number, endTs?: number): { from: number; to: number } {
+  const end = new Date(endTs ?? Date.now());
+  end.setHours(23, 59, 59, 999);
+  const start = new Date(end);
+  start.setDate(start.getDate() - Math.max(0, look - 1));
+  start.setHours(0, 0, 0, 0);
+  return { from: start.getTime(), to: end.getTime() };
+}
+
 function getTimeWindow(period: Period): TimeWindow {
   switch (period) {
-    case '7d': return { from: now() - days(7) };
-    case '30d': return { from: now() - days(30) };
-    case '90d': return { from: now() - days(90) };
+    case '7d': return { from: getDayAlignedRange(7).from };
+    case '30d': return { from: getDayAlignedRange(30).from };
+    case '90d': return { from: getDayAlignedRange(90).from };
     default: return {}; // all time
   }
 }
@@ -4281,6 +4259,70 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
     const id = setInterval(() => setTick(t => t + 1), 4000);
     return () => clearInterval(id);
   }, []);
+
+  // SQL: asistencia por año
+  const { isConnected: isAttendanceSQLConnected, getAttendanceByYear } = useAttendanceSQL();
+  const [sqlAttendanceByYear, setSqlAttendanceByYear] = useState<Record<number, any[]>>({});
+  // SQL: calificaciones y actividades por año (para estudiantes/ profesores)
+  const { isConnected: isGradesSQLConnected, getActivitiesByYear, getGradesByYear } = useGradesSQL();
+  const [sqlActivitiesByYear, setSqlActivitiesByYear] = useState<Record<number, any[]>>({});
+  const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
+  useEffect(() => {
+    let mounted = true;
+    const y = filters?.year ?? new Date().getFullYear();
+    const load = async () => {
+      if (!isAttendanceSQLConnected || !y) return;
+      try {
+        const arr = await getAttendanceByYear(y);
+        if (mounted) {
+          setSqlAttendanceByYear(prev => ({ ...prev, [y]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    load();
+    const onSQL = () => load();
+    window.addEventListener('sqlAttendanceUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlAttendanceUpdated', onSQL as any); };
+  }, [isAttendanceSQLConnected, getAttendanceByYear, filters?.year]);
+  useEffect(() => {
+    let mounted = true;
+    const y = filters?.year ?? new Date().getFullYear();
+    const load = async () => {
+      if (!isGradesSQLConnected || !y) return;
+      try {
+        const arr = await getActivitiesByYear(y);
+        if (mounted) {
+          setSqlActivitiesByYear(prev => ({ ...prev, [y]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    load();
+    const onSQL = () => load();
+    window.addEventListener('sqlActivitiesUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlActivitiesUpdated', onSQL as any); };
+  }, [isGradesSQLConnected, getActivitiesByYear, filters?.year]);
+
+  // Cargar calificaciones SQL por año para KPIs (usado para studentsCount)
+  useEffect(() => {
+    let mounted = true;
+    const y = filters?.year ?? new Date().getFullYear();
+    const load = async () => {
+      if (!isGradesSQLConnected || !y) return;
+      try {
+        const arr = await getGradesByYear(y);
+        if (mounted) {
+          setSqlGradesByYear(prev => ({ ...prev, [y]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    load();
+    const onSQL = (e: any) => {
+      const yEvt = Number(e?.detail?.year || y);
+      if (Number.isFinite(yEvt)) load();
+    };
+    window.addEventListener('sqlGradesUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlGradesUpdated', onSQL as any); };
+  }, [isGradesSQLConnected, getGradesByYear, filters?.year]);
 
   const read = (key: string): any[] => { try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } };
 
@@ -4329,6 +4371,12 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       return read('smart-student-teacher-assignments');
     })();
     const attendance: any[] = (() => {
+      // Priorizar SQL si está disponible para el año
+      if (isAttendanceSQLConnected) {
+        const y2 = filters?.year ?? new Date().getFullYear();
+        const sqlArr = sqlAttendanceByYear[y2];
+        if (Array.isArray(sqlArr) && sqlArr.length) return sqlArr;
+      }
       // Intentar usar LocalStorageManager (maneja formatos compactos exceptions-v1/v2 y expansión a registros) 
       try {
         // require dinámico (evita problemas SSR)
@@ -4416,26 +4464,13 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       if (!filters?.semester) return true;
       if (!ts) return true;
       try {
-        const year = filters.year || new Date(ts).getFullYear();
-        const keyYear = `smart-student-semesters-${year}`;
-        const rawYear = localStorage.getItem(keyYear);
-        const rawGeneric = localStorage.getItem('smart-student-semesters');
-        const semCfg = rawYear ? JSON.parse(rawYear) : (rawGeneric ? JSON.parse(rawGeneric) : null);
-        const parseYmd = (s?: string): number | undefined => {
-          if (!s) return undefined;
-          if (/^\d{2}-\d{2}-\d{4}$/.test(s)) { const [D,M,Y]=s.split('-').map(Number); const d=new Date(Y,(M||1)-1,D||1); return isNaN(d.getTime())?undefined:d.getTime(); }
-          if (/^\d{4}-\d{2}-\d{2}$/.test(s)) { const [Y,M,D]=s.split('-').map(Number); const d=new Date(Y,(M||1)-1,D||1); return isNaN(d.getTime())?undefined:d.getTime(); }
-          const t = Date.parse(s); return isNaN(t)?undefined:t;
-        };
-        if (semCfg) {
-          const sel = filters.semester === 'S1' ? semCfg.first : semCfg.second;
-          const f = parseYmd(sel?.start || sel?.from || sel?.inicio);
-          const t2 = parseYmd(sel?.end || sel?.to || sel?.fin);
-          if (typeof f === 'number' && typeof t2 === 'number') {
-            return ts >= f && ts <= t2;
-          }
+        const y = filters.year || new Date(ts).getFullYear();
+        const rng = __getSemesterRange(y, filters.semester);
+        if (rng.start && rng.end) {
+          return ts >= rng.start && ts <= rng.end;
         }
       } catch {}
+      // Fallback mes-a-mes solo si no hay configuración en Calendario
       const m = new Date(ts).getMonth() + 1;
       return filters.semester === 'S1' ? m >= 3 && m <= 6 : m >= 7 && m <= 12;
     };
@@ -4487,81 +4522,91 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       coursesCount = uniqueCourseIds.size;
     }
 
-    // Estudiantes (conteo por asignaciones si hay filtros por curso/sección/level; si no, total rol student)
+    // Estudiantes (SQL): contar estudiantes únicos desde CALIFICACIONES SQL en el año/filtros
+    // Esto alinea el total con Aprobados + Reprobados (que también se basan en calificaciones SQL)
     let studentsCount = 0;
-    if (filters?.courseId || filters?.sectionId || filters?.level) {
-      const allowedCourseIds = new Set<string>();
-      allCourses.forEach((c: any) => {
-        if (!c?.id) return;
-        const okLevel = !filters?.level || (c?.level as Level | undefined) === filters.level;
-        const okCourse = !filters?.courseId || String(c.id) === String(filters.courseId);
-        if (okLevel && okCourse) allowedCourseIds.add(String(c.id));
-      });
-      const matchedStudents = new Set<string>();
-      studentAssignments.forEach((a: any) => {
-        const sid = String(a?.sectionId || a?.section || a?.sectionID || '');
-        const cid = String(a?.courseId || a?.course || a?.courseID || '');
-        // Si no viene courseId en asignación, derivarlo desde sección
-        const normCourseId = cid || (() => {
-          const sec = allSections.find((s: any) => String(s?.id || s?.sectionId) === sid);
-          return String(sec?.courseId || (sec?.course && (sec.course.id || sec.courseId)) || '');
-        })();
-        if (!normCourseId) return;
-        if (!allowedCourseIds.has(String(normCourseId))) return;
-        if (filters?.sectionId && sid !== String(filters.sectionId)) return;
-        // Semestre: revisar timestamp si filtro de semestre activo
-        if (filters?.semester) {
-          const when = parseWhen(a);
-          if (!matchSemester(when)) return;
+    {
+      const yRef = filters?.year || new Date().getFullYear();
+      const periodFrom = (filters?.period && filters.period !== 'all') ? (getTimeWindow(filters.period).from) : undefined;
+      const gradesArr: any[] = (isGradesSQLConnected && Array.isArray(sqlGradesByYear[yRef])) ? (sqlGradesByYear[yRef] as any[]) : [];
+      const set = new Set<string>();
+      for (const g of gradesArr) {
+        // Fecha de calificación
+        const ts = typeof g?.gradedAt === 'number' ? g.gradedAt : (g?.gradedAt ? Date.parse(g.gradedAt) : undefined);
+        if (!ts) continue;
+        const d = new Date(ts);
+        if (d.getFullYear() !== yRef) continue;
+        if (filters?.semester && !matchSemester(ts)) continue;
+        if (periodFrom && ts < periodFrom) continue;
+        // Filtros por nivel/curso/sección
+        const cid = String(g?.courseId || '');
+        const sid = String(g?.sectionId || '');
+        if (filters?.courseId && cid !== String(filters.courseId)) continue;
+        if (filters?.sectionId && sid !== String(filters.sectionId)) continue;
+        if (filters?.level && !matchLevelCourse(cid)) continue;
+        const key = String(g?.studentId || g?.studentUsername || g?.username || g?.userId || g?.user || '');
+        if (key) set.add(key);
+      }
+      studentsCount = set.size;
+      // Fallback: si no hay calificaciones, usar asistencia para no dejar la tarjeta en 0 cuando existan datos de asistencia
+      if (studentsCount === 0) {
+        const attArr: any[] = (isAttendanceSQLConnected && Array.isArray(sqlAttendanceByYear[yRef])) ? sqlAttendanceByYear[yRef] : [];
+        const fallbackSet = new Set<string>();
+        for (const rec of attArr) {
+          const t = parseWhen(rec);
+          if (!t) continue;
+          const d = new Date(t);
+          if (d.getFullYear() !== yRef) continue;
+          if (filters?.semester && !matchSemester(t)) continue;
+          if (periodFrom && t < periodFrom) continue;
+          const cid = String(rec?.courseId || rec?.course || '');
+          const sid = String(rec?.sectionId || rec?.section || '');
+          if (filters?.courseId && cid !== String(filters.courseId)) continue;
+          if (filters?.sectionId && sid !== String(filters.sectionId)) continue;
+          if (filters?.level && !matchLevelCourse(cid)) continue;
+          const studentKey = String(rec?.studentId || rec?.studentUsername || rec?.username || rec?.userId || rec?.user || '');
+          if (studentKey) fallbackSet.add(studentKey);
         }
-        const studentKey = String(a?.studentId || a?.studentUsername || '');
-        if (studentKey) matchedStudents.add(studentKey);
-      });
-      studentsCount = matchedStudents.size;
-    } else {
-      studentsCount = users.filter(u => u?.role === 'student').length;
+        studentsCount = fallbackSet.size;
+      }
     }
 
-    // Profesores (filtrados por asignaciones si hay filtros)
+    // Profesores (SQL): contar profesores únicos desde actividades SQL (assignedById) por año/filtros
     let teachersCount = 0;
-    if (filters?.courseId || filters?.sectionId || filters?.level) {
-      // Mapa sección -> curso para derivaciones
-      const sectionCourseMap: Record<string, string> = {};
-      allSections.forEach(s => {
-        const sid = String(s?.id || s?.sectionId || '');
-        const cid = String(s?.courseId || (s?.course && (s.course.id || s.course.courseId)) || '');
-        if (sid && cid) sectionCourseMap[sid] = cid;
-      });
-      const allowedCourseIds = new Set<string>();
-      allCourses.forEach(c => {
-        if (!c?.id) return;
-        const cid = String(c.id);
-        if (filters?.level && (c?.level as Level|undefined) !== filters.level) return;
-        if (filters?.courseId && cid !== String(filters.courseId)) return;
-        allowedCourseIds.add(cid);
-      });
-      const matchedTeachers = new Set<string>();
-      teacherAssignments.forEach((ta: any) => {
-        let cid = String(ta?.courseId || ta?.course || ta?.courseID || '');
-        const sid = String(ta?.sectionId || ta?.section || ta?.sectionID || '');
-        if (!cid && sid) cid = sectionCourseMap[sid] || '';
-        const teacherKey = String(ta?.teacherUsername || ta?.teacher || ta?.teacherId || '');
-        if (!teacherKey) return;
-        if (filters?.sectionId && sid !== String(filters.sectionId)) return;
-        if (filters?.courseId && cid !== String(filters.courseId)) return;
-        if (filters?.level && !matchLevelCourse(cid)) return;
-        if (allowedCourseIds.size && !allowedCourseIds.has(cid)) return;
-  // Nota: Las asignaciones de profesores se consideran válidas para todo el año.
-  // Antes se filtraban por semestre usando la fecha de creación, lo que causaba
-  // que al seleccionar 1er semestre (S1) desapareciera el total si las
-  // asignaciones fueron creadas en S2. Se elimina el filtro temporal para
-  // contar siempre a los profesores asignados dentro del año/filtros de curso.
-        matchedTeachers.add(teacherKey);
-      });
-      teachersCount = matchedTeachers.size;
-    } else {
-      // Total global de profesores (por año si existen asignaciones segmentadas)
-      teachersCount = users.filter(u => u?.role === 'teacher').length;
+    {
+      const yRef = filters?.year || new Date().getFullYear();
+      const periodFrom = (filters?.period && filters.period !== 'all') ? (getTimeWindow(filters.period).from) : undefined;
+      const acts: any[] = (isGradesSQLConnected && Array.isArray(sqlActivitiesByYear[yRef])) ? sqlActivitiesByYear[yRef] : [];
+      const set = new Set<string>();
+      for (const a of acts) {
+        const ts = parseWhen(a?.createdAt || a?.startAt || a?.openAt);
+        if (typeof ts === 'number') {
+          const d = new Date(ts);
+          if (d.getFullYear() !== yRef) continue;
+          if (filters?.semester && !matchSemester(ts)) continue;
+          if (periodFrom && ts < periodFrom) continue;
+        }
+        const cid = String(a?.courseId || a?.course || '');
+        const sid = String(a?.sectionId || a?.section || '');
+        if (filters?.courseId && cid !== String(filters.courseId)) continue;
+        if (filters?.sectionId && sid !== String(filters.sectionId)) continue;
+        if (filters?.level && !matchLevelCourse(cid)) continue;
+        const teacherRaw = String(a?.assignedById || a?.assignedByName || '').trim();
+        if (!teacherRaw) continue;
+        const lower = teacherRaw.toLowerCase();
+        if (lower === 'system' || lower === 'sistema') continue; // excluir generadas por el sistema
+        set.add(lower);
+      }
+      teachersCount = set.size;
+      // Fallback si las actividades no registran autor real (p.ej. importación masiva): usar roster local por año
+      if (teachersCount === 0) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          const teachers = LocalStorageManager.getTeachersForYear(yRef) || [];
+          if (Array.isArray(teachers) && teachers.length) teachersCount = teachers.length;
+        } catch {}
+      }
     }
 
     // Asistencia (% presente/total), con filtros
@@ -4667,21 +4712,15 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       const today = new Date();
       if (filters?.semester) {
         try {
-          const rawYear = localStorage.getItem(`smart-student-semesters-${yearRef}`);
-          const rawGeneric = localStorage.getItem('smart-student-semesters');
-          const cfg = rawYear ? JSON.parse(rawYear) : (rawGeneric ? JSON.parse(rawGeneric) : null);
-          const parseYmd = (s?:string): Date | null => { if(!s) return null; const [Y,M,D]=s.split('-').map(Number); if(!Y||!M||!D) return null; const d=new Date(Y,(M||1)-1,D||1); return isNaN(d.getTime())?null:d; };
-          const node = filters.semester === 'S1' ? cfg?.first : cfg?.second;
-          const fallbackStart = filters.semester === 'S1' ? new Date(yearRef,2,1) : new Date(yearRef,6,1);
-            const fallbackEnd = filters.semester === 'S1' ? new Date(yearRef,5,30) : new Date(yearRef,11,31);
-          const start = parseYmd(node?.start) || fallbackStart;
-          const end = parseYmd(node?.end) || fallbackEnd;
-          return { start, end: end < start ? fallbackEnd : end };
-        } catch {
-          return filters.semester === 'S1'
-            ? { start: new Date(yearRef,2,1), end: new Date(yearRef,5,30) }
-            : { start: new Date(yearRef,6,1), end: new Date(yearRef,11,31) };
-        }
+          const rng = __getSemesterRange(yearRef, filters.semester);
+          if (rng.start && rng.end) {
+            return { start: new Date(rng.start), end: new Date(rng.end) };
+          }
+        } catch {}
+        // Fallback mes-a-mes si no hay configuración en Calendario
+        return filters.semester === 'S1'
+          ? { start: new Date(yearRef,2,1), end: new Date(yearRef,5,30) }
+          : { start: new Date(yearRef,6,1), end: new Date(yearRef,11,31) };
       }
       // Año completo si no hay semestre
       return { start: new Date(yearRef,0,1), end: new Date(yearRef,11,31) };
@@ -4965,7 +5004,7 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       _tick: tick,
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick, JSON.stringify(filters)]);
+  }, [tick, JSON.stringify(filters), isAttendanceSQLConnected, JSON.stringify(sqlAttendanceByYear), isGradesSQLConnected, JSON.stringify(sqlActivitiesByYear)]);
 }
 
 function parseWhen(x: any): number | undefined {
@@ -5054,8 +5093,14 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
     const inWindow = (x: any) => {
       const t = parseWhen(x);
       if (timeWindow.from && t) return t >= timeWindow.from;
-      // Filtro por semestre (S1: meses 1-6, S2: 7-12 del año actual)
+      // Filtro por semestre: usar calendario configurado si existe
       if (filters?.semester && t) {
+        const year = new Date(t).getFullYear();
+        const rng = __getSemesterRange(year, filters.semester);
+        if (rng.start && rng.end) {
+          return t >= rng.start && t <= rng.end;
+        }
+        // Fallback por meses si no hay configuración
         const d = new Date(t);
         const m = d.getMonth() + 1; // 1..12
         if (filters.semester === 'S1') return m >= 3 && m <= 6;
@@ -5425,15 +5470,18 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
 export default function TeacherStatisticsPage() {
   // SQL: leer calificaciones desde backend (Supabase/IDB) si está conectado
   const { isConnected: isSQLConnected, getGradesByYear } = useGradesSQL();
+  // SQL: leer asistencia desde backend (Supabase/IDB) si está conectado
+  const { isConnected: isAttendanceSQLConnected, getAttendanceByYear } = useAttendanceSQL();
   const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
+  const [sqlAttendanceByYear, setSqlAttendanceByYear] = useState<Record<number, any[]>>({});
   const { user } = useAuth();
   // Catálogo de asignaturas para badges consistentes con Gestión de Usuarios
   const subjectsCatalog = useMemo(() => {
     try { return getAllAvailableSubjects(); } catch { return []; }
   }, []);
   const { translate, language } = useLanguage();
-  // Por defecto mostrar últimos 90 días en modo calificaciones
-  const [period, setPeriod] = useState<Period>(() => '90d');
+  // Por defecto mostrar "Todo" el período
+  const [period, setPeriod] = useState<Period>(() => 'all');
   const [selectedCourse, setSelectedCourse] = useState<string | 'all'>('all');
   const [selectedLevel, setSelectedLevel] = useState<'all' | Level>('all');
   const [adminCourse, setAdminCourse] = useState<string | 'all'>('all');
@@ -5497,6 +5545,28 @@ export default function TeacherStatisticsPage() {
     // Para el gráfico de asistencia, siempre iniciar en el año anterior al actual
     return new Date().getFullYear() - 1;
   });
+
+  // Cargar asistencia SQL para años relevantes (selectedYear y periodYear)
+  useEffect(() => {
+    let mounted = true;
+    const loadAttendance = async (y: number) => {
+      if (!isAttendanceSQLConnected) return;
+      try {
+        const arr = await getAttendanceByYear(y);
+        if (mounted) {
+          setSqlAttendanceByYear(prev => ({ ...prev, [y]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    loadAttendance(selectedYear);
+    if (periodYear !== selectedYear) loadAttendance(periodYear);
+    const onSQL = (e: any) => {
+      const y = Number(e?.detail?.year || selectedYear);
+      if (Number.isFinite(y)) loadAttendance(y);
+    };
+    window.addEventListener('sqlAttendanceUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlAttendanceUpdated', onSQL as any); };
+  }, [isAttendanceSQLConnected, getAttendanceByYear, selectedYear, periodYear]);
 
   // Sincronizar periodYear con selectedYear cuando se inicializa el componente
   // NOTA: Comentado para mantener periodYear independiente por defecto
@@ -5811,6 +5881,7 @@ export default function TeacherStatisticsPage() {
   }, [subjectFilter, period, selectedYear]);
 
   // Agregados por estudiante según filtros (para KPIs solicitados)
+  // Ahora obtiene calificaciones desde SQL (IndexedDB/Supabase) y NO desde LocalStorage (fallback solo si no hay datos SQL)
   const studentAgg = useMemo(() => {
     try {
   // Caso 1: existen filtros que no están dentro del conjunto permitido (solo semestre y/o nivel)
@@ -5827,9 +5898,14 @@ export default function TeacherStatisticsPage() {
         };
       }
 
-      // Sin otros filtros (o solo semestre): usar las calificaciones de carga masiva del año seleccionado
-      const testGrades = LocalStorageManager.getTestGradesForYear(selectedYear);
-      if (!testGrades || testGrades.length === 0) {
+      // Fuente de datos: SQL primero (IndexedDB/Supabase), fallback a LocalStorage si no hay datos
+      const sqlArr = (isSQLConnected && Array.isArray(sqlGradesByYear?.[selectedYear])) ? (sqlGradesByYear[selectedYear] as any[]) : [];
+      const sourceGrades = sqlArr.length > 0
+        ? sqlArr
+        : (LocalStorageManager.getTestGradesForYear(selectedYear) || []);
+
+      // Si no hay calificaciones en ninguna fuente, devolver métricas vacías
+      if (!sourceGrades || sourceGrades.length === 0) {
         return {
           overallAvgPct: undefined,
           approvedCount: 0,
@@ -5843,28 +5919,14 @@ export default function TeacherStatisticsPage() {
       }
 
   // Filtrado por semestre (si está activo y los filtros son permitidos)
-      let filteredGrades = testGrades as any[];
+      let filteredGrades = sourceGrades as any[];
   if (kpiAllowedFiltersOnly && semester !== 'all') {
         try {
           const year = selectedYear;
-          let fromTs: number | undefined;
-          let toTs: number | undefined;
-          const semestersKey = `smart-student-semesters-${year}`;
-          const semestersRaw = localStorage.getItem(semestersKey) || localStorage.getItem('smart-student-semesters');
-          if (semestersRaw) {
-            const semesters = JSON.parse(semestersRaw);
-            const semData = semesters[semester];
-            if (semData?.from && semData?.to) {
-              fromTs = new Date(semData.from).getTime();
-              toTs = new Date(semData.to).getTime();
-            }
-          }
-          if (!fromTs) { // Fallback
-            if (semester === 'S1') { fromTs = new Date(year,2,1).getTime(); toTs = new Date(year,5,30).getTime(); }
-            else if (semester === 'S2') { fromTs = new Date(year,6,1).getTime(); toTs = new Date(year,11,31).getTime(); }
-          }
+          // Usar utilidad robusta ya definida para obtener rango de semestre
+          const { start: fromTs, end: toTs } = __getSemesterRange(year, semester);
           if (fromTs && toTs) {
-            filteredGrades = testGrades.filter(g => {
+            filteredGrades = filteredGrades.filter(g => {
               const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : undefined);
               if (!ts) return true;
               return ts >= fromTs! && ts <= toTs!;
@@ -5935,6 +5997,7 @@ export default function TeacherStatisticsPage() {
       const byStudent: Record<string, { sum: number; n: number }> = {};
       filteredGrades.forEach((grade: any) => {
         const studentKey = String(grade.studentId || grade.studentUsername || '');
+        // En SQL score ya viene 0-100; en legacy también usamos 0-100
         const score = typeof grade.score === 'number' ? grade.score : undefined;
         
         if (!studentKey || typeof score !== 'number' || !isFinite(score)) return;
@@ -6000,7 +6063,7 @@ export default function TeacherStatisticsPage() {
         hasFilters: boolean;
       };
     }
-  }, [hasActiveFilters, kpiAllowedFiltersOnly, semester, selectedLevel, adminCourse, adminSection, period, selectedYear, user?.role]);
+  }, [hasActiveFilters, kpiAllowedFiltersOnly, semester, selectedLevel, adminCourse, adminSection, period, selectedYear, user?.role, isSQLConnected, sqlGradesByYear]);
 
   // KPIs dinámicos para profesor según filtros activos
   const dynamicKPIs = useAdminKPIs({
@@ -7864,6 +7927,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
               }}
               blocked={attendanceBlockingFilters}
               year={selectedYear}
+              sqlAttendanceByYear={sqlAttendanceByYear}
+              isAttendanceSQLConnected={isAttendanceSQLConnected}
               onChangePeriod={(p)=> setPeriod(p)}
               titleSummary={(() => {
                 // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
@@ -8022,6 +8087,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             setComparisonType={setComparisonType}
             sqlGrades={sqlGradesByYear}
             isSQLConnected={isSQLConnected}
+            sqlAttendance={sqlAttendanceByYear}
+            isAttendanceSQLConnected={isAttendanceSQLConnected}
           />
         )}
 
@@ -8140,6 +8207,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                 zoomY={periodZoomY}
                 sqlGrades={sqlGradesByYear}
                 isSQLConnected={isSQLConnected}
+                sqlAttendance={sqlAttendanceByYear}
+                isAttendanceSQLConnected={isAttendanceSQLConnected}
               />
             </CardContent>
           </Card>

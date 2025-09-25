@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
 import { toPercentFromConfigured } from '@/lib/grading';
 import { useAuth } from '@/contexts/auth-context';
 import { useLanguage } from '@/contexts/language-context';
@@ -9,6 +9,9 @@ import { getHeaderBgClass, getHeaderBorderClass, getTitleTextClass, getBodyTextC
 import { Badge } from '@/components/ui/badge';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
+// Virtualización (carga condicional para no romper SSR si no está instalado)
+let FixedSizeList: any = null;
+try { FixedSizeList = require('react-window').FixedSizeList; } catch {}
 
 // Tipos básicos
 type TestGrade = {
@@ -152,6 +155,9 @@ export default function GradesPage() {
   const [timelineTasks, setTimelineTasks] = useState<PendingTask[]>([]);
   // Actividades SQL (cuando hay conexión)
   const [activitiesSQL, setActivitiesSQL] = useState<any[]>([]);
+  // Avisos de migración SQL
+  const [sqlMigrating, setSqlMigrating] = useState<{ years: number[] } | null>(null);
+  const [sqlMigratedInfo, setSqlMigratedInfo] = useState<{ years: number[]; totalInserted: number } | null>(null);
   // Normalizador robusto para nombres de asignaturas (sin tildes ni puntuación)
   const normSubj = (s: any) => String(s || '')
     .normalize('NFD')
@@ -178,6 +184,22 @@ export default function GradesPage() {
   const [cascadeSectionId, setCascadeSectionId] = useState<string | null>(null);
   const [cascadeSubject, setCascadeSubject] = useState<string | null>(null);
   const [studentFilter, setStudentFilter] = useState<'all' | string>('all');
+
+  // Conteos de respaldo: estudiantes únicos con nota por sección (derivados de grades)
+  const gradedStudentIdsBySection = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    try {
+      (grades || []).forEach((g: any) => {
+        const secId = g?.sectionId != null ? String(g.sectionId) : '';
+        const stuId = g?.studentId != null ? String(g.studentId) : '';
+        if (!secId || !stuId) return;
+        let set = map.get(secId);
+        if (!set) { set = new Set<string>(); map.set(secId, set); }
+        set.add(stuId);
+      });
+    } catch {}
+    return map;
+  }, [grades]);
 
   // Carga inicial
   useEffect(() => {
@@ -225,10 +247,16 @@ export default function GradesPage() {
         console.log(`❌ SQL not connected (${isSQLConnected}), skipping SQL grades load`);
       }
       
-      // En modo SQL, usar SOLO datos SQL para la vista.
+      // En modo SQL preferimos SQL, pero si no hay datos para el año seleccionado,
+      // hacemos fallback a LocalStorage para no dejar la vista en blanco.
       if (isSQLConnected) {
-        setGrades(sqlGrades);
-        console.log(`📋 Using SQL-only grades: ${sqlGrades.length}`);
+        if (Array.isArray(sqlGrades) && sqlGrades.length > 0) {
+          setGrades(sqlGrades);
+          console.log(`📋 Using SQL-only grades: ${sqlGrades.length}`);
+        } else {
+          setGrades(cleanedLocal);
+          console.log(`📋 SQL connected but empty for ${selectedYear}. Falling back to Local grades: ${cleanedLocal.length}`);
+        }
       } else {
         // Sin SQL: usar y depurar LocalStorage
         // Actualizar LocalStorage si hay cambios (limpieza de demos)
@@ -280,11 +308,12 @@ export default function GradesPage() {
     setUsers(loadJson<any[]>('smart-student-users', []));
     setStudentAssignments(loadJson<any[]>('smart-student-student-assignments', []));
 
-    // Cargar tareas pendientes de calificación
-    loadPendingTasks();
+  // Cargar tareas pendientes de calificación
+  loadPendingTasks();
     
-    // Sincronizar calificaciones de tareas con el sistema de calificaciones
-    syncTaskGrades();
+  // Sincronizar calificaciones de tareas con el sistema de calificaciones de forma diferida
+  // para no bloquear el primer pintado cuando hay mucha data.
+  setTimeout(() => { try { syncTaskGrades(); } catch {} }, 0);
 
     const onStorage = (e: StorageEvent) => {
       const { LocalStorageManager } = require('@/lib/education-utils');
@@ -394,17 +423,27 @@ export default function GradesPage() {
       } catch {}
       setRefreshTick(t => t + 1);
     };
+    const onSqlMigrationStarted = (e: any) => {
+      try { setSqlMigrating({ years: (e?.detail?.years || []) as number[] }); setSqlMigratedInfo(null); } catch { setSqlMigrating({ years: [] }); }
+    };
+    const onSqlMigrationCompleted = (e: any) => {
+      try { setSqlMigrating(null); setSqlMigratedInfo({ years: (e?.detail?.years || []) as number[], totalInserted: Number(e?.detail?.totalInserted) || 0 }); setRefreshTick(t => t + 1); } catch { setSqlMigrating(null); }
+    };
     
     window.addEventListener('evaluationCompleted', onEvaluationCompleted as any);
     window.addEventListener('taskNotificationsUpdated', onTaskNotificationsUpdated as any);
   window.addEventListener('sqlGradesUpdated', onSQLGradesUpdated as any);
   window.addEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
+  window.addEventListener('sqlMigrationStarted', onSqlMigrationStarted as any);
+  window.addEventListener('sqlMigrationCompleted', onSqlMigrationCompleted as any);
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('evaluationCompleted', onEvaluationCompleted as any);
       window.removeEventListener('taskNotificationsUpdated', onTaskNotificationsUpdated as any);
       window.removeEventListener('sqlGradesUpdated', onSQLGradesUpdated as any);
       window.removeEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
+      window.removeEventListener('sqlMigrationStarted', onSqlMigrationStarted as any);
+      window.removeEventListener('sqlMigrationCompleted', onSqlMigrationCompleted as any);
     };
   }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
 
@@ -425,7 +464,9 @@ export default function GradesPage() {
 
   // Generar calificaciones derivadas de evaluaciones existentes al cargar o cambiar de año
   useEffect(() => {
-    try { syncTaskGrades(); } catch {}
+    // Diferir también al cambiar de año para evitar jank si hay grandes volúmenes
+    const t = setTimeout(() => { try { syncTaskGrades(); } catch {} }, 0);
+    return () => clearTimeout(t);
   }, [selectedYear]);
 
   // Función para sincronizar calificaciones desde tareas/comentarios del profesor
@@ -438,6 +479,20 @@ export default function GradesPage() {
   const tasks = JSON.parse(localStorage.getItem('smart-student-tasks') || '[]');
       const comments = JSON.parse(localStorage.getItem('smart-student-task-comments') || '[]');
   const currentGrades: TestGrade[] = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+
+      // Si hay conexión SQL activa, evitamos generar calificaciones locales
+      // porque la fuente principal es SQL o el fallback ya se resolvió arriba.
+      if (isSQLConnected) {
+        console.log('⏭️ SQL conectado: omito syncTaskGrades local');
+        return;
+      }
+
+      // Evitar trabajo pesado si ya existen notas y la cola es grande
+      const heavy = (Array.isArray(tasks) ? tasks.length : 0) + (Array.isArray(comments) ? comments.length : 0) > 5000;
+      if (Array.isArray(currentGrades) && currentGrades.length > 0 && heavy) {
+        console.log(`⏭️ Omitiendo sync pesado: ${currentGrades.length} notas ya cargadas, tareas+comentarios=${(tasks?.length||0)+(comments?.length||0)}`);
+        return;
+      }
       const users = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
       const subjects = JSON.parse(localStorage.getItem('smart-student-subjects') || '[]');
       const studentAssignments = JSON.parse(localStorage.getItem('smart-student-student-assignments') || '[]');
@@ -2623,6 +2678,17 @@ export default function GradesPage() {
 
   return (
     <div className="container mx-auto px-4 py-6">
+      {/* Avisos de migración SQL */}
+      {sqlMigrating && (
+        <div className="mb-3 rounded-md border border-amber-300 bg-amber-50 text-amber-800 px-3 py-2 text-sm dark:bg-amber-900/20 dark:border-amber-700 dark:text-amber-200">
+          Migrando calificaciones a SQL en segundo plano para {sqlMigrating.years.join(', ') || 'año actual'}… Puedes seguir trabajando.
+        </div>
+      )}
+      {sqlMigratedInfo && (
+        <div className="mb-3 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 px-3 py-2 text-sm dark:bg-emerald-900/20 dark:border-emerald-700 dark:text-emerald-200">
+          Migración a SQL completada para {sqlMigratedInfo.years.join(', ') || 'año actual'}: {sqlMigratedInfo.totalInserted} calificaciones insertadas.
+        </div>
+      )}
       {/* Layout: una columna amplia (se eliminan tarjetas laterales para dar más espacio a la tabla) */}
       <div className="flex flex-col gap-6">
         {/* Columna única */}
@@ -2637,6 +2703,13 @@ export default function GradesPage() {
                 </CardTitle>
                 {/* Filtro global de Año (versión destacada) */}
                 <div className="flex items-center gap-2 pt-1 md:pt-0">
+                  {/* Origen de datos: SQL o LocalStorage (con fallback) */}
+                  <span
+                    className={`text-[10px] px-2 py-1 rounded-full border ${isSQLConnected && (Array.isArray(grades) && grades.length > 0) ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-200 dark:border-emerald-700' : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-200 dark:border-indigo-700'}`}
+                    title={isSQLConnected ? 'Mostrando datos desde SQL (o fallback si vacío)' : 'Mostrando datos desde LocalStorage'}
+                  >
+                    {isSQLConnected ? 'Origen: SQL' : 'Origen: Local'}
+                  </span>
                   <span className="hidden sm:inline-flex items-center gap-1 text-[10px] tracking-wide uppercase font-medium text-indigo-400 dark:text-indigo-300">
                     <Calendar className="h-3 w-3" /> {tr('year','Año')}
                   </span>
@@ -2787,7 +2860,16 @@ export default function GradesPage() {
                         .map(c => {
                           const sectionsOfCourse = sections.filter(s => s.courseId === c.id);
                           const sectionIds = new Set(sectionsOfCourse.map(s => String(s.id)));
-                          const studentCount = studentAssignments.filter(a => a.sectionId && sectionIds.has(String(a.sectionId))).length;
+                          let studentCount = studentAssignments.filter(a => a.sectionId && sectionIds.has(String(a.sectionId))).length;
+                          // Fallback: si no hay asignaciones, contar estudiantes únicos con nota en esas secciones
+                          if (!studentCount && gradedStudentIdsBySection.size) {
+                            const uniq = new Set<string>();
+                            sectionIds.forEach(sec => {
+                              const set = gradedStudentIdsBySection.get(String(sec));
+                              if (set) set.forEach(id => uniq.add(String(id)));
+                            });
+                            studentCount = uniq.size;
+                          }
                           return (
                             <button
                               key={c.id}
@@ -2839,7 +2921,10 @@ export default function GradesPage() {
                         });
                         return list;
                       })().map(s => {
-                        const studentCount = studentAssignments.filter(a => String(a.sectionId) === String(s.id)).length;
+                        let studentCount = studentAssignments.filter(a => String(a.sectionId) === String(s.id)).length;
+                        if (!studentCount && gradedStudentIdsBySection.size) {
+                          studentCount = gradedStudentIdsBySection.get(String(s.id))?.size || 0;
+                        }
                         const courseName = courseById.get(s.courseId)?.name;
                         const label = cascadeCourseId ? s.name : `${courseName ?? ''} ${s.name}`.trim();
                         return (
@@ -3053,8 +3138,18 @@ export default function GradesPage() {
                       )}
                       <tbody>
                         {(() => {
+                          // Construir items (grupo y fila) para permitir virtualización o render clásico
+                          type Item =
+                            | { kind: 'group'; key: string; courseSectionLabel: string; sectionId?: string | null }
+                            | { kind: 'row'; key: string; courseSectionLabel: string; student: any; subjectName: string; gradesList: TestGrade[]; rowAvg: number | null; sectionId?: string | null };
+                          const items: Item[] = [];
                           let prevGroup: string | null = null;
-                          const rows: React.ReactNode[] = [];
+                          const pushGroup = (label: string, sectionId?: string | null) => {
+                            items.push({ kind: 'group', key: `grp-${subjName || 'general'}-${label}`, courseSectionLabel: label, sectionId: sectionId ?? null });
+                          };
+                          const pushRow = (opts: { label: string; stu: any; subjectName: string; list: TestGrade[]; rowAvg: number | null; sectionId?: string | null }) => {
+                            items.push({ kind: 'row', key: `${String(opts.stu.id)}-${String(opts.sectionId)}-${subjName || 'general'}`, courseSectionLabel: opts.label, student: opts.stu, subjectName: opts.subjectName, gradesList: opts.list, rowAvg: opts.rowAvg, sectionId: opts.sectionId ?? null });
+                          };
                           studentsInView.forEach((stu) => {
                             const assign = studentAssignments.find(a => (String(a.studentId) === String(stu.id) || String(a.studentUsername) === String(stu.username)) && visibleSectionIds.has(String(a.sectionId)));
                             const section = sections.find(s => String(s.id) === String(assign?.sectionId));
@@ -3159,113 +3254,184 @@ export default function GradesPage() {
                             if (rowAvg !== null) runtimeRowAverages.push(rowAvg);
                             const subjectName = subjName || (subjectFilter !== 'all' ? subjectFilter : '');
                             const courseSectionLabel = `${course?.name || ''} ${section?.name || ''}`.trim() || '—';
-
+                            // Insertar ítems
                             if (courseSectionLabel !== prevGroup) {
-                              rows.push(
-                                <tr key={`grp-${subjName || 'general'}-${courseSectionLabel}`} className="border-t">
-                                  {/* Curso/Sección ocupa las tres primeras columnas */}
-                                  <td className="py-1 px-2 text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-200" colSpan={3}>
-                                    {courseSectionLabel}
-                                  </td>
-                                  {/* N1..N10 en la fila azul */}
-                                  {Array.from({ length: 10 }).map((_, i) => {
-                                    const role = String(user?.role || '').toLowerCase();
-                                    const sectionSelected = Boolean(((comboSectionId && comboSectionId !== 'all') || cascadeSectionId));
-                                    const courseSelected = Boolean(cascadeCourseId);
-                                    const bothSelected = Boolean(
-                                      // Vía cascada: requiere curso y sección seleccionados
-                                      (cascadeCourseId && cascadeSectionId) ||
-                                      // Vía combo: con seleccionar la sección es suficiente (curso implícito)
-                                      (comboSectionId && comboSectionId !== 'all')
-                                    );
-                                    const hasSectionContext = Boolean(section?.id);
-                                    // Admin y Profesor: ocultar burbujas hasta que haya selección de curso-sección.
-                                    // Estudiante: puede ver burbujas si la fila tiene contexto de sección.
-                                    const levelSelected = levelFilter !== 'all';
-                                    // Mostrar burbujas cuando hay nivel + sección (curso implícito) para admin/profesor.
-                                    const showBubbles = (role === 'admin' || role === 'teacher')
-                                      ? (levelSelected && hasSectionContext)
-                                      : hasSectionContext;
-                                    const pendingTask = showBubbles ? getPendingTaskForColumn(i, subjName || '', section?.id) : null;
-                                    const bubble = pendingTask?.taskType === 'evaluacion'
-                                      ? { bg: 'bg-purple-600', text: 'text-white', title: 'Evaluación', icon: '📊' }
-                                      : pendingTask?.taskType === 'prueba'
-                                        ? { bg: 'bg-indigo-600', text: 'text-white', title: 'Prueba', icon: '🧪' }
-                                        : { bg: 'bg-orange-600', text: 'text-white', title: 'Tarea', icon: '📝' };
-                                    return (
-                                      <td key={`grp-n-${i}`} className="py-1 px-1 text-center text-xs bg-indigo-50 dark:bg-indigo-900/30">
-                                        <div className="relative inline-block group">
-                                          {pendingTask ? (
-                                            <span
-                                              className={`inline-flex items-center justify-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${bubble.bg} ${bubble.text}`}
-                                              aria-label={`${bubble.title}; título: ${pendingTask.title || pendingTask.topic || 'Sin título'}; fecha de creación: ${formatDate(pendingTask.createdAt)}`}
-                                            >
-                                              {`N${i + 1}`}
-                                            </span>
-                                          ) : (
-                                            <span className={'text-indigo-700 dark:text-indigo-200'}>{`N${i + 1}`}</span>
-                                          )}
-                                          {pendingTask && (
-                                            <div className="absolute left-1/2 top-full transform -translate-x-1/2 mt-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-[9999] pointer-events-none">
-                                              <div className="bg-white dark:bg-gray-900 text-gray-900 dark:text-white text-[11px] rounded-md px-3 py-2 shadow-xl border border-gray-200 dark:border-gray-600 min-w-[220px] max-w-[260px]">
-                                                <div className="text-gray-700 dark:text-gray-200 space-y-0.5">
-                                                  {(() => {
-                                                    const anyTask = pendingTask as any;
-                                                    const titleValue = String(pendingTask.title || anyTask.topic || '').trim() || '—';
-                                                    const desc = (pendingTask.taskType === 'evaluacion')
-                                                      ? (anyTask.topic || pendingTask.title || '')
-                                                      : (String(anyTask.description || '').trim() || anyTask.topic || pendingTask.title || '');
-                                                    return (
-                                                      <>
-                                                        <div className="flex items-center gap-2"><span>🧩</span><span className="truncate max-w-[200px]">Título: {titleValue}</span></div>
-                                                        <div className="flex items-center gap-2"><span>📝</span><span className="truncate max-w-[200px]">Descripción: {String(desc).trim() || '—'}</span></div>
-                                                        <div className="flex items-center gap-2"><span>📅</span><span>Fecha de creación: {formatDate(pendingTask.createdAt)}</span></div>
-                                                      </>
-                                                    );
-                                                  })()}
+                              pushGroup(courseSectionLabel, section?.id);
+                              prevGroup = courseSectionLabel;
+                            }
+                            pushRow({ label: courseSectionLabel, stu, subjectName, list: listDefined, rowAvg, sectionId: section?.id });
+                          });
+                          const SHOULD_VIRTUALIZE = Array.isArray(studentsInView) && studentsInView.length > 150 && !!FixedSizeList;
+                          if (!SHOULD_VIRTUALIZE) {
+                            // Render clásico con TRs
+                            return items.map((it) => {
+                              if (it.kind === 'group') {
+                                const sectionId = it.sectionId ? String(it.sectionId) : undefined;
+                                return (
+                                  <tr key={it.key} className="border-t">
+                                    <td className="py-1 px-2 text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-200" colSpan={3}>
+                                      {it.courseSectionLabel}
+                                    </td>
+                                    {Array.from({ length: 10 }).map((_, i) => {
+                                      const role = String(user?.role || '').toLowerCase();
+                                      const hasSectionContext = Boolean(sectionId);
+                                      const levelSelected = levelFilter !== 'all';
+                                      const showBubbles = (role === 'admin' || role === 'teacher') ? (levelSelected && hasSectionContext) : hasSectionContext;
+                                      const pendingTask = showBubbles ? getPendingTaskForColumn(i, subjName || '', sectionId) : null;
+                                      const bubble = pendingTask?.taskType === 'evaluacion'
+                                        ? { bg: 'bg-purple-600', text: 'text-white', title: 'Evaluación', icon: '📊' }
+                                        : pendingTask?.taskType === 'prueba'
+                                          ? { bg: 'bg-indigo-600', text: 'text-white', title: 'Prueba', icon: '🧪' }
+                                          : { bg: 'bg-orange-600', text: 'text-white', title: 'Tarea', icon: '📝' };
+                                      return (
+                                        <td key={`grp-n-${i}`} className="py-1 px-1 text-center text-xs bg-indigo-50 dark:bg-indigo-900/30">
+                                          <div className="relative inline-block group">
+                                            {pendingTask ? (
+                                              <span className={`inline-flex items-center justify-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${bubble.bg} ${bubble.text}`} aria-label={`${bubble.title}; título: ${pendingTask.title || pendingTask.topic || 'Sin título'}; fecha de creación: ${formatDate(pendingTask.createdAt)}`}>
+                                                {`N${i + 1}`}
+                                              </span>
+                                            ) : (
+                                              <span className={'text-indigo-700 dark:text-indigo-200'}>{`N${i + 1}`}</span>
+                                            )}
+                                            {pendingTask && (
+                                              <div className="absolute left-1/2 top-full transform -translate-x-1/2 mt-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-[9999] pointer-events-none">
+                                                <div className="bg-white dark:bg-gray-900 text-gray-900 dark:text-white text-[11px] rounded-md px-3 py-2 shadow-xl border border-gray-200 dark:border-gray-600 min-w-[220px] max-w-[260px]">
+                                                  <div className="text-gray-700 dark:text-gray-200 space-y-0.5">
+                                                    {(() => {
+                                                      const anyTask = pendingTask as any;
+                                                      const titleValue = String(pendingTask.title || anyTask.topic || '').trim() || '—';
+                                                      const desc = (pendingTask.taskType === 'evaluacion') ? (anyTask.topic || pendingTask.title || '') : (String(anyTask.description || '').trim() || anyTask.topic || pendingTask.title || '');
+                                                      return (
+                                                        <>
+                                                          <div className="flex items-center gap-2"><span>🧩</span><span className="truncate max-w-[200px]">Título: {titleValue}</span></div>
+                                                          <div className="flex items-center gap-2"><span>📝</span><span className="truncate max-w-[200px]">Descripción: {String(desc).trim() || '—'}</span></div>
+                                                          <div className="flex items-center gap-2"><span>📅</span><span>Fecha de creación: {formatDate(pendingTask.createdAt)}</span></div>
+                                                        </>
+                                                      );
+                                                    })()}
+                                                  </div>
+                                                </div>
+                                                <div className="absolute bottom-full left-1/2 transform -translate-x-1/2">
+                                                  <div className="w-0 h-0 border-l-[6px] border-r-[6px] border-b-[6px] border-transparent border-b-white dark:border-b-gray-900"></div>
                                                 </div>
                                               </div>
-                                              <div className="absolute bottom-full left-1/2 transform -translate-x-1/2">
-                                                <div className="w-0 h-0 border-l-[6px] border-r-[6px] border-b-[6px] border-transparent border-b-white dark:border-b-gray-900"></div>
-                                              </div>
-                                            </div>
-                                          )}
-                                        </div>
+                                            )}
+                                          </div>
+                                        </td>
+                                      );
+                                    })}
+                                    <td className="py-1 px-1 bg-indigo-50 dark:bg-indigo-900/30"></td>
+                                  </tr>
+                                );
+                              }
+                              // row
+                              const r = it;
+                              return (
+                                <tr key={r.key} className="border-b">
+                                  <td className="py-2 px-2 text-sm" title={r.courseSectionLabel}></td>
+                                  <td className="py-2 px-2 whitespace-nowrap text-sm">{r.student.displayName || r.student.name || r.student.username || '—'}</td>
+                                  <td className="py-2 px-2 whitespace-normal break-words leading-tight text-sm" title={r.subjectName || '—'}>{r.subjectName || '—'}</td>
+                                  {Array.from({ length: 10 }).map((_, idx) => {
+                                    const g = r.gradesList[idx];
+                                    return (
+                                      <td key={idx} className="py-1 px-1 text-center">
+                                        {g ? <span className={scoreBadgeClass(g.score)}>{g.score}</span> : <span className="text-muted-foreground text-xs">—</span>}
                                       </td>
                                     );
                                   })}
-                                  {/* Celda de cierre para la columna Promedio */}
-                                  <td className="py-1 px-1 bg-indigo-50 dark:bg-indigo-900/30"></td>
+                                  <td className="py-2 px-2 text-center font-semibold whitespace-nowrap">
+                                    {r.rowAvg === null ? '—' : <span className={scoreBadgeClass(r.rowAvg)}>{r.rowAvg}</span>}
+                                  </td>
                                 </tr>
                               );
-                              prevGroup = courseSectionLabel;
-                            }
-
-                            rows.push(
-                              <tr key={`${String(stu.id)}-${String(assign?.sectionId)}-${subjName || 'general'}`} className="border-b">
-                                <td className="py-2 px-2 text-sm" title={courseSectionLabel}></td>
-                                <td className="py-2 px-2 whitespace-nowrap text-sm">{stu.displayName || stu.name || stu.username || '—'}</td>
-                                {/* Asignatura con mejor ajuste de espacio */}
-                                <td className="py-2 px-2 whitespace-normal break-words leading-tight text-sm" title={subjectName || '—'}>{subjectName || '—'}</td>
-                                {Array.from({ length: 10 }).map((_, idx) => {
-                                  const g = list[idx];
-                                  return (
-                                    <td key={idx} className="py-1 px-1 text-center">
-                                      {g ? <span className={scoreBadgeClass(g.score)}>{g.score}</span> : <span className="text-muted-foreground text-xs">—</span>}
-                                    </td>
-                                  );
-                                })}
-                                <td className="py-2 px-2 text-center font-semibold whitespace-nowrap">
-                                  {rowAvg === null ? '—' : <span className={scoreBadgeClass(rowAvg)}>{rowAvg}</span>}
-                                </td>
-                              </tr>
-                            );
-                          });
-                          return rows;
+                            });
+                          }
+                          // Virtualizado: una sola fila con un contenedor y lista fija
+                          const rowHeight = 44; // px
+                          const height = Math.min(560, Math.max(200, items.length * rowHeight));
+                          const gridTemplate = `18% 14% 20% ${Array.from({ length: 10 }).map(() => '3.8%').join(' ')} 10%`;
+                          return (
+                            <tr>
+                              <td colSpan={14} className="p-0">
+                                <div style={{ height, overflow: 'auto' }}>
+                                  {FixedSizeList && (
+                                    <FixedSizeList
+                                      height={height}
+                                      itemCount={items.length}
+                                      itemSize={rowHeight}
+                                      width={'100%'}
+                                      className="virtual-rows"
+                                    >
+                                      {({ index, style }: any) => {
+                                        const it = items[index];
+                                        if (it.kind === 'group') {
+                                          const sectionId = it.sectionId ? String(it.sectionId) : undefined;
+                                          return (
+                                            <div style={style} className="border-t" role="row">
+                                              <div className="py-1 px-2 text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-200" style={{ display: 'grid', gridTemplateColumns: gridTemplate, alignItems: 'center' }}>
+                                                <div style={{ gridColumn: '1 / span 3' }}>{it.courseSectionLabel}</div>
+                                                {Array.from({ length: 10 }).map((_, i) => {
+                                                  const role = String(user?.role || '').toLowerCase();
+                                                  const hasSectionContext = Boolean(sectionId);
+                                                  const levelSelected = levelFilter !== 'all';
+                                                  const showBubbles = (role === 'admin' || role === 'teacher') ? (levelSelected && hasSectionContext) : hasSectionContext;
+                                                  const pendingTask = showBubbles ? getPendingTaskForColumn(i, subjName || '', sectionId) : null;
+                                                  const bubble = pendingTask?.taskType === 'evaluacion'
+                                                    ? { bg: 'bg-purple-600', text: 'text-white', title: 'Evaluación' }
+                                                    : pendingTask?.taskType === 'prueba'
+                                                      ? { bg: 'bg-indigo-600', text: 'text-white', title: 'Prueba' }
+                                                      : { bg: 'bg-orange-600', text: 'text-white', title: 'Tarea' };
+                                                  return (
+                                                    <div key={`grp-n-v-${i}`} className="text-center">
+                                                      {pendingTask ? (
+                                                        <span className={`inline-flex items-center justify-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${bubble.bg} ${bubble.text}`}>
+                                                          {`N${i + 1}`}
+                                                        </span>
+                                                      ) : (
+                                                        <span className={'text-indigo-700 dark:text-indigo-200'}>{`N${i + 1}`}</span>
+                                                      )}
+                                                    </div>
+                                                  );
+                                                })}
+                                                <div></div>
+                                              </div>
+                                            </div>
+                                          );
+                                        }
+                                        const r = it;
+                                        return (
+                                          <div style={style} className="border-b" role="row">
+                                            <div className="py-2 px-2 text-sm" style={{ display: 'grid', gridTemplateColumns: gridTemplate, alignItems: 'center' }}>
+                                              <div title={r.courseSectionLabel}></div>
+                                              <div className="whitespace-nowrap">{r.student.displayName || r.student.name || r.student.username || '—'}</div>
+                                              <div className="whitespace-normal break-words leading-tight" title={r.subjectName || '—'}>{r.subjectName || '—'}</div>
+                                              {Array.from({ length: 10 }).map((_, idx) => {
+                                                const g = r.gradesList[idx];
+                                                return (
+                                                  <div key={`cell-${idx}`} className="text-center">
+                                                    {g ? <span className={scoreBadgeClass(g.score)}>{g.score}</span> : <span className="text-muted-foreground text-xs">—</span>}
+                                                  </div>
+                                                );
+                                              })}
+                                              <div className="text-center font-semibold whitespace-nowrap">
+                                                {r.rowAvg === null ? '—' : <span className={scoreBadgeClass(r.rowAvg)}>{r.rowAvg}</span>}
+                                              </div>
+                                            </div>
+                                          </div>
+                                        );
+                                      }}
+                                    </FixedSizeList>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
                         })()}
                         {/* Fila de Promedio General por tabla eliminada: se muestra un resumen único al final */}
                       </tbody>
                     </table>
+                    {/* Si hay demasiados estudiantes visibles y la librería está disponible, aplicamos virtualización a todo el tbody en futuros refactors.
+                        Por ahora dejamos el wiring preparado para consolidarlo en un patch específico (para no romper estilos del grupo). */}
                   </div>
                     </CardContent>
                   </Card>

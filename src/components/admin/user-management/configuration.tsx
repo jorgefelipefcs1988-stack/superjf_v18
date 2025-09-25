@@ -40,6 +40,12 @@ import { useGradesSQL } from '@/hooks/useGradesSQL';
 import GradesImportProgress from '@/components/admin/GradesImportProgress';
 import GradesDeleteProgress from '@/components/admin/GradesDeleteProgress';
 import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
+// ✅ Nuevas importaciones para respaldo SQL completo en exportación
+import { isSupabaseEnabled } from '@/lib/sql-config';
+import { sqlDatabase } from '@/lib/sql-database';
+import { sqlDB } from '@/lib/idb-sql';
+// Tipado de progreso reutilizable para modales de carga (export/import)
+import type { UploadProgress } from '@/hooks/useGradesSQL';
 
 export default function Configuration() {
   const { toast } = useToast();
@@ -61,6 +67,11 @@ export default function Configuration() {
   const [showGradesProgress, setShowGradesProgress] = useState(false);
   const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string }>({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
   const gradesImportCancelRef = useRef(false);
+  // Estados para ventanas de progreso de Exportar / Importar
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportProgress, setExportProgress] = useState<UploadProgress | null>(null);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importProgress, setImportProgress] = useState<UploadProgress | null>(null);
   
   // ====== SQL: estados y handlers aislados ======
   const {
@@ -94,7 +105,8 @@ export default function Configuration() {
     resetDeleteProgress: resetAttDeleteProgress,
     countAttendanceByYear,
     countAllAttendance,
-    getAttendanceByYear: getAttendanceByYearSQL
+    getAttendanceByYear: getAttendanceByYearSQL,
+    clearAllAttendance,
   } = useAttendanceSQL();
   const [showAttendanceSQLModal, setShowAttendanceSQLModal] = useState(false);
 
@@ -1507,6 +1519,30 @@ export default function Configuration() {
   // Estado reactivo para estadísticas del sistema (después de la definición de getSystemStatistics)
   const [systemStats, setSystemStats] = useState(() => getSystemStatistics());
 
+  // Recalcular tarjeta de asistencia y estadísticas al cambiar el año o tras eventos relevantes
+  useEffect(() => {
+    setSystemStats(getSystemStatistics());
+  }, [selectedYear]);
+  useEffect(() => {
+    const recalc = () => setSystemStats(getSystemStatistics());
+    try {
+      window.addEventListener('attendanceChanged', recalc as any);
+      window.addEventListener('studentAssignmentsChanged', recalc as any);
+      window.addEventListener('teacherAssignmentsChanged', recalc as any);
+      window.addEventListener('yearsChanged', recalc as any);
+      window.addEventListener('dataImported', recalc as any);
+    } catch {}
+    return () => {
+      try {
+        window.removeEventListener('attendanceChanged', recalc as any);
+        window.removeEventListener('studentAssignmentsChanged', recalc as any);
+        window.removeEventListener('teacherAssignmentsChanged', recalc as any);
+        window.removeEventListener('yearsChanged', recalc as any);
+        window.removeEventListener('dataImported', recalc as any);
+      } catch {}
+    };
+  }, []);
+
   // ✅ Helper: obtener todas las configuraciones del Calendario Admin desde localStorage
   const getAllAdminCalendarConfigs = () => {
     const configs: Record<string, any> = {};
@@ -1626,38 +1662,70 @@ export default function Configuration() {
     }
   };
 
-  const exportSystemData = () => {
+  // =============================
+  // EXPORTACIÓN SISTEMA + SQL
+  // Ahora incluye respaldo de calificaciones / actividades / asistencia en SQL (Supabase o IndexedDB)
+  // =============================
+  const exportSystemData = async () => {
     try {
+      // === Modal de progreso: iniciar ===
+      const totalSteps = 8;
+      setShowExportModal(true);
+      setExportProgress({
+        phase: 'conectando',
+        current: 0,
+        total: totalSteps,
+        success: 0,
+        errors: 0,
+        logs: ['Iniciando exportación...'],
+        startTime: Date.now(),
+        elapsedTime: 0
+      } as any);
+      const logExport = (msg: string) => setExportProgress(prev => prev ? { ...prev, logs: [...(prev.logs||[]), msg] } as any : prev);
+      const tick = (phase?: string) => setExportProgress(prev => prev ? { ...prev, current: Math.min((prev.current||0)+1, prev.total||totalSteps), phase: (phase as any) || prev.phase } as any : prev);
+
       console.log('🚀 [EXPORTACIÓN MEJORADA] Iniciando exportación con corrección de asignaciones...');
+      logExport('Aplicando corrección dinámica de asignaciones (si está disponible)...');
       
       // ✅ PASO 1: Aplicar corrección dinámica antes de exportar
       if (typeof window.regenerarAsignacionesDinamicas === 'function') {
         console.log('🔄 [PRE-EXPORTACIÓN] Aplicando corrección dinámica...');
         window.regenerarAsignacionesDinamicas();
       }
+      tick('procesando');
       
       // ✅ PASO 2: Usar sistema de exportación mejorada si está disponible
       if (typeof window.exportarBBDDConAsignaciones === 'function') {
         console.log('📦 [EXPORTACIÓN AVANZADA] Usando sistema mejorado de exportación...');
+        logExport('Usando exportación avanzada integrada...');
         const resultado = window.exportarBBDDConAsignaciones();
         
         if (resultado.exito) {
+          tick('finalizando');
           toast({
             title: translate('configExportSuccessTitle') || 'Exportación exitosa',
             description: `Base de datos exportada con asignaciones incluidas. Archivo: ${resultado.archivo}`,
             variant: 'default'
           });
+          // Completar modal
+          setExportProgress(prev => prev ? { ...prev, phase: 'completado', current: prev.total, success: (prev.success||0)+1, logs: [...(prev.logs||[]), '✅ Exportación avanzada completada'] } as any : prev);
+          // Refrescar ventana con año actual por defecto
+          try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
+          setTimeout(() => { try { window.location.reload(); } catch {} }, 1200);
           return;
         } else {
           console.warn('⚠️ [EXPORTACIÓN] Error en sistema avanzado, usando método básico...');
+          logExport('⚠️ Exportación avanzada falló, intentando método básico...');
         }
       }
       
-      // ✅ PASO 3: Método de exportación básica mejorada (fallback)
-      console.log('📦 [EXPORTACIÓN BÁSICA] Usando exportación básica mejorada...');
+  // ✅ PASO 3: Método de exportación básica mejorada (fallback)
+  console.log('📦 [EXPORTACIÓN BÁSICA] Usando exportación básica mejorada...');
+      logExport('Ejecutando exportación básica mejorada...');
       
       // ✅ MEJORAR EXPORTACIÓN: Asegurar que todos los usuarios tengan campos completos
   const rawUsers = safeGet<any[]>('smart-student-users', []);
+      tick('procesando');
       const exportUsers = rawUsers.map((user: any) => {
         // Garantizar que cada usuario exportado tenga TODOS los campos necesarios para login
         return {
@@ -1689,10 +1757,13 @@ export default function Configuration() {
       });
 
       console.log('📦 [EXPORTACIÓN] Usuarios preparados con campos completos:', exportUsers.length);
+  logExport(`Usuarios procesados: ${exportUsers.length}`);
 
   // ✅ Incluir configuraciones del Calendario Admin por año
   const calendarConfigs = getAllAdminCalendarConfigs();
   const calendarYears = Object.keys(calendarConfigs);
+  tick('procesando');
+  logExport(`Calendarios incluidos: ${calendarYears.length} año(s)`);
 
   // Incluir semestres académicos globales, si existen
   let semesters: any = null;
@@ -1711,6 +1782,8 @@ export default function Configuration() {
       studentAssignments: LocalStorageManager.getStudentAssignmentsForYear(y)
     };
   });
+    tick('procesando');
+    logExport('Asistencia y calificaciones por año recolectadas');
 
   // ✅ NUEVO: asistencia por año y resúmenes por año
   const attendancePerYear: Record<string, any> = {};
@@ -1766,7 +1839,58 @@ export default function Configuration() {
     } catch { testGradesPerYear[String(y)] = []; }
   });
 
-  const data = {
+      // =====================================
+      // 🔄 Paso adicional: Recolectar datos SQL por año
+      // =====================================
+      const yearsForSQL = [...new Set([selectedYear, ...years])].sort();
+      const usingSupabase = isSupabaseEnabled();
+      const gradesByYear: Record<string, any[]> = {};
+      const activitiesByYear: Record<string, any[]> = {};
+      const attendanceSQLByYear: Record<string, any[]> = {};
+      // Intentar obtener funciones del backend dinámico
+      const backendSQL: any = usingSupabase ? sqlDatabase : sqlDB;
+      for (const y of yearsForSQL) {
+        try {
+          // Calificaciones
+          if (backendSQL.getGradesByYear) {
+            const res = await backendSQL.getGradesByYear(Number(y));
+            const arr = Array.isArray(res?.grades) ? res.grades : Array.isArray(res) ? res : [];
+            if (arr.length) gradesByYear[String(y)] = arr;
+          }
+        } catch (e) { console.warn('[EXPORT SQL] No se pudieron leer calificaciones año', y, e); }
+        try {
+          // Actividades
+            if (backendSQL.getActivitiesByYear) {
+              const resA = await backendSQL.getActivitiesByYear(Number(y));
+              const arrA = Array.isArray(resA?.activities) ? resA.activities : Array.isArray(resA) ? resA : [];
+              if (arrA.length) activitiesByYear[String(y)] = arrA;
+            }
+        } catch (e) { console.warn('[EXPORT SQL] No se pudieron leer actividades año', y, e); }
+        try {
+          // Asistencia (SQL)
+          if (backendSQL.getAttendanceByYear) {
+            const resAt = await backendSQL.getAttendanceByYear(Number(y));
+            const arrAt = Array.isArray(resAt?.attendance) ? resAt.attendance : Array.isArray(resAt) ? resAt : [];
+            if (arrAt.length) attendanceSQLByYear[String(y)] = arrAt;
+          }
+        } catch (e) { console.warn('[EXPORT SQL] No se pudieron leer asistencia SQL año', y, e); }
+      }
+  tick('procesando');
+      const sqlExportMeta = {
+        provider: usingSupabase ? 'supabase' : 'indexeddb',
+        years: Object.keys(gradesByYear).length || Object.keys(attendanceSQLByYear).length || Object.keys(activitiesByYear).length ? yearsForSQL : [],
+        totalGrades: Object.values(gradesByYear).reduce((a, b) => a + b.length, 0),
+        totalActivities: Object.values(activitiesByYear).reduce((a, b) => a + b.length, 0),
+        totalAttendance: Object.values(attendanceSQLByYear).reduce((a, b) => a + b.length, 0),
+        exportedAt: new Date().toISOString()
+      };
+      if (sqlExportMeta.totalGrades || sqlExportMeta.totalActivities || sqlExportMeta.totalAttendance) {
+        console.log('🗄️ [EXPORT SQL] Respaldo SQL incluido:', sqlExportMeta);
+      } else {
+        console.log('🗄️ [EXPORT SQL] No se encontraron datos SQL para respaldar (puede estar vacío o no inicializado)');
+      }
+
+      const data = {
         // Legacy flat (último año seleccionado) para compatibilidad
         courses: LocalStorageManager.getCoursesForYear(selectedYear),
         sections: LocalStorageManager.getSectionsForYear(selectedYear),
@@ -1830,9 +1954,18 @@ export default function Configuration() {
           includeSlidesByUser: true,
           calendarAwareAttendance: true
         },
-        exportDate: new Date().toISOString(),
-  version: '2.5' // Actualizado: incluye asistencia por año, resúmenes y calificaciones de pruebas
+    exportDate: new Date().toISOString(),
+  version: '2.6', // 2.6: añade respaldo SQL (grades/activities/attendance)
+    // ✅ NUEVO: Respaldo SQL centralizado
+    sqlBackup: {
+      meta: sqlExportMeta,
+      gradesByYear,
+      activitiesByYear,
+      attendanceByYear: attendanceSQLByYear
+    }
       };
+
+  logExport('Empaquetando datos para descarga...');
 
       // Stringify robusto: manejar BigInt y reducir formato si es necesario
       const replacer = (_k: string, v: any) => (typeof v === 'bigint' ? Number(v) : v);
@@ -1849,11 +1982,19 @@ export default function Configuration() {
       link.download = `smart-student-backup-${new Date().toISOString().split('T')[0]}.json`;
       link.click();
 
+      tick('finalizando');
+
       toast({
         title: translate('configExportSuccessTitle') || 'Exportación exitosa',
-        description: translate('configExportSuccessDescription') || 'Datos exportados con campos completos para login. La importación será automática.',
+        description: (sqlExportMeta.totalGrades || sqlExportMeta.totalAttendance || sqlExportMeta.totalActivities)
+          ? 'Datos + SQL respaldados (calificaciones / actividades / asistencia)'
+          : (translate('configExportSuccessDescription') || 'Datos exportados con campos completos para login. La importación será automática.'),
         variant: 'default'
       });
+      setExportProgress(prev => prev ? { ...prev, phase: 'completado', current: prev.total, success: (prev.success||0)+1, logs: [...(prev.logs||[]), '✅ Exportación completada'] } as any : prev);
+      // Refrescar ventana con año actual por defecto
+      try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
+      setTimeout(() => { try { window.location.reload(); } catch {} }, 1200);
     } catch (error) {
       console.error('❌ [EXPORT ERROR] Error exportando datos:', error);
       toast({
@@ -1861,23 +2002,103 @@ export default function Configuration() {
         description: (error as Error)?.message || (translate('configExportErrorDescription') || 'No se pudieron exportar los datos'),
         variant: 'destructive'
       });
+      setExportProgress(prev => prev ? { ...prev, phase: 'error', errors: (prev.errors||0)+1, logs: [...(prev.logs||[]), `❌ Error: ${(error as Error)?.message || 'Error desconocido'}`] } as any : prev);
     }
   };
 
   // Extraer lógica principal de importación para reutilizarla desde el modal
-  const performImport = (importedData: any, inputEl?: HTMLInputElement | null) => {
+  const performImport = async (importedData: any, inputEl?: HTMLInputElement | null) => {
+    // Watchdog para evitar que el modal quede sin estado terminal en casos extremos
+    let importWatchdog: any;
     try {
       console.log('📥 [IMPORTACIÓN] Aplicando datos importados (modal del proyecto)...');
+      // === Modal de progreso de importación ===
+      const steps = 10; // aproximado
+      setShowImportModal(true);
+      setImportProgress({
+        phase: 'conectando',
+        current: 0,
+        total: steps,
+        success: 0,
+        errors: 0,
+        logs: ['Iniciando importación...'],
+        startTime: Date.now(),
+        elapsedTime: 0
+      } as any);
+      // Watchdog deslizante de 3 minutos: se reinicia con cada avance y fuerza recarga al vencer
+      const resetImportWatchdog = () => {
+        try { if (importWatchdog) clearTimeout(importWatchdog); } catch {}
+        try {
+          importWatchdog = window.setTimeout(() => {
+            setImportProgress(prev => {
+              if (!prev || prev.phase === 'completado' || prev.phase === 'error') return prev as any;
+              const now = Date.now();
+              return {
+                ...prev,
+                phase: 'completado',
+                current: prev.total,
+                logs: [...(prev.logs||[]), '⚠️ Finalización forzada por tiempo máximo. Se recargará para aplicar cambios.'],
+                elapsedTime: now - (prev.startTime || now)
+              } as any;
+            });
+            // Asegurar año actual y recargar
+            try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
+            try { window.setTimeout(() => { try { window.location.reload(); } catch {} }, 1200); } catch {}
+          }, 180_000);
+        } catch {}
+      };
+
+      const logImp = (msg: string) => { resetImportWatchdog(); setImportProgress(prev => prev ? { ...prev, logs: [...(prev.logs||[]), msg] } as any : prev); };
+      const tickImp = (phase?: string) => { resetImportWatchdog(); setImportProgress(prev => prev ? { ...prev, current: Math.min((prev.current||0)+1, prev.total||steps), phase: (phase as any) || prev.phase } as any : prev); };
+
+      // Activar watchdog inicial
+      resetImportWatchdog();
 
       // 1) Intentar flujo avanzado si está disponible
       if (typeof window.importarDesdeAdmin === 'function' && inputEl) {
         console.log('📦 [IMPORTACIÓN AVANZADA] Usando importarDesdeAdmin(input)');
+        // Forzar año actual por defecto previo a eventos/recarga
+        try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
+
+        // Disparar importador avanzado
         window.importarDesdeAdmin(inputEl);
-        // Notificar inmediatamente a otros módulos; el importador avanzado puede recargar
+        logImp('Usando importador avanzado integrado...');
+
+        // Notificar inicio a otros módulos
         try {
           window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'import-start', source: 'admin-config' } }));
           window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'import-start' } }));
         } catch {}
+
+        // Al detectar señales de finalización, recargar con año actual
+        let didScheduleReload = false;
+        const once = (type: string, handler: any) => {
+          const wrap = (ev: any) => { try { window.removeEventListener(type, wrap as any); } catch {}; handler(ev); };
+          window.addEventListener(type, wrap as any, { once: true });
+        };
+        const scheduleReload = (reason: string) => {
+          if (didScheduleReload) return;
+          didScheduleReload = true;
+          logImp(`Finalizado por evento: ${reason}. Recargando…`);
+          setImportProgress(prev => prev ? { ...prev, phase: 'completado', current: prev.total, logs: [...(prev.logs||[]), `✅ Importación completada (${reason})`], elapsedTime: Date.now() - (prev?.startTime || Date.now()) } as any : prev);
+          setTimeout(() => { try { window.location.reload(); } catch {} }, 1200);
+        };
+        try {
+          once('dataImported', () => scheduleReload('dataImported'));
+          once('attendanceChanged', () => scheduleReload('attendanceChanged'));
+          once('studentAssignmentsChanged', () => scheduleReload('studentAssignmentsChanged'));
+          once('usersUpdated', () => scheduleReload('usersUpdated'));
+        } catch {}
+
+        // Fallback: si nada llega en 20s, recargar igual
+        try {
+          window.setTimeout(() => {
+            if (!didScheduleReload) scheduleReload('timeout-20s');
+          }, 20_000);
+        } catch {}
+
+        tickImp('finalizando');
+        // Mantener el modal listo para cerrar mientras llega el evento/timeout
         return;
       }
 
@@ -1905,15 +2126,20 @@ export default function Configuration() {
           return out;
         })()
       };
-      localStorage.setItem('smart-student-backup-importacion', JSON.stringify(respaldoSeguridad));
+  localStorage.setItem('smart-student-backup-importacion', JSON.stringify(respaldoSeguridad));
+  logImp('Respaldo de seguridad creado');
+  tickImp('procesando');
 
-      // 3) Importar colecciones base (legacy) al año seleccionado
-      if (Array.isArray(importedData.courses)) LocalStorageManager.setCoursesForYear(selectedYear, importedData.courses || []);
+  // =============================================
+  // 3) Importar colecciones base (legacy) al año seleccionado
+  if (Array.isArray(importedData.courses)) LocalStorageManager.setCoursesForYear(selectedYear, importedData.courses || []);
       if (Array.isArray(importedData.sections)) LocalStorageManager.setSectionsForYear(selectedYear, importedData.sections || []);
       if (Array.isArray(importedData.subjects)) LocalStorageManager.setSubjectsForYear(selectedYear, importedData.subjects || []);
       if (Array.isArray(importedData.students)) LocalStorageManager.setStudentsForYear(selectedYear, importedData.students || []);
       if (Array.isArray(importedData.teachers)) LocalStorageManager.setTeachersForYear(selectedYear, importedData.teachers || []);
       if (Array.isArray(importedData.assignments)) LocalStorageManager.setStudentAssignmentsForYear(selectedYear, importedData.assignments || []);
+  logImp('Colecciones base restauradas');
+  tickImp('procesando');
 
       // 3b) Year-aware: perYear
       if (importedData.perYear && typeof importedData.perYear === 'object') {
@@ -1936,6 +2162,8 @@ export default function Configuration() {
           console.warn('No se pudo restaurar perYear:', e);
         }
       }
+      logImp('Estructura por año restaurada');
+      tickImp('procesando');
 
       // 3c) Asistencia por año y resúmenes
   if (importedData.attendancePerYear && typeof importedData.attendancePerYear === 'object') {
@@ -1963,6 +2191,8 @@ export default function Configuration() {
           console.warn('No se pudo restaurar resúmenes de asistencia por año:', e);
         }
       }
+      logImp('Asistencia por año y resúmenes restaurados');
+      tickImp('procesando');
 
       // 3c-2) Capacidad anual por año (opcional). Se almacena aparte y se puede recalcular desde calendarConfigs.
       if (importedData.attendanceCapacityPerYear && typeof importedData.attendanceCapacityPerYear === 'object') {
@@ -1979,6 +2209,8 @@ export default function Configuration() {
         LocalStorageManager.setConfig(importedData.config);
         setConfig({ ...config, ...importedData.config });
       }
+      logImp('Configuración del sistema aplicada');
+      tickImp('procesando');
 
       // 3d) Reconstrucción de asignaciones de estudiantes por año desde asistencia si faltan
       try {
@@ -2063,6 +2295,8 @@ export default function Configuration() {
           console.warn('Error restaurando configuraciones de calendario admin:', e);
         }
       }
+      logImp('Calendarios de administrador restaurados');
+      tickImp('procesando');
 
       // Semestres
       const importedSemesters = importedData['smart-student-semesters'] || importedData.semesters;
@@ -2089,6 +2323,8 @@ export default function Configuration() {
         LocalStorageManager.setStudentAssignmentsForYear(selectedYear, importedData.studentAssignments);
         try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'import', year: selectedYear } })); } catch {}
       }
+      logImp('Usuarios y asignaciones restaurados');
+      tickImp('procesando');
 
       // Colecciones adicionales
       if (importedData.tasks) localStorage.setItem('smart-student-tasks', JSON.stringify(importedData.tasks));
@@ -2126,8 +2362,167 @@ export default function Configuration() {
       console.warn('No se pudieron importar calificaciones de pruebas:', e);
     }
   })();
+    logImp('Calificaciones de pruebas restauradas');
+    tickImp('procesando');
 
-  // Notificar UI de cambios relevantes
+      // 🚀 Migración inmediata a SQL si el backup no traía bloque SQL
+      try {
+        const hasSQLGradesBackup = Boolean(importedData?.sqlBackup && (importedData.sqlBackup as any)?.gradesByYear);
+        if (!hasSQLGradesBackup) {
+          const usingSupabase = isSupabaseEnabled();
+          const backend: any = usingSupabase ? sqlDatabase : sqlDB;
+          if (backend && backend.insertGrades) {
+            logImp('SQL: migrando calificaciones importadas a SQL por año…');
+            const yearsToMigrate: number[] = (() => {
+              const set = new Set<number>();
+              try {
+                if (importedData?.testGradesPerYear && typeof importedData.testGradesPerYear === 'object') {
+                  Object.keys(importedData.testGradesPerYear).forEach(k => { const y = Number(k); if (Number.isFinite(y)) set.add(y); });
+                } else if (Array.isArray(importedData?.testGrades)) {
+                  set.add(Number(selectedYear));
+                }
+              } catch {}
+              // Si no pudimos inferir, al menos el año seleccionado
+              if (set.size === 0) set.add(Number(selectedYear));
+              return Array.from(set.values()).sort();
+            })();
+
+            let totalInserted = 0;
+            const clamp = (n: any) => {
+              const x = Number(n); if (!isFinite(x)) return 0; return Math.max(0, Math.min(100, x));
+            };
+            const toISO = (v: any) => { try { const d = new Date(typeof v === 'number' ? v : (v || Date.now())); return isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString(); } catch { return new Date().toISOString(); } };
+
+            // Notificar inicio de migración a SQL
+            try { window.dispatchEvent(new CustomEvent('sqlMigrationStarted', { detail: { years: yearsToMigrate } })); } catch {}
+
+            for (const y of yearsToMigrate) {
+              try {
+                const list = ((): any[] => {
+                  try { return LocalStorageManager.getTestGradesForYear(y) || []; } catch { return []; }
+                })();
+                if (!Array.isArray(list) || list.length === 0) { logImp(`SQL: año ${y} sin calificaciones para migrar`); continue; }
+                // Normalizar al esquema SQL
+                const normalized = list.map((g: any) => {
+                  const testId = String(g?.testId ?? g?.id ?? '');
+                  const studentId = String(g?.studentId ?? '');
+                  const baseId = String(g?.id || `${y}-${testId}-${studentId}`);
+                  const gradedAtISO = toISO(g?.gradedAt);
+                  return {
+                    id: baseId,
+                    testId,
+                    studentId,
+                    studentName: String(g?.studentName ?? ''),
+                    score: clamp(g?.score),
+                    courseId: g?.courseId != null ? String(g.courseId) : null,
+                    sectionId: g?.sectionId != null ? String(g.sectionId) : null,
+                    subjectId: g?.subjectId != null ? String(g.subjectId) : null,
+                    title: String(g?.title ?? 'Nota'),
+                    gradedAt: gradedAtISO,
+                    year: Number(y),
+                    type: ((): any => {
+                      const t = String(g?.taskType || g?.type || '').toLowerCase();
+                      if (t === 'tarea' || t === 'prueba' || t === 'evaluacion') return t;
+                      return 'prueba';
+                    })(),
+                    createdAt: gradedAtISO,
+                    updatedAt: gradedAtISO,
+                  };
+                });
+
+                // Insertar en lotes
+                const batchSize = usingSupabase ? 500 : 1000;
+                let insertedY = 0;
+                for (let i = 0; i < normalized.length; i += batchSize) {
+                  const batch = normalized.slice(i, i + batchSize);
+                  try { await backend.insertGrades(batch); insertedY += batch.length; totalInserted += batch.length; }
+                  catch (e) { console.warn('Error migrando lote SQL', { year: y, from: i, to: i + batch.length }, e); }
+                }
+                logImp(`SQL: año ${y} migrado (${insertedY} calificaciones)`);
+                try { window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { detail: { year: y, migrated: insertedY } })); } catch {}
+              } catch (e) {
+                console.warn('No se pudo migrar año a SQL:', y, e);
+                logImp(`⚠️ SQL: no se pudo migrar año ${y}`);
+              }
+            }
+            logImp(`SQL: migración completada (${totalInserted} calificaciones)`);
+            // Notificar fin de migración
+            try { window.dispatchEvent(new CustomEvent('sqlMigrationCompleted', { detail: { years: yearsToMigrate, totalInserted } })); } catch {}
+          }
+        }
+      } catch (e) {
+        console.warn('Error en migración inmediata a SQL:', e);
+        logImp('⚠️ SQL: migración inmediata fallida');
+      }
+
+      // =============================================
+      // 🔄 Importar respaldo SQL si está presente
+      // Estructura esperada: importedData.sqlBackup { meta, gradesByYear, activitiesByYear, attendanceByYear }
+      let sqlImportStats: { grades: number; activities: number; attendance: number } | null = null;
+      if (importedData.sqlBackup && typeof importedData.sqlBackup === 'object') {
+        try {
+          const { gradesByYear, activitiesByYear, attendanceByYear } = importedData.sqlBackup as any;
+          const usingSupabase = isSupabaseEnabled();
+          const backend: any = usingSupabase ? sqlDatabase : sqlDB;
+          let gradesImported = 0, activitiesImported = 0, attendanceImported = 0;
+          const ensureYear = (record: any, yearKey: string) => {
+            if (!record.year) record.year = Number(yearKey) || selectedYear;
+            return record;
+          };
+          // Insertar calificaciones por año
+          if (gradesByYear && typeof gradesByYear === 'object' && backend.insertGrades) {
+            for (const [yearStr, arr] of Object.entries(gradesByYear as Record<string, any[]>)) {
+              if (!Array.isArray(arr) || arr.length === 0) continue;
+              const yearNum = Number(yearStr);
+              const normalized = arr.map(r => ensureYear(r, yearStr));
+              // Lotes
+              const batchSize = 1000;
+              for (let i = 0; i < normalized.length; i += batchSize) {
+                const batch = normalized.slice(i, i + batchSize);
+                try { await backend.insertGrades(batch); } catch (e) { console.warn('Error insertando lote grades SQL año', yearNum, e); }
+              }
+              gradesImported += normalized.length;
+            }
+          }
+          // Insertar actividades
+          if (activitiesByYear && typeof activitiesByYear === 'object' && backend.insertActivities) {
+            for (const [yearStr, arr] of Object.entries(activitiesByYear as Record<string, any[]>)) {
+              if (!Array.isArray(arr) || arr.length === 0) continue;
+              const normalized = arr.map(r => ensureYear(r, yearStr));
+              const batchSize = 1000;
+              for (let i = 0; i < normalized.length; i += batchSize) {
+                const batch = normalized.slice(i, i + batchSize);
+                try { await backend.insertActivities(batch); } catch (e) { console.warn('Error insertando lote activities SQL año', yearStr, e); }
+              }
+              activitiesImported += normalized.length;
+            }
+          }
+            // Insertar asistencia SQL
+          if (attendanceByYear && typeof attendanceByYear === 'object' && backend.insertAttendance) {
+            for (const [yearStr, arr] of Object.entries(attendanceByYear as Record<string, any[]>)) {
+              if (!Array.isArray(arr) || arr.length === 0) continue;
+              const normalized = arr.map(r => ensureYear(r, yearStr));
+              const batchSize = usingSupabase ? 8000 : 2000;
+              for (let i = 0; i < normalized.length; i += batchSize) {
+                const batch = normalized.slice(i, i + batchSize);
+                try { await backend.insertAttendance(batch); } catch (e) { console.warn('Error insertando lote attendance SQL año', yearStr, e); }
+              }
+              attendanceImported += normalized.length;
+            }
+          }
+          sqlImportStats = { grades: gradesImported, activities: activitiesImported, attendance: attendanceImported };
+          console.log('🗄️ [SQL IMPORT] Respaldo SQL restaurado:', sqlImportStats);
+          try { if (gradesImported) window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { detail: { imported: gradesImported } })); } catch {}
+          try { if (activitiesImported) window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { imported: activitiesImported } })); } catch {}
+          try { if (attendanceImported) window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { imported: attendanceImported } })); } catch {}
+        } catch (e) {
+          console.warn('No se pudo importar respaldo SQL:', e);
+        }
+      }
+      if (sqlImportStats) logImp(`SQL restaurado G:${sqlImportStats.grades} A:${sqlImportStats.activities} ASIS:${sqlImportStats.attendance}`);
+      tickImp('finalizando');
+
+      // Notificar UI de cambios relevantes
   try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'import', year: selectedYear } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('yearsChanged', { detail: { action: 'import' } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('coursesChanged', { detail: { source: 'import' } })); } catch {}
@@ -2275,18 +2670,25 @@ export default function Configuration() {
 
       toast({
         title: translate('configImportSuccessTitle') || 'Importación exitosa',
-        description: 'Datos importados con asignaciones aplicadas automáticamente. Sistema validado y corregido.',
+        description: sqlImportStats && (sqlImportStats.grades || sqlImportStats.activities || sqlImportStats.attendance)
+          ? `Datos + SQL restaurados (G:${sqlImportStats.grades} / A:${sqlImportStats.activities} / ASIS:${sqlImportStats.attendance})`
+          : 'Datos importados con asignaciones aplicadas automáticamente. Sistema validado y corregido.',
         variant: 'default'
       });
+      setImportProgress(prev => prev ? { ...prev, phase: 'completado', current: prev.total, success: (prev.success||0)+1, logs: [...(prev.logs||[]), '✅ Importación completada'], elapsedTime: Date.now() - (prev?.startTime || Date.now()) } as any : prev);
 
   // Recargar para aplicar datos (fallback); los eventos ya fueron emitidos
-  setTimeout(() => { try { window.location.reload(); } catch {} }, 3000);
+  try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
+  setTimeout(() => { try { window.location.reload(); } catch {} }, 1800);
     } catch (error) {
       toast({
         title: translate('configImportErrorTitle') || 'Error en importación',
         description: translate('configImportErrorDescription') || 'No se pudieron importar los datos. Verifica el formato del archivo.',
         variant: 'destructive'
       });
+      setImportProgress(prev => prev ? { ...prev, phase: 'error', errors: (prev.errors||0)+1, logs: [...(prev.logs||[]), `❌ Error: ${(error as Error)?.message || 'Error desconocido'}`], elapsedTime: Date.now() - (prev?.startTime || Date.now()) } as any : prev);
+    } finally {
+      try { if (importWatchdog) clearTimeout(importWatchdog); } catch {}
     }
   };
 
@@ -4017,8 +4419,26 @@ export default function Configuration() {
     }
   };
 
-  const resetAllData = () => {
+  const resetAllData = async () => {
     try {
+      // 1) Limpiar SQL (IndexedDB/Supabase) antes que localStorage
+      try {
+        // Calificaciones + actividades
+        if (clearAllSQLData) {
+          await clearAllSQLData();
+        }
+        // Asistencia (si el hook lo soporta)
+        if (typeof clearAllAttendance === 'function') {
+          await clearAllAttendance();
+        } else {
+          // Fallback: si el backend tiene método directo
+          try { if ((sqlDatabase as any).clearAllAttendance) await (sqlDatabase as any).clearAllAttendance(); } catch (e) { console.warn('No se pudo limpiar asistencia SQL global:', e); }
+        }
+        // También intentar limpiar todas las actividades explícitamente si backend lo soporta (ya lo hicimos via clearAllSQLData)
+      } catch (e) {
+        console.warn('Advertencia: no se pudo limpiar por completo la base SQL antes del reset:', e);
+      }
+
       // Helper: remove base key and any chunked artifacts (__parts, __where, __part_N)
       const removeLargeArtifacts = (baseKey: string) => {
         try { localStorage.removeItem(baseKey); } catch {}
@@ -4275,7 +4695,7 @@ export default function Configuration() {
 
       toast({
         title: translate('systemReset') || 'System reset',
-        description: translate('configDataDeletedDescription') || 'Todos los datos han sido eliminados',
+        description: translate('configDataDeletedDescription') || 'Todos los datos locales y SQL han sido eliminados',
         variant: 'default'
       });
 
@@ -4992,6 +5412,13 @@ export default function Configuration() {
                 <Download className="w-4 h-4 mr-2" />
                 {translate('configExportButton') || 'Exportar'}
               </Button>
+              {/* Modal de progreso para Exportar */}
+              <GradesImportProgress
+                open={showExportModal}
+                progress={exportProgress as any}
+                onClose={() => setShowExportModal(false)}
+                title={t('exportProgressTitle','🧩 Exportando datos del sistema')}
+              />
             </div>
 
             {/* (Eliminado: diálogo duplicado de progreso de asistencia) */}
@@ -5021,6 +5448,13 @@ export default function Configuration() {
                   <Upload className="w-4 h-4 mr-2" />
                   {translate('configImportButton') || 'Importar'}
                 </Button>
+                {/* Modal de progreso para Importar */}
+                <GradesImportProgress
+                  open={showImportModal}
+                  progress={importProgress as any}
+                  onClose={() => setShowImportModal(false)}
+                  title={t('importProgressTitle','📥 Importando datos del sistema')}
+                />
               </div>
             </div>
 

@@ -99,6 +99,23 @@ export class SQLDatabaseService {
     return { success: true, logs: [`🗑️ Eliminados ${count || 0} registros de grades`] };
   }
 
+  // Limpiezas globales adicionales
+  async clearAllActivities() {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client.from('activities').delete({ count: 'exact' }).neq('id', '');
+    if (error) throw error;
+    return { success: true, logs: [`🗑️ Eliminadas ${count || 0} actividades`] };
+  }
+
+  async clearAllAttendance() {
+    const client = this.connect();
+    if (!client) throw new Error('Supabase no configurado');
+    const { count, error } = await client.from('attendance').delete({ count: 'exact' }).neq('id', '');
+    if (error) throw error;
+    return { success: true, logs: [`🗑️ Eliminados ${count || 0} registros de asistencia`] };
+  }
+
   async countGradesByYear(year: number) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
@@ -142,6 +159,7 @@ declare module './sql-database' {
     insertActivities(activities: ActivityRecord[]): Promise<{ success: boolean; logs: string[] }>
     getActivitiesByYear(year: number): Promise<{ activities: ActivityRecord[] }>
     deleteActivitiesByYear(year: number): Promise<{ success: boolean; deleted: number }>
+    clearAllActivities(): Promise<{ success: boolean; logs: string[] }>
   }
 }
 
@@ -173,6 +191,14 @@ SQLDatabaseService.prototype.deleteActivitiesByYear = async function(year: numbe
   return { success: true, deleted: count || 0 };
 };
 
+SQLDatabaseService.prototype.clearAllActivities = async function() {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { count, error } = await client.from('activities').delete({ count: 'exact' }).neq('id', '');
+  if (error) throw error;
+  return { success: true, logs: [`🗑️ Eliminadas ${count || 0} actividades`] };
+};
+
 // ======================
 // Extensiones: Asistencia
 // ======================
@@ -198,6 +224,7 @@ declare module './sql-database' {
     countAttendanceByYear(year: number): Promise<{ count: number; year: number }>;
     countAllAttendance(): Promise<{ total: number }>;
     deleteAttendanceByDateCourseSection(year: number, ymd: string, courseId: string | null, sectionId: string | null): Promise<{ success: boolean; deleted: number }>;
+    clearAllAttendance(): Promise<{ success: boolean; logs: string[] }>;
   }
 }
 
@@ -266,4 +293,12 @@ SQLDatabaseService.prototype.deleteAttendanceByDateCourseSection = async functio
   const { count, error } = await query;
   if (error) throw error;
   return { success: true, deleted: count || 0 };
+};
+
+SQLDatabaseService.prototype.clearAllAttendance = async function() {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  const { count, error } = await client.from('attendance').delete({ count: 'exact' }).neq('id', '');
+  if (error) throw error;
+  return { success: true, logs: [`🗑️ Eliminados ${count || 0} registros de attendance`] };
 };

@@ -451,6 +451,8 @@ export function useGradesSQL() {
   const clearAllSQLData = useCallback(async () => {
     try {
       const res = await sqlDatabase.clearAllData();
+      // Intentar limpiar actividades explícitamente si el backend lo soporta
+      try { if ((sqlDatabase as any).clearAllActivities) await (sqlDatabase as any).clearAllActivities(); } catch (e) { console.warn('No se pudieron limpiar actividades SQL:', e); }
       setGradesCount(null);
       setTotalGrades(0);
       
