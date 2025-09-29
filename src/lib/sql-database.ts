@@ -231,8 +231,9 @@ declare module './sql-database' {
 SQLDatabaseService.prototype.insertAttendance = async function(records: AttendanceRecord[]) {
   const client = this.connect();
   if (!client) throw new Error('Supabase no configurado');
-  // Lotes optimizados para máximo rendimiento
-  const batchSize = 8000;
+  // Lotes optimizados para máximo rendimiento.
+  // Nota: Supabase maneja bien 8k-20k en upsert dependiendo del tamaño del registro; usar 10k como valor seguro.
+  const batchSize = 10000;
   for (let i = 0; i < records.length; i += batchSize) {
     const batch = records.slice(i, i + batchSize);
     const { error } = await client.from('attendance').upsert(batch, { 
@@ -241,7 +242,7 @@ SQLDatabaseService.prototype.insertAttendance = async function(records: Attendan
     });
     if (error) throw error;
   }
-  return { success: true, logs: [`� Insertados ${records.length} registros de asistencia en Supabase (optimizado)`] };
+  return { success: true, logs: [`📤 Insertados ${records.length} registros de asistencia en Supabase (optimizado)`] };
 };
 
 SQLDatabaseService.prototype.getAttendanceByYear = async function(year: number) {
@@ -301,4 +302,164 @@ SQLDatabaseService.prototype.clearAllAttendance = async function() {
   const { count, error } = await client.from('attendance').delete({ count: 'exact' }).neq('id', '');
   if (error) throw error;
   return { success: true, logs: [`🗑️ Eliminados ${count || 0} registros de attendance`] };
+};
+
+// ======================
+// Extensiones: Estadísticas Precomputadas
+// ======================
+export type StatsKPIYear = {
+  year: number;
+  total_students: number;
+  active_students: number;
+  total_courses: number;
+  active_courses: number;
+  total_grades: number;
+  average_grade: number;
+  total_attendance_records: number;
+  attendance_rate: number;
+  last_updated: string;
+};
+
+export type StatsAttendanceMonthly = {
+  year: number;
+  month: number;
+  attendance_rate: number;
+  total_records: number;
+  present_count: number;
+  absent_count: number;
+  late_count: number;
+  excused_count: number;
+  last_updated: string;
+};
+
+export type StatsAttendanceSection = {
+  year: number;
+  course_id: string;
+  section_id: string;
+  attendance_rate: number;
+  total_records: number;
+  present_count: number;
+  absent_count: number;
+  late_count: number;
+  excused_count: number;
+  last_updated: string;
+};
+
+declare module './sql-database' {
+  interface SQLDatabaseService {
+    // Métodos de lectura de estadísticas precomputadas
+    getKPIsByYear(year: number): Promise<StatsKPIYear | null>;
+    getAttendanceMonthly(year: number): Promise<StatsAttendanceMonthly[]>;
+    getAttendanceSectionAgg(year: number): Promise<StatsAttendanceSection[]>;
+    
+    // Métodos de refreso de estadísticas
+    refreshAttendanceStatsForYear(year: number): Promise<{ success: boolean; logs: string[] }>;
+    refreshGradesKpisForYear(year: number): Promise<{ success: boolean; logs: string[] }>;
+    refreshAllStatsForYear(year: number): Promise<{ success: boolean; logs: string[] }>;
+  }
+}
+
+SQLDatabaseService.prototype.getKPIsByYear = async function(year: number): Promise<StatsKPIYear | null> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  const { data, error } = await client
+    .from('stats_kpis_year')
+    .select('*')
+    .eq('year', year)
+    .single();
+  
+  if (error) {
+    if (error.code === 'PGRST116') return null; // No rows found
+    throw error;
+  }
+  
+  return data as StatsKPIYear;
+};
+
+SQLDatabaseService.prototype.getAttendanceMonthly = async function(year: number): Promise<StatsAttendanceMonthly[]> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  const { data, error } = await client
+    .from('stats_attendance_monthly')
+    .select('*')
+    .eq('year', year)
+    .order('month', { ascending: true });
+  
+  if (error) throw error;
+  
+  return (data || []) as StatsAttendanceMonthly[];
+};
+
+SQLDatabaseService.prototype.getAttendanceSectionAgg = async function(year: number): Promise<StatsAttendanceSection[]> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  const { data, error } = await client
+    .from('stats_attendance_section')
+    .select('*')
+    .eq('year', year)
+    .order('course_id', { ascending: true });
+  
+  if (error) throw error;
+  
+  return (data || []) as StatsAttendanceSection[];
+};
+
+SQLDatabaseService.prototype.refreshAttendanceStatsForYear = async function(year: number): Promise<{ success: boolean; logs: string[] }> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  try {
+    // Llamar función SQL para refrescar estadísticas de asistencia
+    const { data, error } = await client.rpc('refresh_attendance_stats_for_year', { target_year: year });
+    
+    if (error) throw error;
+    
+    return { 
+      success: true, 
+      logs: [`📊 Estadísticas de asistencia refrescadas para el año ${year}`] 
+    };
+  } catch (error) {
+    throw new Error(`Error refrescando estadísticas de asistencia: ${error}`);
+  }
+};
+
+SQLDatabaseService.prototype.refreshGradesKpisForYear = async function(year: number): Promise<{ success: boolean; logs: string[] }> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  try {
+    // Llamar función SQL para refrescar KPIs de calificaciones
+    const { data, error } = await client.rpc('refresh_grades_kpis_for_year', { target_year: year });
+    
+    if (error) throw error;
+    
+    return { 
+      success: true, 
+      logs: [`📊 KPIs de calificaciones refrescados para el año ${year}`] 
+    };
+  } catch (error) {
+    throw new Error(`Error refrescando KPIs de calificaciones: ${error}`);
+  }
+};
+
+SQLDatabaseService.prototype.refreshAllStatsForYear = async function(year: number): Promise<{ success: boolean; logs: string[] }> {
+  const client = this.connect();
+  if (!client) throw new Error('Supabase no configurado');
+  
+  try {
+    // Llamar función SQL para refrescar todas las estadísticas
+    const { data, error } = await client.rpc('refresh_all_stats_for_year', { target_year: year });
+    
+    if (error) throw error;
+    
+    return { 
+      success: true, 
+      logs: [`📊 Todas las estadísticas refrescadas para el año ${year}`] 
+    };
+  } catch (error) {
+    throw new Error(`Error refrescando todas las estadísticas: ${error}`);
+  }
 };

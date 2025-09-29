@@ -4,6 +4,9 @@
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
 import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
+import { useStatsAPI, useStatsLegacyFormat } from '@/hooks/useStatsAPI';
+import { readKPIsSnapshot, writeKPIsSnapshot } from '@/lib/kpis-snapshot';
+import { readStatsSnapshot } from '@/lib/stats-snapshot';
 import { useLanguage } from '@/contexts/language-context';
 import { useAuth } from '@/contexts/auth-context';
 import { useRouter } from 'next/navigation';
@@ -72,6 +75,146 @@ const parseTimestampOptimized = (value: any): number => {
   }
   return result;
 };
+
+// ===================== OPTIMIZACIONES E ÍNDICES EN MEMORIA =====================
+// Cache por año para asistencia indexada por día (reduce recorridos al cambiar filtros)
+type NormalizedAttendance = {
+  ts: number;
+  dayKey: string; // YYYY-MM-DD en zona local
+  courseId: string;
+  sectionId: string;
+  presentIds: string[]; // ids en minúsculas
+  presentCount: number;
+  totalCount?: number;
+  status?: 'present' | 'absent';
+  raw: any;
+};
+
+const attendanceYearCache = new Map<number, { dayIndex: Map<string, NormalizedAttendance[]>; sourceCount: number; builtAt: number }>();
+const courseLevelMapCache = new Map<number, Record<string, string>>();
+const studentLevelMapCache = new Map<number, Record<string, Level>>();
+const allStudentsCache = new Map<number, any[]>();
+
+const keyOfDayLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const parseDayKeyLocal = (k: string) => {
+  const [y, m, d] = k.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1, 0, 0, 0, 0).getTime();
+};
+
+function buildCourseLevelMap(year: number): Record<string, string> {
+  const cacheKey = `courseLevelMap:${year}`;
+  const cached = getCachedData(cacheKey, () => null, CACHE_TTL);
+  if (cached && typeof cached === 'object') return cached as Record<string, string>;
+  const map: Record<string, string> = {};
+  try {
+    const yearCourses = LocalStorageManager.getCoursesForYear?.(year) || [];
+    if (Array.isArray(yearCourses)) {
+      yearCourses.forEach((c: any) => { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+    }
+    if (Object.keys(map).length === 0) {
+      const arrYear = JSON.parse(localStorage.getItem(`smart-student-courses-${year}`) || '[]');
+      if (Array.isArray(arrYear)) arrYear.forEach((c: any) => { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+    }
+    if (Object.keys(map).length === 0) {
+      const legacy = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
+      if (Array.isArray(legacy)) legacy.forEach((c: any) => { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
+    }
+  } catch { /* ignore */ }
+  dataCache.set(cacheKey, { data: map, timestamp: Date.now(), ttl: CACHE_TTL });
+  return map;
+}
+
+function buildAllStudents(year: number): any[] {
+  const cacheKey = `allStudents:${year}`;
+  const cached = getCachedData(cacheKey, () => null, CACHE_TTL);
+  if (Array.isArray(cached)) return cached as any[];
+  let allStudents: any[] = [];
+  try {
+    allStudents = LocalStorageManager.getStudentsForYear?.(year) || [];
+    if (!Array.isArray(allStudents) || allStudents.length === 0) {
+      const legacy = JSON.parse(localStorage.getItem(`smart-student-students-${year}`) || '[]');
+      if (Array.isArray(legacy)) allStudents = legacy;
+    }
+    if (!Array.isArray(allStudents) || allStudents.length === 0) {
+      const usersGlobal = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
+      if (Array.isArray(usersGlobal)) allStudents = usersGlobal.filter((u: any) => u?.role === 'student');
+    }
+  } catch { /* ignore */ }
+  dataCache.set(cacheKey, { data: allStudents, timestamp: Date.now(), ttl: CACHE_TTL });
+  return allStudents;
+}
+
+function buildStudentLevelMap(year: number, courseLevelMap: Record<string, string>): Record<string, Level> {
+  const cacheKey = `studentLevelMap:${year}`;
+  const cached = getCachedData(cacheKey, () => null, CACHE_TTL);
+  if (cached && typeof cached === 'object') return cached as Record<string, Level>;
+  const map: Record<string, Level> = {};
+  const allStudents = buildAllStudents(year);
+  try {
+    allStudents.forEach(st => {
+      const cid = String((st as any).courseId || '');
+      const lvl: any = (st as any).level || courseLevelMap[cid];
+      if (lvl === 'basica' || lvl === 'media') {
+        const ids: string[] = [];
+        if ((st as any).id) ids.push(String((st as any).id));
+        if ((st as any).studentId) ids.push(String((st as any).studentId));
+        if ((st as any).username) ids.push(String((st as any).username));
+        if ((st as any).rut) ids.push(String((st as any).rut));
+        ids.forEach(k => { if (k) map[k.toLowerCase()] = lvl; });
+      }
+    });
+  } catch { /* ignore */ }
+  dataCache.set(cacheKey, { data: map, timestamp: Date.now(), ttl: CACHE_TTL });
+  return map;
+}
+
+function normalizeAttendanceRecord(r: any): NormalizedAttendance | null {
+  const ts = parseTimestampOptimized(r?.timestamp || r?.date || r?.when || r?.createdAt || r?.updatedAt);
+  if (!ts) return null;
+  const d = new Date(ts);
+  const dayKey = keyOfDayLocal(d);
+  const cs = r.course || r.courseSectionId;
+  const courseId = String(r.courseId || (typeof cs === 'string' ? cs.split('-').slice(0, -1).join('-') : ''));
+  const sectionId = String(r.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
+  let presentIds: string[] = [];
+  let presentCount = 0;
+  let totalCount: number | undefined = undefined;
+  if (Array.isArray(r.presentStudents) && r.presentStudents.length) {
+    const set = new Set<string>();
+    r.presentStudents.forEach((ps: any) => {
+      const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
+      if (pid) set.add(pid);
+    });
+    presentIds = Array.from(set);
+    presentCount = r.presentCount && typeof r.presentCount === 'number' ? Math.max(r.presentCount, presentIds.length) : presentIds.length;
+  } else if (r.status === 'present' || r.present === true) {
+    const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
+    if (pid) presentIds = [pid];
+    presentCount = 1;
+  }
+  if (typeof (r as any).totalCount === 'number') totalCount = Number((r as any).totalCount);
+  const status = (r as any).status === 'absent' ? 'absent' : (presentCount > 0 ? 'present' : undefined);
+  return { ts, dayKey, courseId, sectionId, presentIds, presentCount, totalCount, status, raw: r };
+}
+
+function buildAttendanceYearIndex(year: number, source: any[]): { dayIndex: Map<string, NormalizedAttendance[]>; sourceCount: number } {
+  const cached = attendanceYearCache.get(year);
+  const sourceCount = Array.isArray(source) ? source.length : 0;
+  if (cached && cached.sourceCount === sourceCount) {
+    return { dayIndex: cached.dayIndex, sourceCount: cached.sourceCount };
+  }
+  const map = new Map<string, NormalizedAttendance[]>();
+  try {
+    (source || []).forEach((r: any) => {
+      const n = normalizeAttendanceRecord(r);
+      if (!n) return;
+      if (!map.has(n.dayKey)) map.set(n.dayKey, []);
+      map.get(n.dayKey)!.push(n);
+    });
+  } catch { /* ignore */ }
+  attendanceYearCache.set(year, { dayIndex: map, sourceCount, builtAt: Date.now() });
+  return { dayIndex: map, sourceCount };
+}
 
 // Hook de debounce optimizado (local a esta página)
 function useDebounce<T>(value: T, delay: number): T {
@@ -245,8 +388,9 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     if (comparisonType === 'asistencia') {
       // Si el usuario fuerza semestre, respetarlo
       if (semester) {
-        const start = semester === 'S1' ? 2 : 7; // 0-based
-        const end = semester === 'S1' ? 6 : 11;  // 0-based
+        // Requisito: 1er Semestre = Marzo(2) a Junio(5); 2do Semestre = Julio(6) a Diciembre(11)
+        const start = semester === 'S1' ? 2 : 6; // 0-based
+        const end = semester === 'S1' ? 5 : 11;  // 0-based
         return { start, end };
       }
       if (zoomYValue) {
@@ -298,7 +442,8 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
         if (months.length) return { start: Math.min(...months)-1, end: Math.max(...months)-1 };
       }
     } catch {}
-    if (semester === 'S1') return { start:0, end:5 };
+  // Fallback sin calendario: S1=Mar-Jun, S2=Jul-Dic
+  if (semester === 'S1') return { start:2, end:5 };
     if (semester === 'S2') return { start:6, end:11 };
     // Zoom OFF por defecto: período académico Mar (2) – Dic (11)
     return { start:2, end:11 };
@@ -340,17 +485,28 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
   // Obtener datos procesados para el gráfico
   const processedMonthlyData = useMemo(() => {
     if (comparisonType === 'asistencia') {
-      // Obtener datos de asistencia para el año específico (SQL primero, fallback LocalStorage)
+      // Obtener datos de asistencia para el año específico
+      // Preferir SQL; fallback robusto a LocalStorage cuando no hay conexión o el año aún no está cargado
       let attendanceData: any[] = [];
       try {
-        // Preferir SQL attendance si está disponible
-        if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year])) {
+        if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year]) && sqlAttendance[year].length > 0) {
           attendanceData = sqlAttendance[year] || [];
         } else {
-          attendanceData = [];
+          // Fallback a LocalStorage
+          try {
+            const { LocalStorageManager } = require('@/lib/education-utils');
+            attendanceData = LocalStorageManager.getAttendanceForYear?.(year) || [];
+          } catch {
+            attendanceData = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
+          }
         }
       } catch {
-        attendanceData = [];
+        try {
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          attendanceData = LocalStorageManager.getAttendanceForYear?.(year) || [];
+        } catch {
+          attendanceData = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
+        }
       }
       
       // Garantizar que sea un array
@@ -406,9 +562,9 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
             // Filtrar por semestre si está especificado
             if (semester) {
               const month = sessionDate.getMonth() + 1;
-              const isFirstSemester = month >= 3 && month <= 7;
-              const isSecondSemester = month >= 8 && month <= 12;
-              
+              // S1: Marzo(3)..Junio(6); S2: Julio(7)..Diciembre(12)
+              const isFirstSemester = month >= 3 && month <= 6;
+              const isSecondSemester = month >= 7 && month <= 12;
               if (semester === 'S1' && !isFirstSemester) return;
               if (semester === 'S2' && !isSecondSemester) return;
             }
@@ -439,8 +595,32 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       };
     }
     
-    // Para calificaciones, usar monthlyPctByKey original
-    return monthlyPctByKey;
+    // Para calificaciones, usar monthlyPctByKey; si está vacío, construir un fallback rápido desde submissions por año
+    const hasAny = monthlyPctByKey && Object.keys(monthlyPctByKey).length > 0;
+    if (hasAny) return monthlyPctByKey;
+    try {
+      const yearToUse = year;
+      const { LocalStorageManager } = require('@/lib/education-utils');
+      const subs = LocalStorageManager.getSubmissionsForYear?.(yearToUse) || JSON.parse(localStorage.getItem(`smart-student-submissions-${yearToUse}`) || '[]') || [];
+      const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+      const agg: Record<string,{sum:number;n:number}> = {};
+      subs
+        .filter((s:any)=> (typeof s.grade === 'number' || typeof s.score === 'number'))
+        .forEach((s:any)=>{
+          const v = s.createdAt || s.gradedAt || s.timestamp || s.when || s.date;
+          let ts = 0;
+          if (typeof v === 'number') ts = v; else if (typeof v === 'string') { const t = Date.parse(v); if (!isNaN(t)) ts = t; }
+          if (!ts) return;
+          const d = new Date(ts); if (d.getFullYear() !== yearToUse) return;
+          const key = monthKey(d);
+          const pct = toPercentFromConfigured(typeof s.grade === 'number' ? s.grade : s.score);
+          if (!agg[key]) agg[key] = { sum:0, n:0 };
+          if (typeof pct === 'number' && isFinite(pct)) { agg[key].sum += pct; agg[key].n += 1; }
+        });
+      const out: Record<string, number> = {};
+      Object.keys(agg).forEach(k=>{ if (agg[k].n>0) out[k] = agg[k].sum/agg[k].n; });
+      return out;
+    } catch { return monthlyPctByKey; }
   }, [comparisonType, year, monthlyPctByKey, filters, semester]);
 
   // Convertir datos procesados en formato para el gráfico
@@ -518,8 +698,9 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return { courseId: String(obj?.courseId || obj?.course || ''), sectionId: String(obj?.sectionId || obj?.section || '') };
     };
 
-    // Definir scopes en función de los filtros, igual espíritu que Comparación de Cursos
-    type Scope = { label: string; courseIds?: string[]; sectionIds?: string[] };
+  // Definir scopes en función de los filtros, igual espíritu que Comparación de Cursos
+  // level es opcional y se usa como fallback cuando no hay IDs mapeables para el año objetivo
+  type Scope = { label: string; courseIds?: string[]; sectionIds?: string[]; level?: 'basica'|'media' };
     let scopes: Scope[] = [];
     if (filters?.sectionId) {
       // Determinar la sección seleccionada (cualquier año), su letra y el nombre del curso
@@ -557,35 +738,36 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
         return { label, courseIds: cids };
       });
     } else {
-      // Default: dos series por nivel
+      // Default: dos series por nivel. Si no hay cursos para el año, dejamos level para inferencia
       const basicaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'basica').map((c:any)=> String(c.id));
       const mediaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'media').map((c:any)=> String(c.id));
-      scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
+      const hasIds = basicaIds.length > 0 || mediaIds.length > 0;
+      scopes = [ 
+        { label: 'Básica', courseIds: basicaIds, level: hasIds ? undefined : 'basica' }, 
+        { label: 'Media',  courseIds: mediaIds, level: hasIds ? undefined : 'media'  } 
+      ];
     }
 
     // Cargar asistencia del año seleccionado (SQL primero, fallback a LocalStorage)
     let attendance: any[] = [];
     try {
-      // Intentar cargar desde SQL primero si está disponible
-      if (isSQLConnected && sqlGrades && sqlGrades[year]) {
-        // Si tenemos datos SQL para ese año, intentar obtener asistencia también
-        const { useAttendanceSQL } = require('@/hooks/useAttendanceSQL');
-        // Para obtener datos SQL de asistencia, necesitamos usar el hook adecuado
-        // Por ahora fallback a LocalStorage mientras implementamos la carga SQL
-        attendance = LocalStorageManager.getAttendanceForYear(year) || [];
+      if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year]) && sqlAttendance[year].length > 0) {
+        attendance = sqlAttendance[year] || [];
       } else {
-        attendance = LocalStorageManager.getAttendanceForYear(year) || [];
+        // Fallback a almacenamiento local por año
+        try {
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          attendance = LocalStorageManager.getAttendanceForYear?.(year) || [];
+        } catch {
+          attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
+        }
       }
-    } catch { 
-      attendance = []; 
-    }
-    
-    // Fallback secundario si no hay datos
-    if (!Array.isArray(attendance) || attendance.length === 0) {
-      try { 
-        attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`)||'[]'); 
-      } catch { 
-        attendance = []; 
+    } catch {
+      try {
+        const { LocalStorageManager } = require('@/lib/education-utils');
+        attendance = LocalStorageManager.getAttendanceForYear?.(year) || [];
+      } catch {
+        attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
       }
     }
     
@@ -614,8 +796,8 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     
     // Calcular rango temporal basado en meses visibles
     const startDate = new Date(year, visibleStart, 1);
-    // Para asistencia cortamos explícitamente al 15 de diciembre SOLO cuando el zoom está desactivado
-    const endDate = (comparisonType === 'asistencia' && !zoomYValue && actualVisibleEnd >= 11)
+    // Para asistencia cortar al 15 de diciembre en S2 o cuando el rango llega a dic con zoom OFF
+    const endDate = (comparisonType === 'asistencia' && ((semester === 'S2') || (!zoomYValue && actualVisibleEnd >= 11)))
       ? new Date(year, 11, 15)
       : new Date(year, actualVisibleEnd + 1, 0); // último día del mes final
     const startTs = startDate.getTime();
@@ -666,11 +848,34 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     let aggDetail: Array<Array<{present: number; total: number}>> = [];
     aggDetail = scopes.map(() => Array.from({length: sortedDates.length}, () => ({present: 0, total: 0})));
 
+    // Inferir nivel cuando no hay IDs disponibles para el año
+    const inferLevelFromRecord = (rec:any): 'basica'|'media'|undefined => {
+      // 1) Campo explícito
+      const explicit = (rec?.level || rec?.courseLevel || rec?.course?.level || '').toString().toLowerCase();
+      if (/basica|basico|basic/.test(explicit)) return 'basica';
+      if (/media|medio|secundaria|secondary|high/.test(explicit)) return 'media';
+      // 2) Buscar curso por id
+      const { courseId } = csOf(rec);
+      const c = courseByIdYear(courseId) || courseByIdAny(courseId);
+      const lv = c ? levelOfCourse(c) : undefined;
+      if (lv) return lv;
+      // 3) Heurística por studentId como en el agregado mensual
+      const sid = (rec?.studentId || '').toString();
+      if (sid) {
+        const ch = sid.charAt(0).toUpperCase();
+        if (['1','2','3','4','5','6','7','8'].includes(ch)) return 'basica';
+        if (['I','9'].includes(ch) || (sid.includes('M') && ['1','2','3','4'].includes(ch))) return 'media';
+      }
+      return undefined;
+    };
+
     const matchScope = (rec:any, scope: Scope): boolean => {
       const { courseId, sectionId } = csOf(rec);
       if (scope.sectionIds && scope.sectionIds.length) return scope.sectionIds.some(id => String(id)===String(sectionId));
       if (scope.courseIds && scope.courseIds.length) return scope.courseIds.some(id => String(id)===String(courseId));
-      return false;
+      if (scope.level) return inferLevelFromRecord(rec) === scope.level; // Fallback por nivel
+      // Sin IDs ni nivel: incluir por defecto para no vaciar la serie
+      return true;
     };
 
     // Crear mapeo de fecha a índice para búsqueda rápida
@@ -728,15 +933,10 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       data: agg[si].map(x => x.total>0 ? Math.max(0, Math.min(100, +(x.present/x.total*100).toFixed(1))) : null)
     }));
 
-    // Visibilidad efectiva: si el set actual está vacío o fuera de rango, mostrar todas
+    // Visibilidad efectiva: respetar exactamente la selección del usuario (permitir 0 series visibles)
     const effectiveVisible = (() => {
       const requested = visibleSeries as Set<number>;
-      const valid = new Set([...Array(seriesData.length).keys()].filter(i => requested.has(i)));
-      // Si no hay selección o la selección es pequeña pero ahora hay muchas series, mostrar todas por defecto
-      if (valid.size === 0 || (seriesData.length > 2 && valid.size <= 2)) {
-        return new Set<number>([...Array(seriesData.length).keys()]);
-      }
-      return valid;
+      return new Set([...Array(seriesData.length).keys()].filter(i => requested.has(i)));
     })();
 
     const seriesToRender = seriesData.filter((_,i)=> effectiveVisible.has(i));
@@ -932,7 +1132,11 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     }));
 
     // Si el set de visibilidad está vacío o pequeño y hay muchas series, mostrar todas
-    const effectiveVisible = (() => { const req = visibleSeries as Set<number>; const valid = new Set([...Array(seriesData.length).keys()].filter(i=>req.has(i))); if (valid.size===0 || (seriesData.length>2 && valid.size<=2)) return new Set<number>([...Array(seriesData.length).keys()]); return valid; })();
+    const effectiveVisible = (() => {
+      const req = visibleSeries as Set<number>;
+      // Respetar exactamente lo que el usuario selecciona; permitir 0 series visibles
+      return new Set([...Array(seriesData.length).keys()].filter(i => req.has(i)));
+    })();
     const seriesToRender = seriesData.filter((_,i)=> effectiveVisible.has(i));
 
     return (
@@ -940,19 +1144,30 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
         <div className="text-xs text-muted-foreground">{t('monthlyAveragesPercent','Promedios mensuales (0–100%)')}</div>
         <div className="relative">
           <div className="h-64 relative bg-gradient-to-br from-background to-muted/20 rounded-xl border border-border/30 p-4">
-            {(() => {
-              const MultiTrendChart = require('@/components/charts/MultiTrendChart').default as typeof import('@/components/charts/MultiTrendChart').default;
-              return (
-                <MultiTrendChart
-                  series={seriesToRender}
-                  labels={labels}
-                  height={224}
-                  percentGrid
-                  yAxis
-                  highlightLastValue
-                />
-              );
-            })()}
+            {seriesToRender.length > 0 ? (
+              (() => {
+                const MultiTrendChart = require('@/components/charts/MultiTrendChart').default as typeof import('@/components/charts/MultiTrendChart').default;
+                return (
+                  <MultiTrendChart
+                    series={seriesToRender}
+                    labels={labels}
+                    height={224}
+                    percentGrid
+                    yAxis
+                    highlightLastValue
+                  />
+                );
+              })()
+            ) : (
+              <div className="h-full flex items-center justify-center bg-gray-50 dark:bg-gray-800/50 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-600">
+                <div className="text-center">
+                  <svg className="w-12 h-12 mx-auto text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                  </svg>
+                  <p className="text-gray-500 dark:text-gray-400 text-sm">{t('noDataAvailable', 'Selecciona al menos una serie para mostrar datos')}</p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         <div className="relative" style={{ height: '16px', paddingLeft: '30px', paddingRight: '8px' }}>
@@ -1007,6 +1222,8 @@ function CourseComparisonChart({
   isSQLConnected,
   sqlAttendance,
   isAttendanceSQLConnected,
+  preloadStats,
+  loaderDone,
 }: { 
   data: Array<{ label: string; avgPct?: number; attendancePct?: number; avg20?: number }>; 
   filters: any,
@@ -1018,6 +1235,8 @@ function CourseComparisonChart({
   isSQLConnected?: boolean;
   sqlAttendance?: Record<number, any[]>;
   isAttendanceSQLConnected?: boolean;
+  preloadStats?: { year: number; sectionAgg?: Array<{ courseId: string | null; sectionId: string | null; present: number; total: number }> } | null;
+  loaderDone?: boolean;
 }) {
   const { translate, language } = useLanguage();
   const t = (key: string, fallback?: string) => {
@@ -1065,7 +1284,9 @@ function CourseComparisonChart({
       // Si no hay filtros específicos, mostrar información del período
       if (parts.length === 0) {
         const currentYear = new Date().getFullYear();
-        if (year === currentYear) {
+        if (year === currentYear && period === 'all' && !filters?.level && !filters?.courseId && !filters?.sectionId && !filters?.semester) {
+          parts.push(`${t('academicPeriod','Período académico')} • ${year}`);
+        } else if (year === currentYear) {
           parts.push(`${t('last45Days', 'Últimos 45 días')} • ${year}`);
         } else {
           parts.push(`${t('monthly', 'Mensual')} • ${year}`);
@@ -1200,42 +1421,17 @@ function CourseComparisonChart({
       }
     }
 
-    // NUEVO: Para gráfico de calificaciones y asistencia año 2025, usar período por defecto marzo-diciembre si no hay semestre explícito
-    if (!filters?.semester && year === 2025) {
-      const march1 = new Date(year, 2, 1); // Mes 2 = Marzo (1 de marzo)
-      const dec15 = new Date(year, 11, 15); // Mes 11 = Diciembre (15 de diciembre)
-      march1.setHours(0,0,0,0);
-      dec15.setHours(23,59,59,999);
-      
-      // Si no se especifica un período corto, usar el período académico completo
-      if (period === 'all') {
-        fromTs = march1.getTime();
-        toTs = Math.min(dec15.getTime(), Date.now()); // No ir más allá de hoy
-        
-        if (typeof window !== 'undefined') {
-          console.log(`[CourseComparisonChart] Usando período académico 2025: 1 Mar - 15 Dic`, {
-            from: march1.toISOString().split('T')[0],
-            to: new Date(toTs).toISOString().split('T')[0]
-          });
-        }
-      }
-    }
-
-    // NUEVO: Para gráfico de calificaciones (notas) año 2025 usar período específico marzo-diciembre
-    if (comparisonType === 'notas' && year === 2025 && !filters?.semester) {
-      const march1 = new Date(2025, 2, 1); // 1 marzo 2025
-      const dec15 = new Date(2025, 11, 15, 23, 59, 59, 999); // 15 diciembre 2025
-      march1.setHours(0,0,0,0);
-      
-      fromTs = march1.getTime();
-      toTs = Math.min(dec15.getTime(), Date.now()); // No ir más allá de hoy
-      
-      if (typeof window !== 'undefined') {
-        console.log('[CourseComparisonChart] Estableciendo período Mar-Dic 2025 para calificaciones', { 
-          from: march1.toISOString(), 
-          to: new Date(toTs).toISOString() 
-        });
-      }
+    // NUEVO: Año actual sin semestre y período 'all' -> usar 1 de marzo a hoy (o 1 de enero a hoy si aún no llega marzo)
+    if (!filters?.semester && period === 'all' && year === new Date().getFullYear()) {
+      const today = new Date();
+      const march1 = new Date(year, 2, 1); // Mes 2 = Marzo
+      march1.setHours(0, 0, 0, 0);
+      const start = (today.getTime() < march1.getTime()) ? new Date(year, 0, 1) : march1; // Ene 1 si aún no llega marzo
+      start.setHours(0, 0, 0, 0);
+      const end = new Date(Math.min(today.getTime(), (toTs ?? today.getTime())));
+      end.setHours(23, 59, 59, 999);
+      fromTs = Math.max(fromTs ?? start.getTime(), start.getTime());
+      toTs = end.getTime();
     }
 
     // Config calendario
@@ -1658,6 +1854,8 @@ function CourseComparisonChart({
     };
 
   let outSeries: Array<{ label: string; values: (number | null)[] }> = scopes.map(s => ({ label: s.label, values: new Array(buckets.length).fill(null) }));
+  // Hacer visible fuera del bloque de asistencia para fallback mensual
+  let filteredAtt: any[] = [];
 
     if (comparisonType === 'notas') {
       // Preferir SQL si está disponible; fallback a LocalStorage
@@ -1756,8 +1954,8 @@ function CourseComparisonChart({
       // Procesamiento de asistencia usando la misma lógica que AttendanceTrendCard
   const isPastYear = year < new Date().getFullYear();
   const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
-  // Ajuste solicitado: usar siempre puntos diarios (promedio por día)
-  const useMonthly = false;
+  // Ajuste solicitado: vista mensual por defecto cuando no hay filtros de dimensión y el periodo es completo
+  const useMonthly = !hasDimFilters && period === 'all';
       
       // DEBUG: Agregar logging para verificar la condición useMonthly
       if (typeof window !== 'undefined' && comparisonType === 'asistencia') {
@@ -1765,7 +1963,7 @@ function CourseComparisonChart({
         console.log('isPastYear:', isPastYear);
         console.log('hasDimFilters:', hasDimFilters);
         console.log('period:', period);
-        console.log('useMonthly:', useMonthly);
+  console.log('useMonthly:', useMonthly);
         console.log('filters:', filters);
       }
 
@@ -1792,7 +1990,33 @@ function CourseComparisonChart({
         }
       }
       
-      const filteredAtt = sourceAttendance
+      // FAST-PATH AJUSTADO: Si no hay filtros de dimensión y tenemos snapshot por secciones, 
+      // úsalo como valor inicial para llenar el gráfico mientras se calcula la serie real.
+      // Evitamos retornar temprano para no mostrar datos "no reales" cuando existan datos diarios.
+      let snapshotInitialSeries: Array<{ label: string; values: (number | null)[] }> | null = null;
+      const canUseSnapshot = !filters?.level && !filters?.courseId && !filters?.sectionId && preloadStats?.year === year && Array.isArray(preloadStats?.sectionAgg) && (preloadStats!.sectionAgg!.length > 0);
+      if (canUseSnapshot) {
+        try {
+          let basicPresent = 0, basicTotal = 0, mediaPresent = 0, mediaTotal = 0;
+          (preloadStats!.sectionAgg as Array<{ courseId: string | null; sectionId: string | null; present: number; total: number }>).forEach(it => {
+            const cid = String(it.courseId || '');
+            if (!cid) return;
+            const lvl = levelByCourseId[cid];
+            if (lvl === 'basica') { basicPresent += (it.present || 0); basicTotal += (it.total || 0); }
+            else if (lvl === 'media') { mediaPresent += (it.present || 0); mediaTotal += (it.total || 0); }
+          });
+          const basicaPct = basicTotal > 0 ? Math.max(0, Math.min(100, +(basicPresent / basicTotal * 100).toFixed(1))) : null;
+          const mediaPct = mediaTotal > 0 ? Math.max(0, Math.min(100, +(mediaPresent / mediaTotal * 100).toFixed(1))) : null;
+          snapshotInitialSeries = [
+            { label: t('levelBasic','Básica'), values: buckets.map(() => basicaPct) },
+            { label: t('levelHigh','Media'), values: buckets.map(() => mediaPct) },
+          ];
+        } catch (e) {
+          if (typeof window !== 'undefined') console.warn('Snapshot prefill failed, continuing with normal calculation:', e);
+        }
+      }
+
+      filteredAtt = sourceAttendance
         .filter(a => {
           // Parsing mejorado de timestamp/fecha
           let t = 0;
@@ -1871,7 +2095,7 @@ function CourseComparisonChart({
           }
         }
         
-        const aug22Filtered = filteredAtt.filter(a => {
+  const aug22Filtered = filteredAtt.filter(a => {
           const d = a.date || a.timestamp || a.when || '';
           return String(d).includes('22-08-2025') || String(d).includes('22/08/2025') || String(d).includes('2025-08-22');
         });
@@ -2354,56 +2578,77 @@ function CourseComparisonChart({
       // Determinar si usar vista mensual
       const isPastYear = year < new Date().getFullYear();
       const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
-      const useMonthly = isPastYear && !hasDimFilters && period === 'all';
+  const useMonthly = !hasDimFilters && period === 'all';
       
       if (useMonthly) {
-        // Para vista mensual, crear labels de meses
+        // Agregación mensual real a partir de los registros ya filtrados por fecha y filtros (filteredAtt)
         const monthNamesShortES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
         const monthNamesShortEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
         const monthNames = language === 'en' ? monthNamesShortEN : monthNamesShortES;
-        
-        // Generar labels mensuales basados en el año
-        const monthlyLabels: string[] = [];
-        for (let month = 0; month < 12; month++) {
-          monthlyLabels.push(`${monthNames[month]} ${String(year).slice(-2)}`);
-        }
-        
-        // Filtrar solo los meses que tienen datos
-        const validMonthIndices: number[] = [];
-        for (let i = 0; i < monthlyLabels.length; i++) {
-          const hasData = outSeries.some(serie => serie.values[i] !== null && serie.values[i]! > 0);
-          if (hasData) {
-            validMonthIndices.push(i);
+
+        const monthKeyOf = (ts: number) => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; };
+        const parseTs = (r: any): number | undefined => {
+          const v = r.timestamp || r.date || r.when;
+          if (typeof v === 'number') return v;
+          if (typeof v === 'string') {
+            if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yy] = v.split('-').map(Number); return new Date(yy,(mm||1)-1,dd||1).getTime(); }
+            if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yy] = v.split('/').map(Number); return new Date(yy,(mm||1)-1,dd||1).getTime(); }
+            if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return new Date(v + 'T00:00:00').getTime();
+            const t = Date.parse(v); if (!Number.isNaN(t)) return t;
           }
-        }
-        
-        const filteredLabels = validMonthIndices.map(i => monthlyLabels[i]);
-        const filteredSeries = outSeries.map(serie => ({
-          ...serie,
-          values: validMonthIndices.map(i => serie.values[i])
-        }));
-        
-        return { series: filteredSeries, labels: filteredLabels };
+          return undefined;
+        };
+
+        const monthsAggPerScope: Array<Record<string, { present: number; total: number }>> = scopes.map(() => ({}));
+        (filteredAtt || []).forEach((r: any) => {
+          const ts = parseTs(r); if (!ts || ts < fromTs || ts > toTs) return;
+          scopes.forEach((sc, si) => {
+            const matches = matchScope(r, sc) || matchScopeExtended(r, sc, {} as any);
+            if (!matches) return;
+            const mKey = monthKeyOf(ts);
+            const agg = (monthsAggPerScope[si][mKey] ||= { present: 0, total: 0 });
+            if (Array.isArray(r.presentStudents)) {
+              const ids = new Set<string>();
+              r.presentStudents.forEach((ps: any) => { const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase(); if (pid) ids.add(pid); });
+              agg.present += ids.size; agg.total += ids.size;
+            } else if (r.status === 'present' || r.present === true) {
+              agg.present += 1; agg.total += 1;
+            } else {
+              agg.total += 1;
+            }
+          });
+        });
+
+        const allMonthKeys = new Set<string>();
+        monthsAggPerScope.forEach(map => Object.keys(map).forEach(k => allMonthKeys.add(k)));
+        const keys = Array.from(allMonthKeys).sort();
+        const monthlyLabels = keys.map(k => { const [yy,mm] = k.split('-').map(Number); return `${monthNames[(mm||1)-1]} ${String(yy).slice(-2)}`; });
+        const monthlySeries = monthsAggPerScope.map((map, si) => {
+          const values = keys.map(k => {
+            const m = map[k];
+            if (!m || m.total === 0) return null;
+            return Number(((m.present / Math.max(1, m.total)) * 100).toFixed(1));
+          });
+          return { label: scopes[si]?.label || `Serie ${si+1}`, values };
+        });
+        return { series: monthlySeries, labels: monthlyLabels };
       }
       
-      // Para vista diaria, aplicar el filtro existente
-      // Identificar índices donde al menos una serie tiene valor > 0
+      // Para vista diaria, aplicar filtro; si resulta vacío, dejar que el fallback posterior actúe
       const validIndices: number[] = [];
       for (let i = 0; i < labels.length; i++) {
         const hasData = outSeries.some(serie => serie.values[i] !== null && serie.values[i]! > 0);
-        if (hasData) {
-          validIndices.push(i);
-        }
+        if (hasData) validIndices.push(i);
       }
-      
-      // Filtrar labels y values usando los índices válidos
-      const filteredLabels = validIndices.map(i => labels[i]);
-      const filteredSeries = outSeries.map(serie => ({
-        ...serie,
-        values: validIndices.map(i => serie.values[i])
-      }));
-      
-      return { series: filteredSeries, labels: filteredLabels };
+      if (validIndices.length > 0) {
+        const filteredLabels = validIndices.map(i => labels[i]);
+        const filteredSeries = outSeries.map(serie => ({
+          ...serie,
+          values: validIndices.map(i => serie.values[i])
+        }));
+        return { series: filteredSeries, labels: filteredLabels };
+      }
+      // Si no hubo índices válidos, continuar sin return para evaluar los fallbacks
     }
 
     // Fallback sintético: si es asistencia, año actual, sin filtros específicos y todas las series están en cero
@@ -2429,9 +2674,106 @@ function CourseComparisonChart({
       }
     }
 
+    // Si no hay datos diarios en ninguna serie, aplicar un fallback mensual mínimo similar al AttendanceTrendCard
+    const noDailyData = outSeries.length > 0 && outSeries.every(s => (s.values || []).every(v => v == null));
+    if (noDailyData) {
+      // Recalcular datos filtrados localmente desde "attendance" para este fallback
+      const filteredAtt2: any[] = (Array.isArray(attendance) ? attendance : []).filter(a => {
+        let t = 0;
+        const v = (a as any).timestamp || (a as any).date || (a as any).when;
+        if (typeof v === 'number') {
+          t = v;
+        } else if (typeof v === 'string') {
+          if (/^\d{2}-\d{2}-\d{4}$/.test(v)) {
+            const [dd, mm, yyyy] = v.split('-').map(Number);
+            t = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
+          } else if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) {
+            const [dd, mm, yyyy] = v.split('/').map(Number);
+            t = new Date(yyyy, (mm || 1) - 1, dd || 1).getTime();
+          } else if (/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+            t = new Date(v + 'T00:00:00').getTime();
+          } else {
+            t = Date.parse(v);
+          }
+        } else {
+          t = parseDateAny((a as any).date);
+        }
+        return t >= fromTs && t <= toTs;
+      }).filter(matchFilters);
+      
+      if (!Array.isArray(filteredAtt2) || filteredAtt2.length === 0) {
+        return { series: outSeries, labels };
+      }
+      // Agregación mensual por scope usando los registros ya filtrados (fromTs..toTs)
+      const monthNamesShortES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+      const monthNamesShortEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const monthNames = language === 'en' ? monthNamesShortEN : monthNamesShortES;
+      const monthKeyOf = (ts: number) => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; };
+      const parseTs = (r: any): number | undefined => {
+        const v = r.timestamp || r.date || r.when;
+        if (typeof v === 'number') return v;
+        if (typeof v === 'string') {
+          if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yy] = v.split('-').map(Number); return new Date(yy,(mm||1)-1,dd||1).getTime(); }
+          if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yy] = v.split('/').map(Number); return new Date(yy,(mm||1)-1,dd||1).getTime(); }
+          if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return new Date(v + 'T00:00:00').getTime();
+          const t = Date.parse(v); if (!Number.isNaN(t)) return t;
+        }
+        return undefined;
+      };
+      const monthsAggPerScope: Array<Record<string, { present: number; total: number }>> = scopes.map(() => ({}));
+      filteredAtt2.forEach((r: any) => {
+        const ts = parseTs(r); if (!ts || ts < fromTs || ts > toTs) return;
+        scopes.forEach((sc, si) => {
+          // Reutilizar matchScope para asignar registro al scope
+          const matches = matchScope(r, sc) || matchScopeExtended(r, sc, {} as any);
+          if (!matches) return;
+          const mKey = monthKeyOf(ts);
+          const agg = (monthsAggPerScope[si][mKey] ||= { present: 0, total: 0 });
+          if (Array.isArray(r.presentStudents)) {
+            const ids = new Set<string>();
+            r.presentStudents.forEach((ps: any) => { const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase(); if (pid) ids.add(pid); });
+            agg.present += ids.size; agg.total += ids.size;
+          } else if (r.status === 'present' || r.present === true) {
+            agg.present += 1; agg.total += 1;
+          } else {
+            agg.total += 1;
+          }
+        });
+      });
+      // Ordenar meses presentes en los datos
+      const allMonthKeys = new Set<string>();
+      monthsAggPerScope.forEach(map => Object.keys(map).forEach(k => allMonthKeys.add(k)));
+      const keys = Array.from(allMonthKeys).sort();
+      const monthlyLabels = keys.map(k => { const [yy,mm] = k.split('-').map(Number); return `${monthNames[(mm||1)-1]} ${String(yy).slice(-2)}`; });
+      const monthlySeries = monthsAggPerScope.map((map, si) => {
+        const values = keys.map(k => {
+          const m = map[k];
+          if (!m || m.total === 0) return null;
+          return Number(((m.present / Math.max(1, m.total)) * 100).toFixed(1));
+        });
+        return { label: scopes[si]?.label || `Serie ${si+1}`, values };
+      });
+      return { series: monthlySeries, labels: monthlyLabels };
+    }
+
     return { series: outSeries, labels };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comparisonType, JSON.stringify(filters), period, year, language]) as { series: Array<{ label: string; values: (number | null)[] }>; labels: string[] };
+  }, [
+    comparisonType,
+    JSON.stringify(filters),
+    period,
+    year,
+    language,
+    preloadStats?.year,
+    (preloadStats?.sectionAgg ? preloadStats.sectionAgg.length : 0),
+    // Recalcular cuando el loader desaparece (señal explícita)
+    loaderDone,
+    // Y cuando llegan/actualizan datos SQL o locales
+    isSQLConnected,
+    isAttendanceSQLConnected,
+    JSON.stringify(sqlGrades || {}),
+    JSON.stringify(sqlAttendance || {})
+  ]) as { series: Array<{ label: string; values: (number | null)[] }>; labels: string[] };
 
   // Ajustar series visibles cuando cambien las series disponibles
   useEffect(() => {
@@ -2707,7 +3049,7 @@ function CourseComparisonChart({
                   <div
                     key={`gl-${gl.value}`}
                     className="absolute w-full border-t border-border/20"
-                    style={{ bottom: `${gl.bottomPct}%` }}
+                  // (esto protege la UX inicial sin reemplazar datos reales cuando existen)
                   />
                 ))}
               </div>
@@ -3202,6 +3544,7 @@ function AttendanceTrendCard({
   year,
   sqlAttendanceByYear,
   isAttendanceSQLConnected,
+  preloadStats,
   onChangePeriod,
 }: {
   period: Period;
@@ -3212,6 +3555,7 @@ function AttendanceTrendCard({
   year: number;
   sqlAttendanceByYear?: Record<number, any[]>;
   isAttendanceSQLConnected?: boolean;
+  preloadStats?: { year: number; attendanceMonthly?: Record<string,{present:number;total:number}> } | null;
   onChangePeriod?: (p: Period)=>void;
 }) {
   const { translate, language } = useLanguage();
@@ -3234,6 +3578,26 @@ function AttendanceTrendCard({
     };
     window.addEventListener('storage', handler);
     return () => window.removeEventListener('storage', handler);
+  }, [year]);
+
+  // Tick de asistencia: refrescar cuando lleguen datos a localStorage o cuando SQL emite actualización
+  const [attTick, setAttTick] = useState(0);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      const k = e.key || '';
+      if (/attendance|asistencia/i.test(k)) setAttTick(t => t + 1);
+    };
+    const onSQL = () => setAttTick(t => t + 1);
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('sqlAttendanceUpdated' as any, onSQL as any);
+    // Disparos diferidos para capturar sincronización que ocurre "de a poco" tras abrir la pestaña
+    const t1 = setTimeout(() => setAttTick(t => t + 1), 600);
+    const t2 = setTimeout(() => setAttTick(t => t + 1), 2000);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('sqlAttendanceUpdated' as any, onSQL as any);
+      clearTimeout(t1); clearTimeout(t2);
+    };
   }, [year]);
   // Controles locales de semestre eliminados (se usa el filtro global de la página)
   // Rango de fechas (por semestre si está definido; si no, período)
@@ -3358,8 +3722,18 @@ function AttendanceTrendCard({
             }
           }
         } catch { /* ignore fallback errors */ }
-        // Rango inexistente -> explícito vacío para mostrar mensaje configurarlo
-        return [0,0] as [number, number];
+        // Si no hay configuración ni datos suficientes para inferir, aplicar fallback fijo por requerimiento
+        if (filters.semester === 'S1') {
+          const start = new Date(year, 2, 1).getTime(); // 1 Mar
+          const end = new Date(year, 5, 30, 23, 59, 59, 999).getTime(); // 30 Jun
+          return [start, end] as [number, number];
+        } else {
+          const start = new Date(year, 6, 1).getTime(); // 1 Jul
+          // 15 Dic, limitar a hoy si es año actual
+          const dec15 = new Date(year, 11, 15, 23, 59, 59, 999).getTime();
+          const end = (year === new Date().getFullYear()) ? Math.min(dec15, Date.now()) : dec15;
+          return [start, end] as [number, number];
+        }
       }
     } catch {}
     // Año actual: manejar semestre vs sin filtros
@@ -3385,14 +3759,15 @@ function AttendanceTrendCard({
             return [semStart, Math.min(semEnd, Date.now())] as [number, number];
           } else {
             const semStart = new Date(year,6,1).getTime(); // 1 julio
-            const semEnd = new Date(year,11,31,23,59,59,999).getTime(); // 31 diciembre
+            const semEnd = new Date(year,11,15,23,59,59,999).getTime(); // 15 diciembre
             return [semStart, Math.min(semEnd, Date.now())] as [number, number];
           }
         }
       } else if (!filters?.level && !filters?.courseId && !filters?.sectionId) {
-        // Año actual SIN filtros: últimos 45 días
+        // Año actual SIN filtros: período académico completo (marzo → hoy)
         const nowTs = Date.now();
-        return [nowTs - days(45), nowTs] as [number, number];
+        const march1 = new Date(year, 2, 1, 0, 0, 0, 0).getTime(); // 1 de marzo
+        return [march1, nowTs] as [number, number];
       }
     }
     // Años pasados: permitir period (7d/30d/90d) y semestre.
@@ -3404,7 +3779,7 @@ function AttendanceTrendCard({
         const rng = __getSemesterRange(year, filters.semester);
         if (rng.start && rng.end) { semStart = rng.start; semEnd = rng.end; } else {
           if (filters.semester === 'S1') { semStart = new Date(year,2,1).getTime(); semEnd = new Date(year,5,30,23,59,59,999).getTime(); }
-          else { semStart = new Date(year,6,1).getTime(); semEnd = new Date(year,11,31,23,59,59,999).getTime(); }
+          else { semStart = new Date(year,6,1).getTime(); semEnd = new Date(year,11,15,23,59,59,999).getTime(); }
         }
       }
       if (period !== 'all') {
@@ -3418,24 +3793,33 @@ function AttendanceTrendCard({
       return [yearStart, yearEnd] as [number, number];
     }
   // Nota: caso año actual con period ya se maneja antes (incluyendo intersección con semestre)
-  // Por defecto: mostrar los últimos 45 días para el año actual (incluso si period='all' y no hay filtros dimension)
+  // Por defecto para año actual: si period='all' sin filtros, usar rango amplio; si hay period específico, usar timeWindow
     const nowTs = Date.now();
-  const f = (noDimFilters ? (nowTs - days(45)) : (timeWindow.from ?? (nowTs - days(45))));
+    if (year === new Date().getFullYear() && noDimFilters && period === 'all') {
+      // Año actual sin filtros y period='all': usar rango amplio desde marzo
+      const march1 = new Date(year, 2, 1, 0, 0, 0, 0).getTime();
+      return [march1, nowTs] as [number, number];
+    }
+    // Para otros casos: usar timeWindow o fallback a 45 días
+    const f = timeWindow.from ?? (nowTs - days(45));
     return [f, nowTs] as [number, number];
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [period, JSON.stringify(filters), year, semTick]);
+  }, [period, JSON.stringify(filters), year, semTick, attTick]);
 
   // DEBUG: Log del rango final calculado
   useEffect(() => {
-    if (filters?.semester === 'S1' && year === 2025) {
-      console.log(`🔍 [AttendanceTrendCard] Final range for S1 2025:`, {
+    if (year === 2025 && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId) {
+      console.log(`🔍 [AttendanceTrendCard] Rango calculado para ${year} - period "${period}":`, {
         fromTs,
         toTs,
         fromDate: fromTs ? new Date(fromTs).toISOString().split('T')[0] : 'undefined',
-        toDate: toTs ? new Date(toTs).toISOString().split('T')[0] : 'undefined'
+        toDate: toTs ? new Date(toTs).toISOString().split('T')[0] : 'undefined',
+        period,
+        yearIs2025: year === 2025,
+        noFilters: !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId
       });
     }
-  }, [fromTs, toTs, filters?.semester, year]);
+  }, [fromTs, toTs, filters, year, period]);
 
   // Configuración de calendario por año
   type VacationRange = { start?: string; end?: string };
@@ -3523,41 +3907,105 @@ function AttendanceTrendCard({
         return 0;
       };
 
-      // 1. Cargar registros exclusivamente desde SQL (sin fallback a LocalStorage)
-      let raw: any[] = [];
-      if (sqlAttendanceByYear && Array.isArray(sqlAttendanceByYear[year])) {
-        raw = sqlAttendanceByYear[year] || [];
-      } else {
-        raw = [];
+      // Preload mensual instantáneo desde snapshot si coincide el año y no hay filtros de dimensión
+      const noDimForAll = !filters?.semester && !filters?.courseId && !filters?.sectionId && !filters?.level;
+      if (preloadStats?.year === year && noDimForAll && period === 'all' && preloadStats.attendanceMonthly) {
+        const months = Object.keys(preloadStats.attendanceMonthly).sort();
+        const lab = months.map(m => m);
+        const series = months.map(m => {
+          const v = preloadStats.attendanceMonthly![m];
+          return v && v.total > 0 ? (v.present / v.total) * 100 : 0;
+        });
+        return {
+          presentSeries: series,
+          absentSeries: series.map(v => 100 - v),
+          labels: lab,
+          mode: 'monthly' as const,
+          debugInfo: { snapshot: true, months: months.length }
+        };
       }
-      if (!Array.isArray(raw)) return { presentSeries: [], absentSeries: [], labels: [] };
 
-      // 2. Filtrar por rango + curso/ sección
-      // Preparar mapa courseId -> level para poder filtrar por nivel (básica / media)
-      const courseLevelMap: Record<string,string> = (() => {
-        const map: Record<string,string> = {};
+      // 1. Cargar registros de asistencia: preferir SQL; fallback robusto a LocalStorage
+      let raw: any[] = [];
+      const sqlArr = (sqlAttendanceByYear && Array.isArray(sqlAttendanceByYear[year])) ? (sqlAttendanceByYear[year] || []) : [];
+      if (Array.isArray(sqlArr) && sqlArr.length) {
+        raw = sqlArr;
+      } else {
         try {
-          // Intentar usar LocalStorageManager por año específico
-          try {
-            const { LocalStorageManager } = require('@/lib/education-utils');
-            const yearCourses = LocalStorageManager.getCoursesForYear?.(year) || [];
-            yearCourses.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
-            if (Object.keys(map).length === 0) {
-              const legacy = JSON.parse(localStorage.getItem('smart-student-courses')||'[]');
-              if (Array.isArray(legacy)) legacy.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
-            }
-          } catch {
-            const yearKey = `smart-student-courses-${year}`;
-            const arrYear = JSON.parse(localStorage.getItem(yearKey)||'[]');
-            if (Array.isArray(arrYear)) arrYear.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
-            if (Object.keys(map).length === 0) {
-              const legacy = JSON.parse(localStorage.getItem('smart-student-courses')||'[]');
-              if (Array.isArray(legacy)) legacy.forEach((c:any)=> { if (c?.id && c.level) map[String(c.id)] = String(c.level); });
-            }
-          }
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          const a = LocalStorageManager.getAttendanceForYear?.(year) || [];
+          if (Array.isArray(a) && a.length) raw = a;
         } catch { /* ignore */ }
-        return map;
-      })();
+        if (!Array.isArray(raw) || raw.length === 0) {
+          try { raw = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]'); } catch { raw = []; }
+        }
+        if (!Array.isArray(raw) || raw.length === 0) {
+          try {
+            const g = localStorage.getItem('smart-student-attendance');
+            if (g) {
+              const parsed = JSON.parse(g);
+              if (Array.isArray(parsed)) {
+                raw = parsed.filter((r: any) => {
+                  const v = r?.timestamp || r?.date || r?.when; let ts = 0;
+                  if (typeof v === 'number') ts = v; else if (typeof v === 'string') {
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) ts = new Date(v + 'T00:00:00').getTime();
+                    else if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('-').map(Number); ts = new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+                    else if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('/').map(Number); ts = new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+                    else { const t = Date.parse(v); if (!isNaN(t)) ts = t; }
+                  }
+                  return ts && new Date(ts).getFullYear() === year;
+                });
+              } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed[String(year)])) {
+                raw = parsed[String(year)];
+              }
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      if (!Array.isArray(raw)) raw = [];
+      // Fallback extremo: escanear todas las claves de localStorage buscando datos de asistencia
+      try {
+        if (raw.length === 0 && typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+          const keys = Object.keys(localStorage).filter(k => /attendance|asistencia/i.test(k));
+          let merged: any[] = [];
+          keys.forEach(k => {
+            try {
+              const val = localStorage.getItem(k);
+              if (!val) return;
+              const parsed = JSON.parse(val);
+              if (Array.isArray(parsed)) {
+                merged.push(...parsed);
+              } else if (parsed && typeof parsed === 'object') {
+                const yr = parsed[String(year)];
+                if (Array.isArray(yr)) merged.push(...yr);
+                // También aplanar arrays anidados en propiedades comunes
+                Object.values(parsed).forEach((v:any)=>{ if (Array.isArray(v)) merged.push(...v); });
+              }
+            } catch { /* ignore */ }
+          });
+          if (merged.length) {
+            // Filtrar por año y normalizar estructura básica
+            const byYear = merged.filter((r:any)=>{
+              const v = r?.timestamp || r?.date || r?.when; let ts = 0;
+              if (typeof v === 'number') ts = v; else if (typeof v === 'string') {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(v)) ts = new Date(v + 'T00:00:00').getTime();
+                else if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('-').map(Number); ts = new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+                else if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('/').map(Number); ts = new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+                else { const t = Date.parse(v); if (!isNaN(t)) ts = t; }
+              }
+              return ts && new Date(ts).getFullYear() === year;
+            });
+            if (byYear.length) raw = byYear;
+          }
+        }
+      } catch { /* ignore */ }
+      if (typeof window !== 'undefined') {
+        console.log('[AttendanceTrendCard] Fuente de datos:', { year, sqlCount: sqlArr.length || 0, finalCount: raw.length });
+      }
+
+      // 2. Índices y mapas cacheados
+      const courseLevelMap: Record<string, string> = buildCourseLevelMap(year);
       
       // DEBUG: Agregar logging para el primer día
       const isDebugging = filters?.semester === 'S2' && filters?.level === 'basica';
@@ -3569,38 +4017,45 @@ function AttendanceTrendCard({
         console.log('FromTs:', new Date(fromTs), 'ToTs:', new Date(toTs));
         console.log('CourseLevelMap size:', Object.keys(courseLevelMap).length);
       }
-      // Filtrado principal de registros crudos por rango (ya refleja semestre si fromTs/toTs vienen del rango del semestre)
-      const filtered = raw.filter(r => {
-        const ts = parseTs(r);
-        if (!ts) return false;
-        if (ts < fromTs || ts > toTs) return false; // excluye fuera de rango / semestre
-        const cs = r.course || r.courseSectionId;
-        const cid = String(r.courseId || (typeof cs === 'string' ? cs.split('-').slice(0, -1).join('-') : ''));
-        const sid = String(r.sectionId || (typeof cs === 'string' ? cs.split('-').slice(-1)[0] : ''));
-        if (filters?.courseId && cid !== String(filters.courseId)) return false;
-        if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
-        if (filters?.level) {
-          // Verificación más estricta para filtro de nivel
-          if (!cid) {
-            // Si no hay courseId, intentar inferir nivel desde estudiantes presentes
-            let hasMatchingLevel = false;
-            if (Array.isArray(r.presentStudents)) {
-              r.presentStudents.forEach((ps: any) => {
-                const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase();
-                if (studentLevelMap[pid] === filters.level) hasMatchingLevel = true;
-              });
-            } else if (r.status === 'present' || r.present === true) {
-              const pid = String(r.studentId || r.studentUsername || r.username || r.user || '').toLowerCase();
-              if (studentLevelMap[pid] === filters.level) hasMatchingLevel = true;
-            }
-            if (!hasMatchingLevel) return false;
-          } else {
-            const lvl = courseLevelMap[cid];
-            if (!lvl || lvl !== filters.level) return false;
-          }
+      // Construir índice anual por día y luego filtrar por rango y dimensiones eficientemente
+      const { dayIndex } = buildAttendanceYearIndex(year, raw);
+      const startDay = new Date(fromTs); startDay.setHours(0,0,0,0);
+      const endDay = new Date(toTs); endDay.setHours(23,59,59,999);
+      const dayKeysInRange: string[] = [];
+      {
+        const cursor = new Date(startDay);
+        while (cursor.getTime() <= endDay.getTime()) {
+          dayKeysInRange.push(keyOfDayLocal(cursor));
+          cursor.setDate(cursor.getDate() + 1);
         }
-        return true;
+      }
+      const filtered: any[] = [];
+      dayKeysInRange.forEach(k => {
+        const arr = dayIndex.get(k);
+        if (!arr || !arr.length) return;
+        arr.forEach(n => {
+          if (filters?.courseId && n.courseId !== String(filters.courseId)) return;
+          if (filters?.sectionId && n.sectionId !== String(filters.sectionId)) return;
+          if (filters?.level) {
+            if (n.courseId) {
+              const lvl = courseLevelMap[n.courseId];
+              if (!lvl || lvl !== filters.level) return;
+            } else {
+              // inferir por presentIds
+              const anyMatch = n.presentIds?.some(pid => studentLevelMap[pid] === filters.level) || false;
+              if (!anyMatch) return;
+            }
+          }
+          filtered.push(n.raw);
+        });
       });
+
+      // Fallback especial: si no hay registros filtrados pero estamos en año actual, period='all' y sin filtros de dimensión,
+      // considerar todos los registros del año para construir una vista mensual mínima.
+      const isCurrentYearAll = (year === new Date().getFullYear()) && period === 'all' && noDimForAll;
+      const filteredYearAll = isCurrentYearAll ? raw.filter(r => {
+        const ts = parseTs(r); if (!ts) return false; return new Date(ts).getFullYear() === year; 
+      }) : [];
 
       // DEBUG: Logging específico para registros del 01/08
       if (isDebugging && typeof window !== 'undefined') {
@@ -3626,10 +4081,9 @@ function AttendanceTrendCard({
       const mapDay = new Map<string, any[]>();
       filtered.forEach(r => {
         const ts = parseTs(r); if (!ts) return;
-        const d = new Date(ts); // Se mantiene hora original; clave se genera en local
+        const d = new Date(ts);
         const k = keyOfDay(d);
-  // En vista de semestre mantenemos estrictamente días lectivos; en vistas de periodo (45d / 7d / 30d / 90d) aceptamos cualquier día con registros.
-  if (filters?.semester && !validSet.has(k)) return; // excluir sólo si es vista semestre
+        if (filters?.semester && !validSet.has(k)) return;
         if (!mapDay.has(k)) mapDay.set(k, []);
         mapDay.get(k)!.push(r);
       });
@@ -3653,41 +4107,18 @@ function AttendanceTrendCard({
       }
       // Total de estudiantes (para porcentaje y cálculo de ausentes) + mapa estudiante->nivel
       let studentBase = 0;
-      let studentLevelMap: Record<string, Level> = {};
+      const studentLevelMap: Record<string, Level> = buildStudentLevelMap(year, courseLevelMap);
       try {
-        let allStudents: any[] = [];
-        try { const { LocalStorageManager } = require('@/lib/education-utils'); allStudents = LocalStorageManager.getStudentsForYear?.(year) || []; } catch {}
-        if (!Array.isArray(allStudents) || allStudents.length === 0) {
-          const legacy = JSON.parse(localStorage.getItem('smart-student-students')||'[]');
-          if (Array.isArray(legacy)) allStudents = legacy;
-        }
-        if ((!Array.isArray(allStudents) || allStudents.length === 0)) {
-          const usersGlobal = JSON.parse(localStorage.getItem('smart-student-users')||'[]');
-          if (Array.isArray(usersGlobal)) allStudents = usersGlobal.filter((u:any)=>u?.role==='student');
-        }
+        const allStudents = buildAllStudents(year);
         if (Array.isArray(allStudents)) {
-          // Construir mapa de nivel
-          allStudents.forEach(st => {
-            const cid = String(st.courseId || '');
-            const lvl: any = st.level || courseLevelMap[cid];
-            if (lvl === 'basica' || lvl === 'media') {
-              const ids: string[] = [];
-              if (st.id) ids.push(String(st.id));
-              if (st.studentId) ids.push(String(st.studentId));
-              if (st.username) ids.push(String(st.username));
-              if (st.rut) ids.push(String(st.rut));
-              ids.forEach(k => { if (k) studentLevelMap[k.toLowerCase()] = lvl; });
-            }
-          });
-          // Aplicar filtros
           let filteredStudents = [...allStudents];
           filteredStudents = filteredStudents.filter(st => {
-            const cid = String(st.courseId || '');
-            const sid = String(st.sectionId || '');
+            const cid = String((st as any).courseId || '');
+            const sid = String((st as any).sectionId || '');
             if (filters?.courseId && cid !== String(filters.courseId)) return false;
             if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
             if (filters?.level) {
-              const primaryKey = String(st.id || st.studentId || st.username || st.rut || '').toLowerCase();
+              const primaryKey = String((st as any).id || (st as any).studentId || (st as any).username || (st as any).rut || '').toLowerCase();
               const lvl = studentLevelMap[primaryKey] || courseLevelMap[cid];
               if (lvl !== filters.level) return false;
             }
@@ -3763,7 +4194,7 @@ function AttendanceTrendCard({
 
       // Determinar si debemos usar modo mensual (años pasados sin filtros de dimensión) o diario
   const hasDimFilters = !!(filters?.semester || filters?.level || filters?.courseId || filters?.sectionId);
-  const useMonthly = isPastYear && !hasDimFilters && period === 'all';
+  const useMonthly = !hasDimFilters && period === 'all';
       if (useMonthly) {
         // Agregación mensual en porcentaje (0-100%). Un punto por mes usando present/total.
         const monthAgg: Record<string,{present:number; total:number}> = {};
@@ -3867,8 +4298,8 @@ function AttendanceTrendCard({
         });
         return { presentSeries: presentPctVals, absentSeries: absentPctVals, labels: labelsStr, mode: 'monthly' as const, debugInfo: {} };
       }
-      // Diario (año actual)
-      const presentVals: number[] = []; const absentVals: number[] = []; const labelsStr: string[] = [];
+  // Diario (año actual)
+  const presentVals: number[] = []; const absentVals: number[] = []; const labelsStr: string[] = [];
       
       // Si es S1 del año actual y NO hay datos válidos del año correcto,
       // generar etiquetas y datos de ejemplo para marzo-junio del año
@@ -3974,11 +4405,43 @@ function AttendanceTrendCard({
           absentVals.push(0);
         }
       });
-  return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const, debugInfo };
+      // Si no se logró construir serie diaria, crear una agregación mensual simple con registros filtrados o, en su defecto,
+      // con todos los registros del año actual (cuando aplique period='all' sin filtros)
+      const baseForMonthly = filtered.length > 0 ? filtered : filteredYearAll;
+      if (presentVals.length === 0 && baseForMonthly.length > 0) {
+        const monthAgg: Record<string, { present: number; total: number } > = {};
+        const monthNamesShortES = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+        const monthNamesShortEN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+        const names = language === 'en' ? monthNamesShortEN : monthNamesShortES;
+        baseForMonthly.forEach(r => {
+          const ts = parseTs(r); if (!ts) return; const d = new Date(ts);
+          const key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+          if (!monthAgg[key]) monthAgg[key] = { present: 0, total: 0 };
+          if (Array.isArray(r.presentStudents)) {
+            const set = new Set<string>();
+            r.presentStudents.forEach((ps:any)=>{ const pid = String(ps?.studentId || ps?.id || ps?.username || ps).toLowerCase(); if(pid) set.add(pid); });
+            monthAgg[key].present += set.size;
+            monthAgg[key].total += set.size; // sin base, igualamos para tener 100% conservador
+          } else if (r.status === 'present' || r.present === true) {
+            monthAgg[key].present += 1; monthAgg[key].total += 1;
+          } else {
+            monthAgg[key].total += 1;
+          }
+        });
+        const keys = Object.keys(monthAgg).sort();
+        const p: number[] = []; const a: number[] = []; const labs: string[] = [];
+        keys.forEach(k => { const [yy,mm] = k.split('-').map(Number); const agg = monthAgg[k]; const denom = Math.max(1, agg.total);
+          const pct = +( (agg.present / denom) * 100 ).toFixed(1);
+          p.push(pct); a.push(Math.max(0, +(100 - pct).toFixed(1)));
+          labs.push(`${names[(mm||1)-1]} ${String(yy).slice(-2)}`);
+        });
+        return { presentSeries: p, absentSeries: a, labels: labs, mode: 'monthly' as const, debugInfo: { fallback: 'monthly-min' } };
+      }
+      return { presentSeries: presentVals, absentSeries: absentVals, labels: labelsStr, mode: 'daily' as const, debugInfo };
     } catch { 
       return { presentSeries: [], absentSeries: [], labels: [], mode: 'daily' as const, debugInfo: {} }; 
     }
-  }, [teacherUsername, fromTs, toTs, JSON.stringify(appliedFilters), validDays.length, language, isPastYear, blocked, period]);
+  }, [teacherUsername, fromTs, toTs, JSON.stringify(appliedFilters), validDays.length, language, isPastYear, blocked, period, attTick]);
 
   // Dominio Y para zoom
   const yDomain = useMemo(() => {
@@ -4112,7 +4575,7 @@ function AttendanceTrendCard({
         <CardTitle className="flex items-center justify-between gap-2">
           <span className="flex-1 truncate">{`${t('cardAttendanceTitle','Asistencia')} - ${year}`
             + `${filters?.semester && !titleSummary ? (filters.semester === 'S1' ? ' • 1er Sem' : ' • 2do Sem') : ''}`
-            + `${(year===new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('last45Days','Últimos 45 días') : ''}`
+            + `${(year===new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('academicPeriod','Período académico') : ''}`
             + `${(year<new Date().getFullYear() && !filters?.semester && !filters?.level && !filters?.courseId && !filters?.sectionId && period==='all') ? ' • '+t('monthly','Mensual') : ''}`
             + `${titleSummary ? ' • ' + titleSummary : ''}`}</span>
           
@@ -5055,7 +5518,7 @@ function belongsToTeacher(x: any, username?: string): boolean {
   return fields.includes(username);
 }
 
-function useTeacherStats(username?: string, period: Period = '30d', filters?: StatsFilters, year?: number) {
+function useTeacherStats(username?: string, period: Period = '30d', filters?: StatsFilters, year?: number, preloadStatsParam?: { year: number; sectionAgg?: Array<{courseId:string|null;sectionId:string|null;present:number;total:number}> } | null) {
   // i18n helper within this hook scope
   const { translate } = useLanguage();
   const t = (key: string, fallback?: string) => {
@@ -5316,6 +5779,23 @@ function useTeacherStats(username?: string, period: Period = '30d', filters?: St
     };
 
     let comparisonDataPct: CompItem[] = [];
+    // Fallback instantáneo desde snapshot si no hay filtros específicos
+    if (!filters?.courseId && !filters?.sectionId && (preloadStatsParam?.year === year) && (preloadStatsParam?.sectionAgg && preloadStatsParam.sectionAgg.length)) {
+      const items: CompItem[] = (preloadStatsParam.sectionAgg as Array<{courseId:string|null;sectionId:string|null;present:number;total:number}>).map((it) => {
+        const label = (() => {
+          const cid = String(it.courseId || '');
+          const sid = String(it.sectionId || '');
+          if (cid && sid) return `${cid.split('-').slice(-1)[0]}${sid}`;
+          if (sid) return sid;
+          return cid || '—';
+        })();
+        const avgPct = it.total > 0 ? (it.present / it.total) * 100 : 0;
+        return { label, avgPct } as CompItem;
+      });
+      // Ordenar por etiqueta
+      items.sort((a: CompItem, b: CompItem)=> String(a.label).localeCompare(String(b.label), 'es'));
+      comparisonDataPct = items;
+    }
 
     // Base de datos para comparación: si no hay datos del profesor, usar todos
     const baseSubs = gradedSubs.length > 0 ? gradedSubs : allGradedSubs;
@@ -5475,12 +5955,20 @@ export default function TeacherStatisticsPage() {
   const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
   const [sqlAttendanceByYear, setSqlAttendanceByYear] = useState<Record<number, any[]>>({});
   const { user } = useAuth();
+  // Loader inicial para mejorar UX en cargas pesadas
+  const hasShownLoaderRef = useRef(false);
+  const [showLoader, setShowLoader] = useState<boolean>(false);
+  const [loadProgress, setLoadProgress] = useState<number>(0);
+  const loaderIntervalRef = useRef<number | null>(null);
+  const loaderTimeoutRef = useRef<number | null>(null);
   // Catálogo de asignaturas para badges consistentes con Gestión de Usuarios
   const subjectsCatalog = useMemo(() => {
     try { return getAllAvailableSubjects(); } catch { return []; }
   }, []);
   const { translate, language } = useLanguage();
   // Por defecto mostrar "Todo" el período
+  
+  // Estados y variables iniciales
   const [period, setPeriod] = useState<Period>(() => 'all');
   const [selectedCourse, setSelectedCourse] = useState<string | 'all'>('all');
   const [selectedLevel, setSelectedLevel] = useState<'all' | Level>('all');
@@ -5489,6 +5977,18 @@ export default function TeacherStatisticsPage() {
   const [semester, setSemester] = useState<Semester>('all');
   // Filtro de asignatura (paridad con pestaña Calificaciones)
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  // Priorizar que los gráficos y tarjetas pesadas se revelen SOLO cuando el loader desaparece
+  // Así, toda la información aparece de una sola vez.
+  const [prioritizeCharts, setPrioritizeCharts] = useState<boolean>(true);
+  useEffect(() => {
+    if (!showLoader) {
+      // En cuanto el overlay se oculte, mostramos todo de inmediato
+      setPrioritizeCharts(false);
+    } else {
+      // Mientras el overlay esté visible, mantenemos los placeholders activos
+      setPrioritizeCharts(true);
+    }
+  }, [showLoader]);
   
   // Estados para controlar visibilidad de gráficos
   const [showAttendanceChart, setShowAttendanceChart] = useState<boolean>(true);
@@ -5522,6 +6022,94 @@ export default function TeacherStatisticsPage() {
   const currentYear = new Date().getFullYear();
   const isPastYear = selectedYear < currentYear;
 
+  // 🚀 OPTIMIZACIÓN SQL: Usar estadísticas precomputadas desde la API como fuente principal
+  const statsAPI = useStatsLegacyFormat(selectedYear);
+
+  // Fallback a snapshots locales solo si la API no tiene datos (migración gradual)
+  const [fallbackKPIs, setFallbackKPIs] = useState<{ year: number; attendancePct?: number; studentsCount?: number; approvedCount?: number; failedCount?: number; overallAvgPct?: number } | null>(null);
+  const [fallbackStats, setFallbackStats] = useState<{ year: number; attendanceMonthly?: Record<string,{present:number;total:number}>; sectionAgg?: Array<{courseId:string|null;sectionId:string|null;present:number;total:number}> } | null>(null);
+  
+  // Datos finales: priorizar API, usar snapshots como fallback
+  const preloadKPIs = statsAPI.kpis || fallbackKPIs;
+  const preloadStats = {
+    year: selectedYear,
+    attendanceMonthly: Object.keys(statsAPI.attendanceMonthly || {}).length > 0 ? statsAPI.attendanceMonthly : fallbackStats?.attendanceMonthly,
+    sectionAgg: (statsAPI.sectionAgg || []).length > 0 ? statsAPI.sectionAgg : fallbackStats?.sectionAgg
+  };
+  
+  // Exponer snapshot stats para hooks internos (lectura solamente)  
+  const preloadStatsGlobal = preloadStats;
+
+  // Cargar snapshots locales como fallback SOLO al cambiar año (evitar bucles infinitos)
+  useEffect(() => {
+    try {
+      const y = selectedYear;
+      
+      // Cargar snapshots locales inmediatamente (sin esperar API)
+      const snap = readKPIsSnapshot(y);
+      if (snap) setFallbackKPIs({
+        year: y,
+        attendancePct: snap.attendancePct,
+        studentsCount: snap.studentsCount,
+        approvedCount: snap.approvedCount,
+        failedCount: snap.failedCount,
+        overallAvgPct: snap.overallAvgPct
+      });
+      
+      // Si falta studentsCount en el snapshot, calcularlo rápido desde el catálogo por año
+      const ensureStudentsCount = () => {
+        try {
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          let count = 0;
+          try {
+            const students = LocalStorageManager.getStudentsForYear?.(y) || [];
+            if (Array.isArray(students)) count = students.length;
+          } catch {}
+          if (count === 0) {
+            const globalUsers = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
+            if (Array.isArray(globalUsers)) count = globalUsers.filter((u: any) => (u?.role === 'student' || u?.role === 'estudiante')).length;
+          }
+          if (count > 0) {
+            setFallbackKPIs(prev => ({ ...(prev || { year: y }), studentsCount: count }));
+            // Persistir en snapshot para futuras cargas instantáneas
+            writeKPIsSnapshot(y, { studentsCount: count });
+          }
+        } catch {}
+      };
+      if (!snap?.studentsCount) ensureStudentsCount();
+
+      const s = readStatsSnapshot(y);
+      if (s) setFallbackStats({ year: y, attendanceMonthly: s.attendanceMonthly, sectionAgg: s.sectionAgg });
+
+    } catch {}
+  }, [selectedYear]);
+
+  // Listeners para eventos de cambio de usuarios (efecto separado para evitar re-renders)
+  useEffect(() => {
+    const y = selectedYear;
+    
+    // Refrescar studentsCount cuando cambien usuarios/asignaciones
+    const onUsersChanged = () => {
+      try {
+        const { LocalStorageManager } = require('@/lib/education-utils');
+        const arr = LocalStorageManager.getStudentsForYear?.(y) || [];
+        const count = Array.isArray(arr) && arr.length ? arr.length : (JSON.parse(localStorage.getItem('smart-student-users')||'[]').filter((u:any)=>u?.role==='student' || u?.role==='estudiante').length || 0);
+        if (count > 0) {
+          setFallbackKPIs(prev => ({ ...(prev || { year: y }), studentsCount: count }));
+          writeKPIsSnapshot(y, { studentsCount: count });
+        }
+      } catch {}
+    };
+    
+    window.addEventListener('usersUpdated', onUsersChanged as any);
+    window.addEventListener('studentAssignmentsChanged', onUsersChanged as any);
+    
+    return () => {
+      try { window.removeEventListener('usersUpdated', onUsersChanged as any); } catch {}
+      try { window.removeEventListener('studentAssignmentsChanged', onUsersChanged as any); } catch {}
+    };
+  }, [selectedYear]);
+
   // Cargar calificaciones SQL para el año seleccionado cuando haya conexión
   useEffect(() => {
     let mounted = true;
@@ -5546,6 +6134,78 @@ export default function TeacherStatisticsPage() {
     return new Date().getFullYear() - 1;
   });
 
+  // Condición de preparación de datos para cerrar loader (esperar TODO lo base)
+  // Listo cuando:
+  // - no hay SQL, o
+  // - ya tenemos calificaciones del año seleccionado y, si el gráfico de periodo muestra NOTAS,
+  //   también tenemos las calificaciones del año de periodo (cuando difiere del seleccionado).
+  const sqlGradesReady = !isSQLConnected || (
+    sqlGradesByYear[selectedYear] !== undefined &&
+    (
+      comparisonType !== 'notas' ||
+      periodYear === selectedYear ||
+      sqlGradesByYear[periodYear] !== undefined
+    )
+  );
+  const sqlAttendanceReady = !isAttendanceSQLConnected || (
+    sqlAttendanceByYear[selectedYear] !== undefined && (periodYear === selectedYear || sqlAttendanceByYear[periodYear] !== undefined)
+  );
+  // API lista si dejó de cargar y tiene contenido explícito
+  const apiKpisReady = Boolean(!statsAPI.loading && statsAPI.kpis && (statsAPI.kpis as any).year === selectedYear);
+  const apiStatsReady = Boolean(
+    !statsAPI.loading && (
+      (statsAPI.attendanceMonthly && Object.keys(statsAPI.attendanceMonthly).length > 0) ||
+      ((statsAPI.sectionAgg || []).length > 0)
+    )
+  );
+  // Fallbacks locales con contenido
+  const fallbackKpisReady = Boolean(fallbackKPIs && fallbackKPIs.year === selectedYear);
+  const fallbackStatsReady = Boolean(
+    (fallbackStats?.attendanceMonthly && Object.keys(fallbackStats.attendanceMonthly || {}).length > 0) ||
+    ((fallbackStats?.sectionAgg || []).length > 0)
+  );
+  const apiOrFallbackReady = (apiKpisReady || apiStatsReady) || (fallbackKpisReady || fallbackStatsReady);
+  const initialDataReady = sqlGradesReady && sqlAttendanceReady && apiOrFallbackReady;
+
+  // Inicializar loader solo al montar por primera vez
+  useEffect(() => {
+    if (hasShownLoaderRef.current) return;
+    hasShownLoaderRef.current = true;
+    setShowLoader(true);
+    setLoadProgress(0);
+    // Incremento suave hasta ~80%
+    loaderIntervalRef.current = window.setInterval(() => {
+      setLoadProgress(prev => Math.min(prev + (2 + Math.random() * 6), 80));
+    }, 90);
+    // Fallback de seguridad: auto-cerrar en 6s aunque no detecte ready
+    loaderTimeoutRef.current = window.setTimeout(() => {
+      setLoadProgress(100);
+      setTimeout(() => setShowLoader(false), 400);
+    }, 6000);
+    return () => {
+      if (loaderIntervalRef.current) { window.clearInterval(loaderIntervalRef.current); loaderIntervalRef.current = null; }
+      if (loaderTimeoutRef.current) { window.clearTimeout(loaderTimeoutRef.current); loaderTimeoutRef.current = null; }
+    };
+  }, []);
+
+  // Cuando los datos clave están listos, completar al 100% y ocultar
+  useEffect(() => {
+    if (!showLoader || !initialDataReady) return;
+    if (loaderIntervalRef.current) { window.clearInterval(loaderIntervalRef.current); loaderIntervalRef.current = null; }
+    if (loaderTimeoutRef.current) { window.clearTimeout(loaderTimeoutRef.current); loaderTimeoutRef.current = null; }
+    const fin = window.setInterval(() => {
+      setLoadProgress(prev => {
+        if (prev >= 100) {
+          window.clearInterval(fin);
+          setTimeout(() => setShowLoader(false), 300);
+          return 100;
+        }
+        return Math.min(prev + 5, 100);
+      });
+    }, 40);
+    return () => window.clearInterval(fin);
+  }, [initialDataReady, showLoader]);
+
   // Cargar asistencia SQL para años relevantes (selectedYear y periodYear)
   useEffect(() => {
     let mounted = true;
@@ -5567,6 +6227,32 @@ export default function TeacherStatisticsPage() {
     window.addEventListener('sqlAttendanceUpdated', onSQL as any);
     return () => { mounted = false; window.removeEventListener('sqlAttendanceUpdated', onSQL as any); };
   }, [isAttendanceSQLConnected, getAttendanceByYear, selectedYear, periodYear]);
+
+  // Cargar calificaciones SQL también para el año de Periodo cuando se muestre "Calificaciones - Periodo"
+  useEffect(() => {
+    let mounted = true;
+    const loadGradesForPeriod = async (y: number) => {
+      if (!isSQLConnected) return;
+      try {
+        const arr = await getGradesByYear(y);
+        if (mounted) {
+          setSqlGradesByYear(prev => ({ ...prev, [y]: Array.isArray(arr) ? arr : [] }));
+        }
+      } catch {}
+    };
+    // Solo tiene sentido si el gráfico inferior está en modo notas y el año de periodo difiere
+    if (comparisonType === 'notas' && periodYear !== selectedYear) {
+      loadGradesForPeriod(periodYear);
+    }
+    const onSQL = (e: any) => {
+      const y = Number(e?.detail?.year || periodYear);
+      if (comparisonType === 'notas' && Number.isFinite(y) && (y === periodYear)) {
+        loadGradesForPeriod(y);
+      }
+    };
+    window.addEventListener('sqlGradesUpdated', onSQL as any);
+    return () => { mounted = false; window.removeEventListener('sqlGradesUpdated', onSQL as any); };
+  }, [isSQLConnected, getGradesByYear, comparisonType, periodYear, selectedYear]);
 
   // Sincronizar periodYear con selectedYear cuando se inicializa el componente
   // NOTA: Comentado para mantener periodYear independiente por defecto
@@ -5745,7 +6431,8 @@ export default function TeacherStatisticsPage() {
   skipAttendanceProcessing: !showAttendanceChart,
   skipComparisonProcessing: !showComparisonChart,
     },
-    selectedYear
+    selectedYear,
+    preloadStats
   );
 
   const t = (key: string, fallback?: string) => {
@@ -7223,7 +7910,18 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
   };
 
   return (
-    <div id="teacher-stats-container" className="space-y-6">
+    <div className="relative">
+      {showLoader && (
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-xl border border-border bg-background/90 shadow-xl p-6 text-center">
+            <div className="text-sm text-muted-foreground mb-2">{t('loadingStatistics','Cargando estadísticas')}</div>
+            <div className="text-3xl font-bold mb-4">{Math.round(loadProgress)}%</div>
+            <Progress value={loadProgress} className="h-2" />
+            <div className="text-[11px] text-muted-foreground mt-2">{t('pleaseWaitData','Preparando tarjetas y gráficos...')}</div>
+          </div>
+        </div>
+      )}
+      <div id="teacher-stats-container" className={`space-y-6 transition-all duration-300 ${showLoader ? 'blur-sm opacity-70 pointer-events-none select-none scale-[0.99]' : ''}`} aria-busy={showLoader}>
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
@@ -7575,9 +8273,19 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             <div className="p-2 rounded-lg bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
               <Users className="w-6 h-6" />
             </div>
-            <div>
-              <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{dynamicKPIs.studentsCount}</div>
+            <div className="flex-1">
+              <div className="flex items-center justify-between">
+                <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{dynamicKPIs.studentsCount ?? preloadKPIs?.studentsCount ?? '—'}</div>
+                {statsAPI.cached && (
+                  <Badge variant="outline" className="text-[8px] px-1 py-0 h-auto bg-green-50 text-green-600 border-green-200 dark:bg-green-900/20 dark:text-green-300 dark:border-green-800 ml-1">
+                    📋 Cache
+                  </Badge>
+                )}
+              </div>
               <div className="text-[11px] tracking-wide text-muted-foreground uppercase">{t('students','Estudiantes')}</div>
+              {statsAPI.loading && (
+                <div className="text-[9px] text-blue-500 animate-pulse mt-1">Cargando datos optimizados...</div>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -7688,7 +8396,7 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                 <CheckCircle2 className="w-6 h-6" />
               </div>
               <div>
-                <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{`${dynamicKPIs.attendancePct.toFixed(2)}%`}</div>
+                <div className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-300">{typeof dynamicKPIs.attendancePct === 'number' ? `${dynamicKPIs.attendancePct.toFixed(2)}%` : (typeof preloadKPIs?.attendancePct === 'number' ? `${preloadKPIs.attendancePct.toFixed(2)}%` : '—')}</div>
                 <div className="text-[11px] tracking-wide text-muted-foreground uppercase flex flex-col leading-tight">
                   <span>{t('cardAttendanceTitle','Asistencia')}</span>
                   {typeof dynamicKPIs.attendanceDaysPeriodTotal === 'number' && (
@@ -7884,11 +8592,15 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             <CardTitle className="text-sm font-medium text-muted-foreground">{t('topStudentAvg', 'Promedio Estudiantes Destacados')}</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-5xl font-extrabold text-fuchsia-300">
-              {user?.role === 'admin'
-                ? (typeof studentAgg.standoutAvgPct === 'number' ? `${studentAgg.standoutAvgPct.toFixed(1)}%` : '—')
-                : (typeof stats.topStudentAvg20 === 'number' ? `${(stats.topStudentAvg20*5).toFixed(1)}%` : '—')}
-            </div>
+            {prioritizeCharts ? (
+              <div className="h-12 rounded-md bg-muted/40 animate-pulse" />
+            ) : (
+              <div className="text-5xl font-extrabold text-fuchsia-300">
+                {user?.role === 'admin'
+                  ? (typeof studentAgg.standoutAvgPct === 'number' ? `${studentAgg.standoutAvgPct.toFixed(1)}%` : '—')
+                  : (typeof stats.topStudentAvg20 === 'number' ? `${(stats.topStudentAvg20*5).toFixed(1)}%` : '—')}
+              </div>
+            )}
             {user?.role === 'admin' && kpiAllowedFiltersOnly && (()=>{
               const filterParts: string[] = [];
               if (semester !== 'all') filterParts.push(semester === 'S1' ? t('firstSemester','1er Semestre') : t('secondSemester','2do Semestre'));
@@ -7899,7 +8611,9 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
               const baseLine = studentAgg && (studentAgg as any).standoutIsFallbackTop
                 ? t('bestAvailableAvgNoStandouts','Mejor promedio disponible • Sin destacados ≥ 90%')
                 : `${t('gte90','≥ 90%')} • ${t('standouts','Destacados')}: ${studentAgg.standoutCount}`;
-              return (
+              return prioritizeCharts ? (
+                <div className="mt-2 h-8 rounded bg-muted/30 animate-pulse" />
+              ) : (
                 <div className="mt-1 text-xs text-muted-foreground leading-snug">
                   <div className="whitespace-nowrap overflow-hidden text-ellipsis">{baseLine}</div>
                   {filterParts.length > 0 && (
@@ -7929,6 +8643,7 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
               year={selectedYear}
               sqlAttendanceByYear={sqlAttendanceByYear}
               isAttendanceSQLConnected={isAttendanceSQLConnected}
+              preloadStats={preloadStats}
               onChangePeriod={(p)=> setPeriod(p)}
               titleSummary={(() => {
                 // Objetivo: "2do Semestre • 1ro Básico A" evitando repetir Nivel si ya está en el nombre del curso.
@@ -8027,7 +8742,14 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             </CardTitle>
           </CardHeader>
           <CardContent className="flex-1 overflow-y-auto">
-            {isGeneratingInsights ? (
+            {prioritizeCharts ? (
+              <div className="space-y-2">
+                <div className="h-4 w-3/4 bg-muted/30 rounded animate-pulse" />
+                <div className="h-4 w-2/3 bg-muted/30 rounded animate-pulse" />
+                <div className="h-4 w-4/5 bg-muted/30 rounded animate-pulse" />
+                <div className="h-4 w-1/2 bg-muted/30 rounded animate-pulse" />
+              </div>
+            ) : isGeneratingInsights ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <RefreshCw className="h-4 w-4 animate-spin" />
                 {translate('processingInsights')}
@@ -8089,6 +8811,8 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
             isSQLConnected={isSQLConnected}
             sqlAttendance={sqlAttendanceByYear}
             isAttendanceSQLConnected={isAttendanceSQLConnected}
+            preloadStats={preloadStats}
+            loaderDone={!showLoader}
           />
         )}
 
@@ -8270,5 +8994,6 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
         </div>
       )}
     </div>
+  </div>
   );
 }

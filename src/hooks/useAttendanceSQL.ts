@@ -5,6 +5,8 @@ import { useToast } from '@/hooks/use-toast';
 import { isSupabaseEnabled } from '@/lib/sql-config';
 import { sqlDB } from '@/lib/idb-sql';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
+import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
+import { writeStatsSnapshot, mergeMonthly, mergeSections } from '@/lib/stats-snapshot';
 
 export type UploadPhase = 'conectando' | 'procesando' | 'finalizando' | 'completado' | 'error';
 
@@ -54,6 +56,8 @@ export function useAttendanceSQL() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [attendanceCount, setAttendanceCount] = useState<{ year: number; count: number } | null>(null);
   const [totalAttendance, setTotalAttendance] = useState<number>(0);
+  // Throttle para evitar re-renders excesivos durante cargas masivas
+  const lastUploadUpdateRef = useRef<number>(0);
 
   useEffect(() => {
     (async () => {
@@ -110,61 +114,175 @@ export function useAttendanceSQL() {
   const resetDeleteProgress = useCallback(() => setDeleteProgress(null), []);
 
   const uploadAttendanceToSQL = useCallback(async (rows: AttendanceRecord[]) => {
+    // Versión ultra-rápida: lotes grandes adaptativos, concurrencia controlada y throttling de UI
     if (!rows || rows.length === 0) return true;
     if (isUploading) return false;
     setIsUploading(true);
     try {
       if (!isConnected) await checkConnection();
+
       const startTime = Date.now();
-      let success = 0, errors = 0;
-      // Optimizado: lotes más grandes para máximo rendimiento
-      const batchSize = isSupabaseEnabled() ? 8000 : 1500;
-      setUploadProgress({ current: 0, total: rows.length, phase: 'conectando', logs: ['🔌 Conectando a SQL...'], errors: 0, success: 0, startTime, elapsedTime: 0 });
-      await new Promise(r => setTimeout(r, 100));
-      setUploadProgress(prev => prev && ({ ...prev, phase: 'procesando', logs: [...prev.logs, '� Carga masiva optimizada iniciada...'] }));
-      // Bucle con tamaño de lote adaptativo (sólo relevante para IndexedDB)
-      let i = 0;
-      let dynamicBatch = batchSize;
-      let lote = 0;
-      while (i < rows.length) {
-        const remaining = rows.length - i;
-        const size = Math.min(dynamicBatch, remaining);
-        const batch = rows.slice(i, i + size);
-        lote++;
-        try {
-          await attendanceAPI.insertAttendance(batch);
-          success += batch.length;
-          i += size;
-          setUploadProgress(prev => prev && ({ ...prev, current: i, success, elapsedTime: Date.now() - startTime, logs: [...prev.logs, `✅ Lote ${lote}: ${batch.length} reg/s`] }));
-          // Pausa mínima optimizada
-          await new Promise(r => setTimeout(r, isSupabaseEnabled() ? 1 : 5));
-        } catch (e: any) {
-          const msg = e?.message || String(e);
-          // Auto-ajuste más agresivo para IndexedDB
-          if (!isSupabaseEnabled() && /transaction is not active/i.test(msg) && dynamicBatch > 50) {
-            dynamicBatch = Math.max(50, Math.floor(dynamicBatch * 0.7));
-            setUploadProgress(prev => prev && ({ ...prev, elapsedTime: Date.now() - startTime, logs: [...prev.logs, `⚠️ Auto-ajuste a ${dynamicBatch} registros por lote`] }));
-            await new Promise(r => setTimeout(r, 10));
-            continue;
+      let success = 0, errors = 0, processed = 0;
+
+      // Parámetros adaptativos
+      const useSupabase = isSupabaseEnabled();
+      const BATCH = useSupabase ? 20000 : 5000; // grandes para minimizar llamadas
+      const CONCURRENCY = useSupabase ? 4 : 1; // supabase tolera más concurrencia
+      const LOG_EVERY_MS = 600; // reducir spam de logs
+      const MAX_LOGS = 120; // mantener liviano el modal
+
+      const pushLog = (prev: UploadProgress | null, msg: string): string[] => {
+        if (!prev) return [msg];
+        const next = [...prev.logs, msg];
+        if (next.length > MAX_LOGS) next.splice(0, next.length - MAX_LOGS);
+        return next;
+      };
+
+      setUploadProgress({
+        current: 0,
+        total: rows.length,
+        phase: 'conectando',
+        logs: ['🔌 Conectando a base de datos SQL...'],
+        errors: 0,
+        success: 0,
+        startTime,
+        elapsedTime: 0
+      });
+
+      // Breve respiro para render inicial
+      await new Promise(r => setTimeout(r, 150));
+
+      setUploadProgress(prev => prev && ({
+        ...prev,
+        phase: 'procesando',
+        logs: pushLog(prev, `� Carga de asistencia iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY} (${useSupabase ? 'Supabase' : 'IndexedDB'})`)
+      }));
+
+      // Helpers de chunking y pool de concurrencia
+      const chunks: AttendanceRecord[][] = [];
+      for (let i = 0; i < rows.length; i += BATCH) chunks.push(rows.slice(i, i + BATCH));
+
+      let nextChunkIdx = 0;
+      const runOne = async (workerId: number) => {
+        while (true) {
+          const idx = nextChunkIdx++;
+          if (idx >= chunks.length) return;
+          const batch = chunks[idx];
+          try {
+            await attendanceAPI.insertAttendance(batch);
+            success += batch.length;
+          } catch (e: any) {
+            errors += batch.length;
+          } finally {
+            processed += batch.length;
+            const now = Date.now();
+            // Throttle UI updates
+            if (now - (lastUploadUpdateRef.current || 0) > LOG_EVERY_MS || processed === rows.length) {
+              lastUploadUpdateRef.current = now;
+              const loteMsg = `✔️ Lote ${idx + 1}/${chunks.length}: ${batch.length} regs (ok: ${success}, err: ${errors})`;
+              setUploadProgress(prev => prev && ({
+                ...prev,
+                current: processed,
+                success,
+                errors,
+                elapsedTime: now - startTime,
+                logs: pushLog(prev, loteMsg)
+              }));
+              // Ceder un micro-respiro al event loop
+              await new Promise(r => setTimeout(r, 0));
+            }
           }
-          // Contabilizamos como error y avanzamos
-          errors += batch.length;
-          i += size;
-          setUploadProgress(prev => prev && ({ ...prev, current: i, errors, elapsedTime: Date.now() - startTime, logs: [...prev.logs, `❌ Error lote ${lote}: ${msg.slice(0, 50)}...`] }));
-          await new Promise(r => setTimeout(r, 5));
         }
-      }
-      setUploadProgress(prev => prev && ({ ...prev, phase: 'completado', current: rows.length, elapsedTime: Date.now() - startTime, logs: [...prev.logs, `🎉 Asistencia subida: ${success} ok, ${errors} errores`] }));
+      };
+
+      // Ejecutar el pool
+      const workers: Promise<void>[] = [];
+      for (let w = 0; w < CONCURRENCY; w++) workers.push(runOne(w));
+      await Promise.all(workers);
+
+      setUploadProgress(prev => prev && ({
+        ...prev,
+        phase: 'completado',
+        current: rows.length,
+        elapsedTime: Date.now() - startTime,
+        logs: pushLog(prev, `✅ Carga completada: ${success} ok, ${errors} errores`)
+      }));
+
       // Actualizar contadores (año inferido del primer registro)
       const y = rows[0]?.year ? Number(rows[0].year) : new Date().getFullYear();
-      await countByYear(y);
-      await countAll();
-      try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: y, added: success } })); } catch {}
-      toast({ title: 'Asistencia SQL cargada', description: `${success} registros`, variant: 'default' });
+      await Promise.all([countByYear(y), countAll()]);
+
+      // Escribir snapshot rápido para Estadísticas: KPI + agregados mínimos para gráficos
+      try {
+        const yearRows = rows.filter(r => Number(r.year) === Number(y));
+        const totalYear = yearRows.length || rows.length;
+        const presentYear = yearRows.reduce((acc, r) => acc + ((r.present === true || r.status === 'present') ? 1 : 0), 0);
+        const attendancePct = totalYear > 0 ? (presentYear / totalYear) * 100 : undefined;
+        writeKPIsSnapshot(y, { year: y, lastUpdated: Date.now(), attendancePct });
+
+        // Agregados mensuales y por sección para precargar gráficos
+        const monthly: Record<string, { present: number; total: number }> = {};
+        const sections: Array<{ courseId: string | null; sectionId: string | null; present: number; total: number }> = [];
+        const secMap = new Map<string, { courseId: string | null; sectionId: string | null; present: number; total: number }>();
+        for (const r of yearRows) {
+          const ts = (() => {
+            const v = (r as any).timestamp || r.date || (r as any).when;
+            if (!v) return 0;
+            if (typeof v === 'number') return v;
+            if (typeof v === 'string') {
+              if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return new Date(v + 'T00:00:00').getTime();
+              if (/^\d{2}-\d{2}-\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('-').map(Number); return new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+              if (/^\d{2}\/\d{2}\/\d{4}$/.test(v)) { const [dd,mm,yyyy] = v.split('/').map(Number); return new Date(yyyy,(mm||1)-1,dd||1).getTime(); }
+              const t = Date.parse(v); return Number.isNaN(t) ? 0 : t;
+            }
+            return 0;
+          })();
+          if (!ts) continue;
+          const d = new Date(ts);
+          const ym = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+          const isPresent = (r.present === true || r.status === 'present');
+          const m = monthly[ym] || { present: 0, total: 0 };
+          monthly[ym] = { present: m.present + (isPresent ? 1 : 0), total: m.total + 1 };
+
+          const key = `${r.courseId || ''}:${r.sectionId || ''}`;
+          const prev = secMap.get(key) || { courseId: r.courseId || null, sectionId: r.sectionId || null, present: 0, total: 0 };
+          prev.present += isPresent ? 1 : 0;
+          prev.total += 1;
+          secMap.set(key, prev);
+        }
+        sections.push(...Array.from(secMap.values()));
+        // Guardar fusionando con snapshot previo (por si hay cargas parciales)
+        writeStatsSnapshot(y, {
+          year: y,
+          attendanceMonthly: monthly,
+          sectionAgg: sections,
+          lastUpdated: Date.now()
+        });
+      } catch {}
+
+      // NUEVO: avisar al servidor que refresque agregados SQL (rápido)
+      try {
+        await fetch('/api/stats/rebuild', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ year: y, what: ['attendance'] })
+        }).catch(() => {});
+      } catch {}
+
+      try {
+        window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: y, added: success, total: success } }));
+      } catch {}
+
+      toast({ title: 'Carga SQL completada', description: `${success} asistencias subidas`, variant: 'default' });
       return true;
     } catch (e: any) {
-      setUploadProgress(prev => prev && ({ ...prev, phase: 'error', logs: [...(prev?.logs||[]), `❌ ${e?.message||'Error'}`], elapsedTime: prev ? Date.now() - prev.startTime : 0 }));
-      toast({ title: 'Error al cargar asistencia', description: e?.message || 'No se pudo cargar', variant: 'destructive' });
+      setUploadProgress(prev => prev && ({
+        ...prev,
+        phase: 'error',
+        logs: [...(prev?.logs || []), `❌ ${e?.message || 'Error en carga'}`],
+        elapsedTime: prev ? (Date.now() - prev.startTime) : 0
+      }));
+      toast({ title: 'Error en carga SQL', description: e?.message || 'Revisa la conexión y el archivo', variant: 'destructive' });
       return false;
     } finally {
       setIsUploading(false);
@@ -261,6 +379,21 @@ export function useAttendanceSQL() {
     }
   }, [isConnected, checkConnection, countAll, toast]);
 
+  // NUEVO: obtener stats precomputados del servidor (rápido)
+  const getPrecomputedStats = useCallback(async (year: number) => {
+    try {
+      const response = await fetch(`/api/stats/summary?year=${year}`);
+      if (response.ok) {
+        const data = await response.json();
+        return data;
+      }
+      return null;
+    } catch (e) {
+      console.warn('Failed to fetch precomputed stats:', e);
+      return null;
+    }
+  }, []);
+
   return {
     // estado
     isConnected,
@@ -284,6 +417,7 @@ export function useAttendanceSQL() {
     upsertAttendance,
     getStorageInfo,
     clearAllAttendance,
+    getPrecomputedStats,
   };
 }
 

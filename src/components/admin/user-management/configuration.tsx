@@ -3361,6 +3361,7 @@ export default function Configuration() {
         // Fallback: procesar de forma batcheada como antes
         let created = 0;
         let errorsCount = 0;
+        const upserts: any[] = [];
         const normalize = (s: string) => String(s || '')
           .toLowerCase()
           .normalize('NFD').replace(/[ -\u036f]/g, '')
@@ -3469,16 +3470,18 @@ export default function Configuration() {
             };
             if (dupIndex >= 0) {
               attendance[dupIndex] = record;
+              upserts.push(record);
             } else {
               attendance.push(record);
               attIndex.set(key, attendance.length - 1);
               created++;
+              upserts.push(record);
             }
           }
           setAttendanceProgress({ current: end, total, created, errors: errorsCount });
           await new Promise(res => setTimeout(res, 0));
         }
-        return { created, errorsCount };
+        return { created, errorsCount, upserts };
       };
 
   let resultCreated = 0;
@@ -3495,25 +3498,52 @@ export default function Configuration() {
             const { created, errors, results } = evt.data;
             resultCreated = created || 0;
             resultErrors = errors || 0;
-            // Merge results en O(1) por clave
-            for (const item of results as any[]) {
-              const { key, record } = item;
-              const dupIndex = attIndex.has(key) ? (attIndex.get(key) as number) : -1;
-              if (dupIndex >= 0) {
-                attendance[dupIndex] = record;
-              } else {
-                attendance.push(record);
-                attIndex.set(key, attendance.length - 1);
+            // Subir directamente a SQL solo los registros procesados
+            (async () => {
+              try {
+                const toSQL = (results as any[]).map(({ record }) => ({
+                  ...record,
+                  year: Number(String(record.date).slice(0,4)),
+                  present: record.status === 'present'
+                }));
+                const yearFromData = toSQL[0]?.year || inferYearFromRows(rows) || selectedYear;
+                setShowAttendanceSQLModal(true);
+                await uploadAttendanceToSQL(toSQL as any);
+                await countAttendanceByYear(yearFromData);
+                await countAllAttendance();
+                try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: yearFromData, added: toSQL.length } })); } catch {}
+              } catch (e) {
+                console.warn('No se pudo subir asistencia a SQL (worker):', e);
+              } finally {
+                setShowAttendanceProgress(false);
+                try { (event as any).target.value = ''; } catch {}
               }
-            }
-            finalize();
+            })();
+            cleanup();
           } else if (type === 'error') {
             console.warn('Worker error, usar fallback principal:', evt.data?.message);
             cleanup();
-            runOnMainThreadFallback().then(({ created, errorsCount }) => {
+            runOnMainThreadFallback().then(async ({ created, errorsCount, upserts }) => {
               resultCreated = created;
               resultErrors = errorsCount;
-              finalize();
+              try {
+                const toSQL = upserts.map(r => ({
+                  ...r,
+                  year: Number(String(r.date).slice(0,4)),
+                  present: r.status === 'present'
+                }));
+                const yearFromData = toSQL[0]?.year || inferYearFromRows(rows) || selectedYear;
+                setShowAttendanceSQLModal(true);
+                await uploadAttendanceToSQL(toSQL as any);
+                await countAttendanceByYear(yearFromData);
+                await countAllAttendance();
+                try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: yearFromData, added: toSQL.length } })); } catch {}
+              } catch (e) {
+                console.warn('No se pudo subir asistencia a SQL (fallback tras worker):', e);
+              } finally {
+                setShowAttendanceProgress(false);
+                try { (event as any).target.value = ''; } catch {}
+              }
             });
           }
         };
@@ -3547,14 +3577,12 @@ export default function Configuration() {
         // Enviar payload
         w.postMessage({ rows, studentsSlim, coursesSlim, sectionsSlim, batchSize: 5000 });
       } else {
-  const { created, errorsCount } = await runOnMainThreadFallback();
+  const { created, errorsCount, upserts } = await runOnMainThreadFallback();
         resultCreated = created;
         resultErrors = errorsCount;
         try {
-          const yearFromData = inferYearFromRows(rows) || selectedYear;
-          const toSQL = attendance
-            .filter(a => String(a?.date || '').startsWith(String(yearFromData) + '-'))
-            .map(a => ({ ...a, year: Number(String(a.date).slice(0,4)) }));
+          const toSQL = upserts.map(r => ({ ...r, year: Number(String(r.date).slice(0,4)), present: r.status === 'present' }));
+          const yearFromData = toSQL[0]?.year || inferYearFromRows(rows) || selectedYear;
           setShowAttendanceSQLModal(true);
           await uploadAttendanceToSQL(toSQL as any);
           await countAttendanceByYear(yearFromData);
@@ -3564,7 +3592,7 @@ export default function Configuration() {
           console.warn('No se pudo subir asistencia a SQL (fallback principal):', e);
         } finally {
           setShowAttendanceProgress(false);
-          try { event.target.value = ''; } catch {}
+          try { (event as any).target.value = ''; } catch {}
         }
       }
     } catch (e) {
@@ -6194,7 +6222,7 @@ export default function Configuration() {
   </Dialog>
   </div>
 
-  {/* Todos los Usuarios del Sistema (ubicado al final) */}
+      {/* Todos los Usuarios del Sistema (ubicado al final) */}
       <UserManagementSection 
         showCreateUserDialog={showCreateUserDialog}
         setShowCreateUserDialog={setShowCreateUserDialog}

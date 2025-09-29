@@ -3,6 +3,8 @@ import { useToast } from '@/hooks/use-toast';
 import { sqlDB } from '@/lib/idb-sql';
 import { isSupabaseEnabled } from '@/lib/sql-config';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
+import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
+import { getGradingConfig } from '@/lib/grading';
 
 export type UploadPhase = 'conectando' | 'procesando' | 'finalizando' | 'completado' | 'error';
 
@@ -257,6 +259,32 @@ export function useGradesSQL() {
       const currentYear = new Date().getFullYear();
       await updateCountersAfterUpload(currentYear);
       setIsConnected(true);
+
+      // Guardar snapshot enriquecido para precarga de Estadísticas: aprobados, reprobados, promedio global
+      try {
+        // Obtener calificaciones del año para computar KPIs inmediatamente
+        const { grades } = await sqlDatabase.getGradesByYear(currentYear);
+        let approvedCount = 0;
+        let failedCount = 0;
+        let sumPct = 0;
+        let n = 0;
+        const pass = getGradingConfig().passPercent ?? 60;
+        for (const g of grades as any[]) {
+          const raw = typeof g.score === 'number' ? g.score : (typeof g.grade === 'number' ? g.grade : undefined);
+          if (raw == null) continue;
+          const pct = raw <= 1 ? raw * 100 : Number(raw);
+          if (!Number.isFinite(pct)) continue;
+          n++; sumPct += pct;
+          if (pct >= pass) approvedCount++; else failedCount++;
+        }
+        const overallAvgPct = n > 0 ? (sumPct / n) : undefined;
+        writeKPIsSnapshot(currentYear, {
+          year: currentYear,
+          approvedCount,
+          failedCount,
+          overallAvgPct,
+        });
+      } catch {}
 
       // Disparar evento para otras pestañas
       window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
