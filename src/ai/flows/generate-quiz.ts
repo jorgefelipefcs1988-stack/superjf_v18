@@ -11,8 +11,124 @@
  * - GenerateQuizOutput - The return type for the generateQuiz function (formatted HTML string).
  */
 
-import {ai} from '@/ai/genkit';
-import {z} from 'genkit';
+import { ai } from '@/ai/genkit';
+import { z } from 'genkit';
+import { bookPDFs } from '@/lib/books-data';
+
+// PDF processing (server-side)
+// Using pdfjs-dist in Node/Edge can be tricky; we defensively import and cap sizes.
+async function extractTextFromPdfBuffer(buf: ArrayBuffer): Promise<string[]> {
+  try {
+    // Dynamic imports to avoid SSR bundling issues
+    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+    // @ts-ignore
+    const pdfjsLib = await import('pdfjs-dist/build/pdf.mjs');
+    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+    // @ts-ignore
+    const pdfjsWorker = await import('pdfjs-dist/build/pdf.worker.min.mjs');
+  // Nota: pdfjs-dist en Node puede requerir configuración específica del worker; en Edge Runtime se ignora.
+  // @ts-ignore
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+    const loadingTask = pdfjsLib.getDocument({ data: buf });
+    const pdf = await loadingTask.promise;
+    const pages: string[] = [];
+    const maxPages = Math.min(pdf.numPages || 0, 200);
+    for (let i = 1; i <= maxPages; i++) {
+      try {
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        const text = (content.items || [])
+          .map((it: any) => (typeof it?.str === 'string' ? it.str : ''))
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        pages.push(text);
+      } catch {
+        pages.push('');
+      }
+      // Soft cap: stop early if collected enough text
+      const totalChars = pages.reduce((a, b) => a + b.length, 0);
+      if (totalChars > 150_000) break;
+    }
+    return pages;
+  } catch (e) {
+    console.warn('[generate-quiz] PDF extract failed:', e);
+    return [];
+  }
+}
+
+function toDriveDownloadUrl(entry: { pdfUrl?: string; driveId?: string }): string | null {
+  if (entry?.driveId) return `https://drive.google.com/uc?export=download&id=${entry.driveId}`;
+  if (entry?.pdfUrl) {
+    // Convert /file/d/<id>/view?usp=... to direct download
+    const m = entry.pdfUrl.match(/\/file\/d\/([^/]+)\/view/);
+    if (m && m[1]) return `https://drive.google.com/uc?export=download&id=${m[1]}`;
+    return entry.pdfUrl;
+  }
+  return null;
+}
+
+async function fetchPdfArrayBuffer(url: string): Promise<ArrayBuffer | null> {
+  try {
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    return await resp.arrayBuffer();
+  } catch (e) {
+    console.warn('[generate-quiz] fetch PDF failed:', e);
+    return null;
+  }
+}
+
+function selectRelevantContext(pages: string[], topic: string, subjectHint?: string, maxChars = 8000): { context: string; usedPageIndexes: number[] } {
+  if (!pages?.length) return { context: '', usedPageIndexes: [] };
+  const terms = (topic.toLowerCase().split(/[^a-záéíóúñü0-9]+/i).filter(Boolean));
+  const subjectTerms = subjectHint ? subjectHint.toLowerCase().split(/[^a-záéíóúñü0-9]+/i).filter(Boolean) : [];
+  const scorePage = (txt: string) => {
+    const low = txt.toLowerCase();
+    let s = 0;
+    terms.forEach(t => { if (t && low.includes(t)) s += 3; });
+    subjectTerms.forEach(t => { if (t && low.includes(t)) s += 1; });
+    return s + Math.min(2, txt.length / 5000); // tiny length prior
+  };
+  const scored = pages.map((t, idx) => ({ idx, s: scorePage(t), t }));
+  scored.sort((a, b) => b.s - a.s);
+  const chunks: string[] = [];
+  const used: number[] = [];
+  let acc = 0;
+  for (const it of scored) {
+    if (!it.t || it.t.length < 100) continue;
+    chunks.push(`(p.${it.idx + 1}) ${it.t}`);
+    used.push(it.idx);
+    acc += it.t.length;
+    if (acc >= maxChars) break;
+    if (chunks.length >= 12) break; // cap pages
+  }
+  return { context: chunks.join('\n\n'), usedPageIndexes: used };
+}
+
+async function collectContextForInput(input: GenerateQuizInput): Promise<{ context: string; references: string[] }> {
+  // Identify PDFs by course and subject/book
+  const course = input.courseName;
+  const hint = input.bookTitle;
+  const candidates = bookPDFs.filter(b => b.course === course && (b.title === hint || b.subject === hint));
+  const refs: string[] = [];
+  let combinedContext = '';
+  for (const b of candidates) {
+    const url = toDriveDownloadUrl(b);
+    if (!url) continue;
+    const buf = await fetchPdfArrayBuffer(url);
+    if (!buf) continue;
+    const pages = await extractTextFromPdfBuffer(buf);
+    if (!pages.length) continue;
+    const { context } = selectRelevantContext(pages, input.topic, b.subject, 6000);
+    if (context) {
+      combinedContext += (combinedContext ? '\n\n' : '') + `Fuente: ${b.title} (${b.subject})\n` + context;
+      refs.push(b.title);
+    }
+    if (combinedContext.length > 14_000) break; // cap total
+  }
+  return { context: combinedContext, references: refs };
+}
 
 const GenerateQuizInputSchema = z.object({
   topic: z.string().describe('The topic for the quiz.'),
@@ -47,8 +163,9 @@ function capitalizeFirstLetter(text: string): string {
 
 
 export async function generateQuiz(input: GenerateQuizInput): Promise<GenerateQuizOutput> {
-  // Mock mode for development when AI is not available
-  if (process.env.NODE_ENV === 'development' && !process.env.GOOGLE_AI_API_KEY) {
+  // Mock mode for development only when NO compatible key is present
+  const hasAnyKey = !!(process.env.GOOGLE_API_KEY || process.env.GOOGLE_AI_API_KEY || process.env.GEMINI_API_KEY);
+  if (process.env.NODE_ENV === 'development' && !hasAnyKey) {
     console.log('📝 Running generateQuiz in MOCK mode');
     
     // Simulate processing delay
@@ -106,15 +223,32 @@ export async function generateQuiz(input: GenerateQuizInput): Promise<GenerateQu
     return { quiz: mockHtml };
   }
 
-  // Original AI implementation
-  return generateQuizFlow(input);
+  // Gather PDF context before calling the AI flow
+  const { context, references } = await collectContextForInput(input);
+  return generateQuizFlow({ ...input, _pdfContext: context, _pdfRefs: references });
 }
 
 const generateQuizPrompt = ai.definePrompt({
   name: 'generateQuizPrompt',
-  input: {schema: GenerateQuizInputSchema.extend({ topic_uppercase: z.string(), title_prefix: z.string() })}, 
+  input: { schema: GenerateQuizInputSchema.extend({
+    topic_uppercase: z.string(),
+    title_prefix: z.string(),
+    _pdfContext: z.string().optional(),
+    _pdfRefs: z.array(z.string()).optional(),
+  })},
   output: {schema: AiPromptOutputSchema},
-  prompt: `You are an expert educator and curriculum designer. Your task is to generate a comprehensive quiz based on your knowledge of the book titled "{{bookTitle}}", focusing on the specific topic "{{topic}}".
+  prompt: `You are an expert educator and curriculum designer.
+Your task is to generate a comprehensive quiz STRICTLY based on the provided PDF context extracted from the book(s) related to "{{bookTitle}}" and topic "{{topic}}".
+
+Important rules:
+- Use ONLY the following extracted PDF context to craft the questions and expected answers.
+- If the context is insufficient, prefer concise, general high-level questions but DO NOT invent detailed facts not present in the context.
+- Keep all content in {{{language}}}.
+
+PDF CONTEXT (may be partial and noisy, includes page markers like (p.12)):
+"""
+{{_pdfContext}}
+"""
 
 The quiz MUST adhere to the following structure:
 1.  **Quiz Title**: The title must be exactly "{{title_prefix}} - {{topic_uppercase}}".
@@ -123,22 +257,24 @@ The quiz MUST adhere to the following structure:
     *   \`questionText\`: The clear and concise text of the open-ended question.
     *   \`expectedAnswer\`: A comprehensive ideal answer to the question, referencing concepts from the book "{{bookTitle}}" where possible. This answer should be detailed and clear, suitable for study and understanding.
 
-All content (title, questions, answers) should be directly relevant to the topic "{{topic}}" as covered in the book "{{bookTitle}}". Ensure the language of all generated content is {{{language}}}.
+All content (title, questions, answers) should be directly relevant to the topic "{{topic}}" as covered in the provided PDF context for "{{bookTitle}}". Ensure the language of all generated content is {{{language}}}.
   `,
 });
 
 const generateQuizFlow = ai.defineFlow(
   {
     name: 'generateQuizFlow',
-    inputSchema: GenerateQuizInputSchema,
+    // Extend input schema at runtime for internal fields
+    inputSchema: GenerateQuizInputSchema.extend({ _pdfContext: z.string().optional(), _pdfRefs: z.array(z.string()).optional() }),
     outputSchema: GenerateQuizOutputSchema, // Flow returns the HTML string
   },
-  async (input: GenerateQuizInput) => {
+  async (input: GenerateQuizInput & { _pdfContext?: string; _pdfRefs?: string[] }) => {
     const titlePrefix = input.language === 'es' ? 'CUESTIONARIO' : 'QUIZ';
     const promptInput = {
       ...input,
       topic_uppercase: input.topic.toUpperCase(),
       title_prefix: titlePrefix,
+      _pdfContext: input._pdfContext || '',
     };
     const {output} = await generateQuizPrompt(promptInput);
 
@@ -147,7 +283,7 @@ const generateQuizFlow = ai.defineFlow(
     }
 
     const isSpanish = input.language === 'es';
-    let formattedQuizHtml = `<h2>${output.quizTitle}</h2>`;
+  let formattedQuizHtml = `<h2>${output.quizTitle}</h2>`;
     formattedQuizHtml += `<p><strong>${isSpanish ? 'Libro:' : 'Book:'}</strong> ${input.bookTitle}</p>`;
     formattedQuizHtml += `<p><strong>${isSpanish ? 'Curso:' : 'Course:'}</strong> ${input.courseName}</p>`;
     formattedQuizHtml += `<br /><br />`;
@@ -164,6 +300,13 @@ const generateQuizFlow = ai.defineFlow(
         formattedQuizHtml += '<hr style="margin-top: 1rem; margin-bottom: 1.5rem; border-top: 1px solid #e5e7eb;" />';
       }
     });
+
+    // Append references if available
+    if (Array.isArray(input._pdfRefs) && input._pdfRefs.length) {
+      formattedQuizHtml += `<hr style="margin-top: 1rem; margin-bottom: 1rem; border-top: 1px solid #e5e7eb;" />`;
+      const refsTitle = isSpanish ? 'Referencias (PDF)' : 'References (PDF)';
+      formattedQuizHtml += `<p><strong>${refsTitle}:</strong> ${input._pdfRefs.join('; ')}</p>`;
+    }
 
     return { quiz: formattedQuizHtml };
   }

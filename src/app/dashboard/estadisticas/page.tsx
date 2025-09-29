@@ -742,9 +742,11 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       const basicaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'basica').map((c:any)=> String(c.id));
       const mediaIds = coursesYear.filter((c:any)=> levelOfCourse(c) === 'media').map((c:any)=> String(c.id));
       const hasIds = basicaIds.length > 0 || mediaIds.length > 0;
+      const labelBasica = t('attendanceLevelBasic', t('levelBasic','Básica'));
+      const labelMedia = t('attendanceLevelHigh', t('levelHigh','Media'));
       scopes = [ 
-        { label: 'Básica', courseIds: basicaIds, level: hasIds ? undefined : 'basica' }, 
-        { label: 'Media',  courseIds: mediaIds, level: hasIds ? undefined : 'media'  } 
+        { label: labelBasica, courseIds: basicaIds, level: hasIds ? undefined : 'basica' }, 
+        { label: labelMedia,  courseIds: mediaIds, level: hasIds ? undefined : 'media'  } 
       ];
     }
 
@@ -1093,7 +1095,10 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
     } else {
       const basicaIds = coursesYear.filter((c:any)=> levelOfCourse(c)==='basica').map((c:any)=> String(c.id));
       const mediaIds = coursesYear.filter((c:any)=> levelOfCourse(c)==='media').map((c:any)=> String(c.id));
-      scopes = [ { label: 'Básica', courseIds: basicaIds }, { label: 'Media', courseIds: mediaIds } ];
+      scopes = [ 
+        { label: t('attendanceLevelBasic', t('levelBasic','Básica')), courseIds: basicaIds }, 
+        { label: t('attendanceLevelHigh', t('levelHigh','Media')), courseIds: mediaIds } 
+      ];
     }
 
     // Cargar calificaciones del año (preferir SQL si está disponible)
