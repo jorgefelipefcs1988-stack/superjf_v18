@@ -15,6 +15,8 @@ import { useAIProgress } from "@/hooks/use-ai-progress";
 import { Textarea } from '@/components/ui/textarea';
 import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
+import { contentDB } from '@/lib/sql-content';
+import { useAuth } from '@/contexts/auth-context';
 
 // Types for API response
 interface GenerateSummaryResponse {
@@ -85,6 +87,7 @@ export default function ResumenPage() {
   const { translate, language: currentUiLanguage } = useLanguage();
   const { toast } = useToast();
   const { progress, progressText, isLoading, startProgress, stopProgress } = useAIProgress();
+  const { user } = useAuth();
   const [selectedCourse, setSelectedCourse] = useState('');
   const [selectedBook, setSelectedBook] = useState('');
   const [selectedSubject, setSelectedSubject] = useState('');
@@ -150,6 +153,25 @@ export default function ResumenPage() {
           summary: result.summary, 
           keyPoints: result.keyPoints
         });
+
+        // Persistir en BD (Supabase/IDB)
+        try {
+          await contentDB.saveSummary({
+            id: crypto.randomUUID(),
+            userId: (user as any)?.id || null,
+            username: user?.username || null,
+            courseId: selectedCourse || null,
+            sectionId: null,
+            subjectName: selectedBook || selectedSubject || null,
+            topic: topicForSummary,
+            content: result.summary,
+            keyPoints: result.keyPoints || null,
+            language: currentUiLanguage,
+            createdAt: new Date().toISOString()
+          });
+        } catch (e) {
+          console.warn('[Resumen] No se pudo persistir en BD, se continuará con contador LS.', e);
+        }
         
         // Show success notification
         toast({ 
@@ -160,7 +182,35 @@ export default function ResumenPage() {
         
         // Increment summaries count
         const currentCount = parseInt(localStorage.getItem('summariesCreatedCount') || '0', 10);
-        localStorage.setItem('summariesCreatedCount', (currentCount + 1).toString());
+        try {
+          localStorage.setItem('summariesCreatedCount', (currentCount + 1).toString());
+          try { window.dispatchEvent(new Event('localStorageUpdate')); } catch {}
+          try { window.dispatchEvent(new Event('toolCountersUpdated')); } catch {}
+        } catch (e: any) {
+          if (e?.name === 'QuotaExceededError' || e?.message?.includes('quota')) {
+            // Limpiar algunas claves grandes e intentar nuevamente
+            const keysToRemove = [
+              'smart-student-tasks',
+              'smart-student-task-comments',
+              'smart-student-evaluations',
+              'smart-student-evaluation-results',
+              'smart-student-users',
+              'smart-student-courses',
+              'smart-student-sections',
+              'smart-student-student-assignments'
+            ];
+            keysToRemove.forEach(key => localStorage.removeItem(key));
+            try {
+              localStorage.setItem('summariesCreatedCount', (currentCount + 1).toString());
+              try { window.dispatchEvent(new Event('localStorageUpdate')); } catch {}
+              try { window.dispatchEvent(new Event('toolCountersUpdated')); } catch {}
+            } catch (err) {
+              toast({ title: translate('errorGenerating'), description: 'No se pudo guardar el contador de resúmenes. Libera espacio en tu navegador.', variant: 'destructive'});
+            }
+          } else {
+            throw e;
+          }
+        }
       } else {
         throw new Error('No summary content received');
       }
@@ -172,15 +222,6 @@ export default function ResumenPage() {
         title: translate('errorGenerating'), 
         description: errorMessage, 
         variant: 'destructive'
-      });
-      
-      // Set a user-friendly error message
-      setSummaryResult({ 
-        summary: `<div class="text-center p-8">
-          <p class="text-destructive text-lg font-semibold mb-2">${translate('errorGenerating')}</p>
-          <p class="text-muted-foreground mb-4">Por favor, verifica tu selección e intenta nuevamente.</p>
-          <p class="text-sm text-muted-foreground">Error: ${errorMessage}</p>
-        </div>` 
       });
     } finally {
       stopProgress(progressInterval);

@@ -15,11 +15,14 @@ import { useAIProgress } from "@/hooks/use-ai-progress";
 import { Progress } from '@/components/ui/progress';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import { contentDB } from '@/lib/sql-content';
+import { useAuth } from '@/contexts/auth-context';
 
 export default function CuestionarioPage() {
   const { translate, language: currentUiLanguage } = useLanguage();
   const { toast } = useToast();
   const { progress, progressText, isLoading, startProgress, stopProgress } = useAIProgress();
+  const { user } = useAuth();
   const [selectedCourse, setSelectedCourse] = useState('');
   const [selectedBook, setSelectedBook] = useState('');
   const [selectedSubject, setSelectedSubject] = useState('');
@@ -53,9 +56,23 @@ export default function CuestionarioPage() {
           language: currentUiLanguage,
         });
         setQuizResult(result.quiz);
+        try {
+          await contentDB.saveQuiz({
+            id: crypto.randomUUID(),
+            userId: (user as any)?.id || null,
+            username: user?.username || null,
+            courseId: selectedCourse || null,
+            sectionId: null,
+            subjectName: selectedBook || selectedSubject || null,
+            topic: currentTopic,
+            quiz: result.quiz,
+            language: currentUiLanguage,
+            createdAt: new Date().toISOString()
+          });
+        } catch (e) { console.warn('[Quiz] No se pudo persistir en BD', e); }
       } catch (err: any) {
-        const msg = String(err?.message || err || '');
-        if (!msg.includes('Invalid Server Actions request')) throw err;
+        // Cualquier falla del Server Action → fallback a la API
+        console.warn('[Cuestionario] Server Action falló; usando API /api/generate-quiz:', err?.message || err);
         const resp = await fetch('/api/generate-quiz', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -67,12 +84,30 @@ export default function CuestionarioPage() {
           })
         });
         if (!resp.ok) {
-          const data = await resp.json().catch(() => ({}));
-          throw new Error(data.error || `HTTP ${resp.status}`);
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const data = await resp.json();
+            if (data?.error) errMsg = data.error;
+          } catch {}
+          throw new Error(errMsg);
         }
-        const data = await resp.json();
-        if (!data?.quiz) throw new Error('Respuesta inválida del generador de cuestionarios');
+        const data = await resp.json().catch(() => null);
+        if (!data || !data.quiz) throw new Error('Respuesta inválida del generador de cuestionarios');
         setQuizResult(data.quiz);
+        try {
+          await contentDB.saveQuiz({
+            id: crypto.randomUUID(),
+            userId: (user as any)?.id || null,
+            username: user?.username || null,
+            courseId: selectedCourse || null,
+            sectionId: null,
+            subjectName: selectedBook || selectedSubject || null,
+            topic: currentTopic,
+            quiz: data.quiz,
+            language: currentUiLanguage,
+            createdAt: new Date().toISOString()
+          });
+        } catch (e) { console.warn('[Quiz] No se pudo persistir en BD', e); }
       }
       
       // Show success notification
@@ -85,6 +120,7 @@ export default function CuestionarioPage() {
       const currentCount = parseInt(localStorage.getItem('quizzesCreatedCount') || '0', 10);
       try {
         localStorage.setItem('quizzesCreatedCount', (currentCount + 1).toString());
+        try { window.dispatchEvent(new Event('localStorageUpdate')); } catch {}
       } catch (e: any) {
         if (e?.name === 'QuotaExceededError' || e?.message?.includes('quota')) {
           // Limpiar claves grandes/innecesarias
@@ -102,6 +138,7 @@ export default function CuestionarioPage() {
           // Reintentar guardar el contador
           try {
             localStorage.setItem('quizzesCreatedCount', (currentCount + 1).toString());
+            try { window.dispatchEvent(new Event('localStorageUpdate')); } catch {}
           } catch (err) {
             toast({ title: translate('errorGenerating'), description: 'No se pudo guardar el contador de cuestionarios. Libera espacio en tu navegador.', variant: 'destructive'});
           }

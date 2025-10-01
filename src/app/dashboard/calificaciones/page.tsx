@@ -1644,6 +1644,11 @@ export default function GradesPage() {
     teacherAssignments.forEach(a => {
       if (!a || !a.sectionId) return;
       if (!targetSectionIds.has(String(a.sectionId))) return;
+      // En modo profesor, solo considerar sus propias asignaciones
+      if (user?.role === 'teacher') {
+        const isMine = String(a.teacherId) === String((user as any)?.id) || String(a.teacherUsername) === String(user?.username);
+        if (!isMine) return;
+      }
       const names: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
       names.forEach(n => { if (n) nameSet.add(String(n)); });
     });
@@ -1657,17 +1662,21 @@ export default function GradesPage() {
       activitiesSQL.forEach((a: any) => {
         const secId = a?.sectionId ? String(a.sectionId) : null;
         if (!secId || !targetSectionIds.has(secId)) return;
+        // En modo profesor, solo considerar actividades creadas por él/ella
+        if (user?.role === 'teacher') {
+          const owner = String(a.assignedById || '');
+          const myId = String((user as any)?.id || '');
+          const myUsername = String(user?.username || '');
+          if (!(owner === myId || owner === myUsername)) return;
+        }
         const name = String(a.subjectName || subjectNameFromId(a.subjectId) || 'General');
         if (name) nameSet.add(name);
       });
     }
     let names = Array.from(nameSet);
-    // Profesor: mostrar TODAS las asignaturas disponibles del curso (secciones visibles).
-    // Si no hay asignaturas desde teacherAssignments (catálogo vacío para esas secciones), usar el catálogo global.
+    // Profesor: no hacer fallback a catálogo global; solo mostrar sus asignaturas asignadas
     if (user?.role === 'teacher') {
-      if (names.length === 0) {
-        names = Array.from(new Set(subjects.map(su => su.name)));
-      }
+      // mantener únicamente las asignadas; si no hay, se mostrará solo la opción "Todas"
     } else if (user?.role === 'student') {
       // Estudiante: si no hay subjects desde assignments (poco probable), fallback al catálogo global
       if (names.length === 0) {
@@ -1873,6 +1882,11 @@ export default function GradesPage() {
           activitiesSQL.forEach((a: any) => {
             const secId = a?.sectionId ? String(a.sectionId) : null;
             if (!secId || !visibleSectionIds.has(secId)) return;
+            // Solo incluir actividades creadas por el profesor logueado
+            const owner = String(a.assignedById || '');
+            const myId = String((user as any)?.id || '');
+            const myUsername = String(user?.username || '');
+            if (owner && owner !== myId && owner !== myUsername) return;
             if (!teacherSubjectsBySection.has(secId)) teacherSubjectsBySection.set(secId, new Set<string>());
             const set = teacherSubjectsBySection.get(secId)!;
             const name = a.subjectName || a.subjectId || 'General';
@@ -2959,6 +2973,7 @@ export default function GradesPage() {
                             const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
                             list.forEach(n => { if (n) names.add(String(n)); });
                           });
+                          // No hacer fallback a catálogo global para profesor: si no hay asignaciones, mantener vacío
                         } else {
                           // Admin: sumar todas las asignaturas asignadas en esa sección (cualquier profesor)
                           teacherAssignments.forEach(a => {
@@ -3069,13 +3084,13 @@ export default function GradesPage() {
               if (user?.role === 'teacher') {
                 // Profesor: incluir todas las asignaturas disponibles del curso (secciones visibles)
                 teacherAssignments.forEach(a => {
+                  const isMine = (String(a.teacherId) === String((user as any)?.id)) || (String(a.teacherUsername) === String(user?.username));
+                  if (!isMine) return;
                   if (!a || !a.sectionId || !visibleSectionIds.has(String(a.sectionId))) return;
                   const names: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
                   names.forEach(n => { if (n) nameSet.add(String(n)); });
                 });
-                if (nameSet.size === 0) {
-                  subjects.forEach(su => { if (su?.name) nameSet.add(String(su.name)); });
-                }
+                // Importante: no hacer fallback al catálogo global para profesores
               } else if (user?.role === 'student') {
                 // Estudiante: todas las asignaturas asignadas en su sección (cualquier profesor)
                 teacherAssignments.forEach(a => {

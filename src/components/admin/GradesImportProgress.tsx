@@ -24,10 +24,13 @@ export function GradesImportProgress({
   kind = 'grades'
 }: Props) {
   const [timer, setTimer] = useState(0);
-  const canClose = useMemo(() => 
-    !progress || progress.phase === 'completado' || progress.phase === 'error', 
-    [progress]
-  );
+  // No permitir cerrar cuando aún no hay progreso (estado previo/franja) o mientras procesa
+  const canClose = useMemo(() => {
+    if (!progress) return false;
+    return progress.phase === 'completado' || progress.phase === 'error';
+  }, [progress]);
+  // Id estable para enfocar el botón de cierre cuando sea posible
+  const closeBtnId = 'progress-close-btn';
 
   useEffect(() => {
     let iv: any;
@@ -81,8 +84,26 @@ export function GradesImportProgress({
     >
       <DialogContent 
         className="sm:max-w-2xl max-h-[80vh] overflow-hidden" 
-        onPointerDownOutside={(e) => { 
-          if (!canClose) e.preventDefault(); 
+        // Evitar que desaparezca por clic fuera o Escape mientras procesa
+        onPointerDownOutside={(e) => { if (!canClose) e.preventDefault(); }}
+        onInteractOutside={(e) => { if (!canClose) e.preventDefault(); }}
+        onEscapeKeyDown={(e) => { if (!canClose) e.preventDefault(); }}
+        onOpenAutoFocus={(e) => {
+          try {
+            // Mantener el foco dentro del modal; si hay botón de cierre habilitado, darle foco
+            const btn = document.getElementById(closeBtnId) as HTMLButtonElement | null;
+            if (btn) {
+              e.preventDefault();
+              btn.focus();
+            } else {
+              // Si aún no hay botón (estado previo), enfocar contenedor preliminar
+              const pre = document.getElementById('progress-preparing') as HTMLDivElement | null;
+              if (pre) {
+                e.preventDefault();
+                pre.focus();
+              }
+            }
+          } catch {}
         }}
       >
         <DialogHeader>
@@ -92,7 +113,7 @@ export function GradesImportProgress({
           </DialogTitle>
         </DialogHeader>
 
-        {progress && (
+        {progress ? (
           <div className="space-y-6">
             {/* Fase actual y cronómetro */}
             <div className="flex items-center justify-between">
@@ -179,7 +200,7 @@ export function GradesImportProgress({
             {/* Botón de cierre */}
             <div className="flex justify-end">
               {canClose ? (
-                <Button onClick={onClose} className="bg-blue-600 hover:bg-blue-500">
+                <Button id={closeBtnId} onClick={onClose} className="bg-blue-600 hover:bg-blue-500">
                   <CheckCircle2 className="w-4 h-4 mr-2" />
                   Cerrar
                 </Button>
@@ -189,6 +210,17 @@ export function GradesImportProgress({
                   Procesando... Por favor espere
                 </div>
               )}
+            </div>
+          </div>
+        ) : (
+          // Estado previo a iniciar el progreso (franja inicial): bloquear cierre y mantener foco
+          <div id="progress-preparing" tabIndex={-1} className="space-y-4 outline-none">
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
+              Preparando archivo...
+            </div>
+            <div className="text-xs text-muted-foreground">
+              Conectando y validando datos para iniciar la carga.
             </div>
           </div>
         )}

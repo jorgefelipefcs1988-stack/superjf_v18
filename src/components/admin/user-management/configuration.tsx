@@ -109,6 +109,13 @@ export default function Configuration() {
     clearAllAttendance,
   } = useAttendanceSQL();
   const [showAttendanceSQLModal, setShowAttendanceSQLModal] = useState(false);
+  // Progreso de reinicio del sistema (eliminación)
+  const [showResetProgressModal, setShowResetProgressModal] = useState(false);
+  const [resetSystemProgress, setResetSystemProgress] = useState<{ phase: string; current: number; total: number }>({
+    phase: 'Preparando…',
+    current: 0,
+    total: 13,
+  });
 
   // Cargar contadores de calificaciones SQL al inicio y cuando cambie el año
   useEffect(() => {
@@ -2055,12 +2062,12 @@ export default function Configuration() {
       resetImportWatchdog();
 
       // 1) Intentar flujo avanzado si está disponible
-      if (typeof window.importarDesdeAdmin === 'function' && inputEl) {
+  if (typeof window.importarDesdeAdmin === 'function' && inputEl) {
         console.log('📦 [IMPORTACIÓN AVANZADA] Usando importarDesdeAdmin(input)');
         // Forzar año actual por defecto previo a eventos/recarga
         try { localStorage.setItem('admin-selected-year', String(new Date().getFullYear())); } catch {}
 
-        // Disparar importador avanzado
+  // Disparar importador avanzado
         window.importarDesdeAdmin(inputEl);
         logImp('Usando importador avanzado integrado...');
 
@@ -2072,11 +2079,15 @@ export default function Configuration() {
 
         // Al detectar señales de finalización, recargar con año actual
         let didScheduleReload = false;
+        let sqlReady = false;
+        let pendingReloadReason: string | null = null;
         const once = (type: string, handler: any) => {
           const wrap = (ev: any) => { try { window.removeEventListener(type, wrap as any); } catch {}; handler(ev); };
           window.addEventListener(type, wrap as any, { once: true });
         };
         const scheduleReload = (reason: string) => {
+          // Si SQL aún no termina, aplazar reload
+          if (!sqlReady) { pendingReloadReason = reason; return; }
           if (didScheduleReload) return;
           didScheduleReload = true;
           logImp(`Finalizado por evento: ${reason}. Recargando…`);
@@ -2084,11 +2095,198 @@ export default function Configuration() {
           setTimeout(() => { try { window.location.reload(); } catch {} }, 1200);
         };
         try {
-          once('dataImported', () => scheduleReload('dataImported'));
+          // No recargar aún en dataImported: primero migraremos SQL post-import
           once('attendanceChanged', () => scheduleReload('attendanceChanged'));
           once('studentAssignmentsChanged', () => scheduleReload('studentAssignmentsChanged'));
           once('usersUpdated', () => scheduleReload('usersUpdated'));
+          // También reaccionar a cambios de catálogos base
+          once('coursesChanged', () => scheduleReload('coursesChanged'));
+          once('sectionsChanged', () => scheduleReload('sectionsChanged'));
         } catch {}
+
+        // Mientras el importador avanzado procesa LocalStorage/UI, nosotros restauramos/migramos SQL desde el propio backup
+        try {
+          const usingSupabase = isSupabaseEnabled();
+          const backend: any = usingSupabase ? sqlDatabase : sqlDB;
+          const ensureYear = (record: any, y: number) => { if (!record.year) record.year = y; return record; };
+          const hasSQLBackup = Boolean(importedData?.sqlBackup && typeof importedData.sqlBackup === 'object');
+
+          // 1.a) Si hay bloque SQL en el backup, restaurarlo
+          if (hasSQLBackup) {
+            const { gradesByYear, activitiesByYear, attendanceByYear } = importedData.sqlBackup as any;
+            let g = 0, a = 0, at = 0;
+            if (gradesByYear && backend?.insertGrades) {
+              for (const [yStr, arr] of Object.entries(gradesByYear as Record<string, any[]>)) {
+                if (!Array.isArray(arr) || arr.length === 0) continue;
+                const y = Number(yStr);
+                const normalized = (arr as any[]).map(r => ensureYear({ ...r }, y));
+                const bs = usingSupabase ? 500 : 1000;
+                for (let i = 0; i < normalized.length; i += bs) {
+                  const batch = normalized.slice(i, i + bs);
+                  try { await backend.insertGrades(batch); g += batch.length; } catch (e) { console.warn('Error insert batch grades adv', y, e); }
+                }
+              }
+            }
+            if (activitiesByYear && backend?.insertActivities) {
+              for (const [yStr, arr] of Object.entries(activitiesByYear as Record<string, any[]>)) {
+                if (!Array.isArray(arr) || arr.length === 0) continue;
+                const y = Number(yStr);
+                const normalized = (arr as any[]).map(r => ensureYear({ ...r }, y));
+                const bs = usingSupabase ? 500 : 1000;
+                for (let i = 0; i < normalized.length; i += bs) {
+                  const batch = normalized.slice(i, i + bs);
+                  try { await backend.insertActivities(batch); a += batch.length; } catch (e) { console.warn('Error insert batch activities adv', y, e); }
+                }
+              }
+            }
+            if (attendanceByYear && backend?.insertAttendance) {
+              for (const [yStr, arr] of Object.entries(attendanceByYear as Record<string, any[]>)) {
+                if (!Array.isArray(arr) || arr.length === 0) continue;
+                const y = Number(yStr);
+                const normalized = (arr as any[]).map(r => ensureYear({ ...r }, y));
+                const bs = usingSupabase ? 8000 : 2000;
+                for (let i = 0; i < normalized.length; i += bs) {
+                  const batch = normalized.slice(i, i + bs);
+                  try { await backend.insertAttendance(batch); at += batch.length; } catch (e) { console.warn('Error insert batch attendance adv', y, e); }
+                }
+              }
+            }
+            if (g || a || at) logImp(`SQL restaurado (avanzado) G:${g} A:${a} ASIS:${at}`);
+            // Actualizar contadores y marcar listo inmediatamente cuando hay SQL backup
+            try {
+              if (countGradesByYear) await countGradesByYear(selectedYear);
+              if (countAllGrades) await countAllGrades();
+              if (countAttendanceByYear) await countAttendanceByYear(selectedYear);
+              if (countAllAttendance) await countAllAttendance();
+            } catch {}
+            sqlReady = true;
+            if (pendingReloadReason) scheduleReload(pendingReloadReason);
+          } else {
+            // 1.b) Sin bloque SQL: programar migración a SQL post-import (evita recarga temprana con solo 2k registros)
+            try {
+              const onPostImport = async () => {
+                try {
+                  const usingSupabase2 = isSupabaseEnabled();
+                  const backend2: any = usingSupabase2 ? sqlDatabase : sqlDB;
+                  // Calificaciones
+                  try {
+                    const years: number[] = (() => {
+                      const set = new Set<number>();
+                      if (importedData?.testGradesPerYear && typeof importedData.testGradesPerYear === 'object') {
+                        Object.keys(importedData.testGradesPerYear).forEach(k => { const n = Number(k); if (Number.isFinite(n)) set.add(n); });
+                      } else if (Array.isArray(importedData?.testGrades)) { set.add(Number(selectedYear)); }
+                      if (set.size === 0) set.add(Number(selectedYear));
+                      return Array.from(set.values()).sort();
+                    })();
+                    let totalG = 0;
+                    const clamp = (n: any) => { const x = Number(n); if (!isFinite(x)) return 0; return Math.max(0, Math.min(100, x)); };
+                    const toISO = (v: any) => { try { const d = new Date(typeof v === 'number' ? v : (v || Date.now())); return isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString(); } catch { return new Date().toISOString(); } };
+                    for (const y of years) {
+                      const list = ((): any[] => {
+                        try { return LocalStorageManager.getTestGradesForYear(y) || []; } catch { return []; }
+                      })();
+                      if (!Array.isArray(list) || list.length === 0) continue;
+                      const normalized = list.map((g: any) => {
+                        const testId = String(g?.testId ?? g?.id ?? '');
+                        const studentId = String(g?.studentId ?? '');
+                        const baseId = String(g?.id || `${y}-${testId}-${studentId}`);
+                        const gradedAtISO = toISO(g?.gradedAt);
+                        return {
+                          id: baseId,
+                          testId,
+                          studentId,
+                          studentName: String(g?.studentName ?? ''),
+                          score: clamp(g?.score),
+                          courseId: g?.courseId != null ? String(g.courseId) : null,
+                          sectionId: g?.sectionId != null ? String(g.sectionId) : null,
+                          subjectId: g?.subjectId != null ? String(g.subjectId) : null,
+                          title: String(g?.title ?? 'Nota'),
+                          gradedAt: gradedAtISO,
+                          year: Number(y),
+                          type: ((): any => {
+                            const t = String(g?.taskType || g?.type || '').toLowerCase();
+                            if (t === 'tarea' || t === 'prueba' || t === 'evaluacion') return t;
+                            return 'prueba';
+                          })(),
+                          createdAt: gradedAtISO,
+                          updatedAt: gradedAtISO,
+                        };
+                      });
+                      const bs = usingSupabase2 ? 500 : 1000;
+                      for (let i = 0; i < normalized.length; i += bs) {
+                        const batch = normalized.slice(i, i + bs);
+                        try { await backend2.insertGrades(batch); totalG += batch.length; } catch (e) { console.warn('Error migrando grades (post-advanced) año', y, e); }
+                      }
+                    }
+                    if (totalG) logImp(`SQL: migradas ${totalG} calificaciones (post-advanced)`);
+                  } catch (e) { console.warn('Fallo migración calificaciones (post-advanced):', e); }
+
+                  // Asistencia
+                  try {
+                    const yearsA: number[] = (() => {
+                      const set = new Set<number>();
+                      if (importedData?.attendancePerYear && typeof importedData.attendancePerYear === 'object') {
+                        Object.keys(importedData.attendancePerYear).forEach(k => { const n = Number(k); if (Number.isFinite(n)) set.add(n); });
+                      } else if (Array.isArray(importedData?.attendance)) { set.add(Number(selectedYear)); }
+                      if (set.size === 0) set.add(Number(selectedYear));
+                      return Array.from(set.values()).sort();
+                    })();
+                    let totalA = 0;
+                    const toISOd = (v: any) => { try { const d = new Date(v); return isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString(); } catch { return new Date().toISOString(); } };
+                    for (const y of yearsA) {
+                      let rows: any[] = [];
+                      try { rows = LocalStorageManager.getAttendanceForYear(y) || []; } catch { rows = []; }
+                      if (!rows.length) continue;
+                      const normalized = rows.map((r: any, idx: number) => ({
+                        id: String(r?.id || `${y}-${r?.studentId || r?.sid || 'unk'}-${r?.date || r?.day || r?.timestamp || idx}`),
+                        date: toISOd(r?.date || r?.day || r?.timestamp || Date.now()),
+                        courseId: r?.courseId != null ? String(r.courseId) : null,
+                        sectionId: r?.sectionId != null ? String(r.sectionId) : null,
+                        studentId: String(r?.studentId || r?.sid || ''),
+                        status: ((): any => {
+                          const st = String(r?.status || '').toLowerCase();
+                          if (st === 'present' || r?.present === true) return 'present';
+                          if (st === 'late') return 'late';
+                          if (st === 'excused') return 'excused';
+                          return 'absent';
+                        })(),
+                        present: r?.present === true ? true : undefined,
+                        comment: r?.comment ? String(r.comment) : undefined,
+                        createdAt: toISOd(r?.createdAt || r?.date || Date.now()),
+                        updatedAt: toISOd(r?.updatedAt || r?.date || Date.now()),
+                        year: Number(y),
+                      }));
+                      const bs = usingSupabase2 ? 8000 : 2000;
+                      for (let i = 0; i < normalized.length; i += bs) {
+                        const batch = normalized.slice(i, i + bs);
+                        try { await backend2.insertAttendance(batch); totalA += batch.length; } catch (e) { console.warn('Error migrando asistencia (post-advanced) año', y, e); }
+                      }
+                    }
+                    if (totalA) logImp(`SQL: migrada asistencia ${totalA} registros (post-advanced)`);
+                  } catch (e) { console.warn('Fallo migración asistencia (post-advanced):', e); }
+
+                  // Actualizar contadores y permitir reload
+                  try {
+                    if (countGradesByYear) await countGradesByYear(selectedYear);
+                    if (countAllGrades) await countAllGrades();
+                    if (countAttendanceByYear) await countAttendanceByYear(selectedYear);
+                    if (countAllAttendance) await countAllAttendance();
+                  } catch {}
+                  sqlReady = true;
+                  if (pendingReloadReason) scheduleReload(pendingReloadReason);
+                } catch (e) {
+                  console.warn('Error en migración SQL post-import (ruta avanzada):', e);
+                }
+              };
+              window.addEventListener('dataImported', onPostImport, { once: true });
+            } catch (e) {
+              console.warn('No se pudo programar migración SQL post-import:', e);
+            }
+          }
+        } catch (e) {
+          console.warn('No se pudo restaurar/migrar SQL en ruta avanzada:', e);
+          logImp('⚠️ SQL: restauración/migración no completada en ruta avanzada');
+        }
 
         // Fallback: si nada llega en 20s, recargar igual
         try {
@@ -2134,10 +2332,25 @@ export default function Configuration() {
   // 3) Importar colecciones base (legacy) al año seleccionado
   if (Array.isArray(importedData.courses)) LocalStorageManager.setCoursesForYear(selectedYear, importedData.courses || []);
       if (Array.isArray(importedData.sections)) LocalStorageManager.setSectionsForYear(selectedYear, importedData.sections || []);
+      // Espejo global para compatibilidad con vistas legacy
+      try {
+        const coursesY = LocalStorageManager.getCoursesForYear(selectedYear) || [];
+        localStorage.setItem('smart-student-courses', JSON.stringify(coursesY));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-courses', newValue: JSON.stringify(coursesY) }));
+      } catch {}
+      try {
+        const sectionsY = LocalStorageManager.getSectionsForYear(selectedYear) || [];
+        localStorage.setItem('smart-student-sections', JSON.stringify(sectionsY));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-sections', newValue: JSON.stringify(sectionsY) }));
+      } catch {}
       if (Array.isArray(importedData.subjects)) LocalStorageManager.setSubjectsForYear(selectedYear, importedData.subjects || []);
       if (Array.isArray(importedData.students)) LocalStorageManager.setStudentsForYear(selectedYear, importedData.students || []);
       if (Array.isArray(importedData.teachers)) LocalStorageManager.setTeachersForYear(selectedYear, importedData.teachers || []);
-      if (Array.isArray(importedData.assignments)) LocalStorageManager.setStudentAssignmentsForYear(selectedYear, importedData.assignments || []);
+      if (Array.isArray(importedData.assignments)) {
+        LocalStorageManager.setStudentAssignmentsForYear(selectedYear, importedData.assignments || []);
+        try { localStorage.setItem('smart-student-student-assignments', JSON.stringify(importedData.assignments || [])); } catch {}
+        try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-student-assignments', newValue: JSON.stringify(importedData.assignments || []) })); } catch {}
+      }
   logImp('Colecciones base restauradas');
   tickImp('procesando');
 
@@ -2158,6 +2371,17 @@ export default function Configuration() {
           // Notificar cambios de asignaciones por año importado
           try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'import-per-year' } })); } catch {}
           try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'import-per-year' } })); } catch {}
+          // Actualizar espejo global a partir del año seleccionado
+          try {
+            const coursesY = LocalStorageManager.getCoursesForYear(selectedYear) || [];
+            localStorage.setItem('smart-student-courses', JSON.stringify(coursesY));
+            window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-courses', newValue: JSON.stringify(coursesY) }));
+          } catch {}
+          try {
+            const sectionsY = LocalStorageManager.getSectionsForYear(selectedYear) || [];
+            localStorage.setItem('smart-student-sections', JSON.stringify(sectionsY));
+            window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-sections', newValue: JSON.stringify(sectionsY) }));
+          } catch {}
         } catch (e) {
           console.warn('No se pudo restaurar perYear:', e);
         }
@@ -2321,6 +2545,8 @@ export default function Configuration() {
       // Asignaciones de estudiantes
       if (Array.isArray(importedData.studentAssignments) && importedData.studentAssignments.length > 0) {
         LocalStorageManager.setStudentAssignmentsForYear(selectedYear, importedData.studentAssignments);
+        try { localStorage.setItem('smart-student-student-assignments', JSON.stringify(importedData.studentAssignments)); } catch {}
+        try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-student-assignments', newValue: JSON.stringify(importedData.studentAssignments) })); } catch {}
         try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'import', year: selectedYear } })); } catch {}
       }
       logImp('Usuarios y asignaciones restaurados');
@@ -2455,6 +2681,72 @@ export default function Configuration() {
         logImp('⚠️ SQL: migración inmediata fallida');
       }
 
+      // 🚀 NUEVO: Migración inmediata de Asistencia a SQL si el backup no traía bloque SQL
+      try {
+        const hasSQLAttendanceBackup = Boolean(importedData?.sqlBackup && (importedData.sqlBackup as any)?.attendanceByYear);
+        if (!hasSQLAttendanceBackup) {
+          const usingSupabase = isSupabaseEnabled();
+          const backend: any = usingSupabase ? sqlDatabase : sqlDB;
+          if (backend && backend.insertAttendance) {
+            logImp('SQL: migrando asistencia importada a SQL por año…');
+            const yearsToMigrate: number[] = (() => {
+              const set = new Set<number>();
+              try {
+                if (importedData?.attendancePerYear && typeof importedData.attendancePerYear === 'object') {
+                  Object.keys(importedData.attendancePerYear).forEach(k => { const y = Number(k); if (Number.isFinite(y)) set.add(y); });
+                } else if (Array.isArray(importedData?.attendance)) {
+                  set.add(Number(selectedYear));
+                }
+              } catch {}
+              if (set.size === 0) set.add(Number(selectedYear));
+              return Array.from(set.values()).sort();
+            })();
+
+            let totalInserted = 0;
+            const toISO = (v: any) => { try { const d = new Date(typeof v === 'number' ? v : (v || Date.now())); return isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString(); } catch { return new Date().toISOString(); } };
+            for (const y of yearsToMigrate) {
+              try {
+                // Intentar expandido directo si viene así; si viene compacto, dependerá de que el importador avanzado lo expanda a LocalStorage
+                let rows: any[] = [];
+                const payload = (importedData?.attendancePerYear || {})[String(y)];
+                if (Array.isArray(payload)) rows = payload;
+                else if (Array.isArray(importedData?.attendance) && y === Number(selectedYear)) rows = importedData.attendance;
+                if (!rows.length) { logImp(`SQL: año ${y} sin asistencia expandida para migrar (fallback)`); continue; }
+                const normalized = rows.map((r: any, idx: number) => ({
+                  id: String(r?.id || `${y}-${r?.studentId || 'unk'}-${r?.date || idx}`),
+                  date: toISO(r?.date || r?.day || r?.timestamp || Date.now()),
+                  courseId: r?.courseId != null ? String(r.courseId) : null,
+                  sectionId: r?.sectionId != null ? String(r.sectionId) : null,
+                  studentId: String(r?.studentId || r?.sid || ''),
+                  status: ((): any => { const st = String(r?.status || '').toLowerCase(); if (st === 'present' || r?.present === true) return 'present'; if (st === 'late') return 'late'; if (st === 'excused') return 'excused'; return 'absent'; })(),
+                  present: r?.present === true ? true : undefined,
+                  comment: r?.comment ? String(r.comment) : undefined,
+                  createdAt: toISO(r?.createdAt || r?.date || Date.now()),
+                  updatedAt: toISO(r?.updatedAt || r?.date || Date.now()),
+                  year: Number(y),
+                }));
+                const batchSize = usingSupabase ? 8000 : 2000;
+                let insertedY = 0;
+                for (let i = 0; i < normalized.length; i += batchSize) {
+                  const batch = normalized.slice(i, i + batchSize);
+                  try { await backend.insertAttendance(batch); insertedY += batch.length; totalInserted += batch.length; }
+                  catch (e) { console.warn('Error migrando lote asistencia SQL', { year: y, from: i, to: i + batch.length }, e); }
+                }
+                logImp(`SQL: año ${y} migrado asistencia (${insertedY} registros)`);
+                try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year: y, migrated: insertedY } })); } catch {}
+              } catch (e) {
+                console.warn('No se pudo migrar asistencia año a SQL:', y, e);
+                logImp(`⚠️ SQL: no se pudo migrar asistencia año ${y}`);
+              }
+            }
+            logImp(`SQL: migración asistencia completada (${totalInserted} registros)`);
+          }
+        }
+      } catch (e) {
+        console.warn('Error en migración inmediata de asistencia a SQL:', e);
+        logImp('⚠️ SQL: migración inmediata asistencia fallida');
+      }
+
       // =============================================
       // 🔄 Importar respaldo SQL si está presente
       // Estructura esperada: importedData.sqlBackup { meta, gradesByYear, activitiesByYear, attendanceByYear }
@@ -2527,6 +2819,17 @@ export default function Configuration() {
   try { window.dispatchEvent(new CustomEvent('yearsChanged', { detail: { action: 'import' } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('coursesChanged', { detail: { source: 'import' } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('sectionsChanged', { detail: { source: 'import' } })); } catch {}
+  // Espejo global y StorageEvent para cursos/secciones
+  try {
+    const coursesY = LocalStorageManager.getCoursesForYear(selectedYear) || [];
+    localStorage.setItem('smart-student-courses', JSON.stringify(coursesY));
+    window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-courses', newValue: JSON.stringify(coursesY) }));
+  } catch {}
+  try {
+    const sectionsY = LocalStorageManager.getSectionsForYear(selectedYear) || [];
+    localStorage.setItem('smart-student-sections', JSON.stringify(sectionsY));
+    window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-sections', newValue: JSON.stringify(sectionsY) }));
+  } catch {}
   try { window.dispatchEvent(new CustomEvent('taskNotificationsUpdated', { detail: { action: 'import' } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('commentsUpdated', { detail: { action: 'import' } })); } catch {}
   try { window.dispatchEvent(new CustomEvent('studentCommunicationsUpdated', { detail: { action: 'import' } })); } catch {}
@@ -2638,7 +2941,7 @@ export default function Configuration() {
           ...(user.subjects && { subjects: user.subjects }),
           ...(user.section && { section: user.section })
         }));
-        localStorage.setItem('smart-student-users', JSON.stringify(repairedUsers));
+  safeSaveSmartStudentUsers(repairedUsers, 'post-import consolidate');
       }
 
       // Validación/corrección post-importación
@@ -2750,6 +3053,72 @@ export default function Configuration() {
 
     reader.readAsText(file);
     // No limpiar aún: se limpiará al confirmar/cancelar en el modal
+  };
+
+  // Helper: guardar smart-student-users con fallback de tamaño
+  const safeSaveSmartStudentUsers = (users: any[], context?: string): boolean => {
+    const key = 'smart-student-users';
+    const setRaw = (arr: any[]) => localStorage.setItem(key, JSON.stringify(arr));
+    const slimUser = (u: any) => {
+      const out: any = {
+        id: u.id,
+        username: u.username,
+        role: u.role,
+        displayName: u.displayName || u.name,
+        password: u.password,
+        email: u.email,
+        rut: u.rut,
+        isActive: u.isActive !== false,
+        activeCourses: Array.isArray(u.activeCourses) ? (u.activeCourses.slice(0, 1)) : (u.role === 'admin' ? [] : ['4to Básico']),
+        courseId: u.courseId,
+        sectionId: u.sectionId,
+      };
+      return out;
+    };
+    const ultraSlimUser = (u: any) => ({
+      id: u.id,
+      username: u.username,
+      role: u.role,
+      displayName: u.displayName || u.name,
+      password: u.password,
+    });
+    try {
+      setRaw(users);
+      try { localStorage.setItem(key + '__quality', 'full'); } catch {}
+      return true;
+    } catch (e1) {
+      console.warn('[Quota] Guardado full falló, intentando slim…', e1);
+      try {
+        const slim = Array.isArray(users) ? users.map(slimUser) : [];
+        setRaw(slim);
+        try { localStorage.setItem(key + '__quality', 'slim'); } catch {}
+        toast({ title: translate('storageAlmostFull') || 'Almacenamiento casi lleno', description: (translate('storageSavedSlim') || 'Se guardó una versión ligera de los usuarios') + (context ? ` (${context})` : ''), variant: 'destructive' });
+        return true;
+      } catch (e2) {
+        console.warn('[Quota] Guardado slim falló, intentando ultra…', e2);
+        try {
+          const ultra = Array.isArray(users) ? users.map(ultraSlimUser) : [];
+          setRaw(ultra);
+          try { localStorage.setItem(key + '__quality', 'ultra'); } catch {}
+          toast({ title: translate('storageAlmostFull') || 'Almacenamiento casi lleno', description: (translate('storageSavedUltraSlim') || 'Se guardó una versión ultra-ligera de los usuarios') + (context ? ` (${context})` : ''), variant: 'destructive' });
+          return true;
+        } catch (e3) {
+          console.warn('[Quota] Guardado ultra falló, moviendo a sessionStorage…', e3);
+          try {
+            sessionStorage.setItem(key, JSON.stringify(users));
+            localStorage.setItem(key, '[]');
+            localStorage.setItem(key + '__where', 'session');
+            try { localStorage.setItem(key + '__quality', 'session-full'); } catch {}
+            toast({ title: translate('storageExceeded') || 'Almacenamiento excedido', description: translate('storageUsersStoredInSession') || 'Usuarios guardados temporalmente en sessionStorage. Algunas funciones podrían ser limitadas.', variant: 'destructive' });
+            return true;
+          } catch (e4) {
+            console.error('[Quota] No fue posible guardar usuarios en ningún formato.', e4);
+            toast({ title: translate('error') || 'Error', description: translate('storageUsersNotSaved') || 'No se pudieron guardar los usuarios por límite del navegador.', variant: 'destructive' });
+            return false;
+          }
+        }
+      }
+    }
   };
 
   // ✅ NUEVA FUNCIÓN: Aplicar corrección básica post-importación
@@ -3277,9 +3646,29 @@ export default function Configuration() {
         return (obj as any)[key]; // devolver crudo (puede ser número para fecha Excel)
       };
 
-  const courses: any[] = LocalStorageManager.getCoursesForYear(selectedYear);
-  const sections: any[] = LocalStorageManager.getSectionsForYear(selectedYear);
-  const students: any[] = LocalStorageManager.getStudentsForYear(selectedYear);
+  let courses: any[] = LocalStorageManager.getCoursesForYear(selectedYear);
+  let sections: any[] = LocalStorageManager.getSectionsForYear(selectedYear);
+  let students: any[] = LocalStorageManager.getStudentsForYear(selectedYear);
+  // Fallbacks desde claves globales si no hay datos por año
+  if (!Array.isArray(courses) || courses.length === 0) {
+    try { courses = JSON.parse(localStorage.getItem('smart-student-courses') || '[]') || []; } catch { courses = []; }
+  }
+  if (!Array.isArray(sections) || sections.length === 0) {
+    try { sections = JSON.parse(localStorage.getItem('smart-student-sections') || '[]') || []; } catch { sections = []; }
+  }
+  if (!Array.isArray(students) || students.length === 0) {
+    try {
+      const allUsers = JSON.parse(localStorage.getItem('smart-student-users') || '[]') || [];
+      students = allUsers.filter((u: any) => String(u.role || '').toLowerCase() === 'student');
+    } catch { students = []; }
+  }
+  // Validación mínima de catálogos
+  if (!Array.isArray(courses) || courses.length === 0 || !Array.isArray(sections) || sections.length === 0 || !Array.isArray(students) || students.length === 0) {
+    setShowAttendanceProgress(false);
+    toast({ title: 'Faltan catálogos', description: 'No hay estudiantes/cursos/secciones para el año seleccionado. Importa usuarios y estructura o verifica el año activo.', variant: 'destructive' });
+    try { (event as any).target.value = ''; } catch {}
+    return;
+  }
   // Cargar asistencia global para compatibilidad, pero preferir por año cuando se guarda
   const attendance: any[] = LocalStorageManager.getAttendance();
 
@@ -3496,6 +3885,13 @@ export default function Configuration() {
             setAttendanceProgress({ current: processed, total, created, errors });
           } else if (type === 'done') {
             const { created, errors, results } = evt.data;
+            if (!Array.isArray(results) || results.length === 0) {
+              setShowAttendanceProgress(false);
+              toast({ title: 'Archivo sin coincidencias', description: 'No se pudieron mapear filas a estudiantes del año. Verifica RUT/usuario y curso/sección.', variant: 'destructive' });
+              cleanup();
+              try { (event as any).target.value = ''; } catch {}
+              return;
+            }
             resultCreated = created || 0;
             resultErrors = errors || 0;
             // Subir directamente a SQL solo los registros procesados
@@ -3526,6 +3922,12 @@ export default function Configuration() {
             runOnMainThreadFallback().then(async ({ created, errorsCount, upserts }) => {
               resultCreated = created;
               resultErrors = errorsCount;
+              if (!Array.isArray(upserts) || upserts.length === 0) {
+                toast({ title: 'Archivo sin coincidencias', description: 'No se pudieron mapear filas a estudiantes del año. Verifica RUT/usuario y curso/sección.', variant: 'destructive' });
+                setShowAttendanceProgress(false);
+                try { (event as any).target.value = ''; } catch {}
+                return;
+              }
               try {
                 const toSQL = upserts.map(r => ({
                   ...r,
@@ -3965,25 +4367,11 @@ export default function Configuration() {
         courseName: string; sectionName?: string; subjects: string[]
       }> = [];
 
-      const isUsernameTaken = (u: string) => {
-        return [...students, ...teachers, ...admins, ...allUsers].some((x: any) => x.username === u);
+      const findUserByUsername = (u: string) => {
+        const ul = String(u || '').toLowerCase();
+        return [...allUsers, ...students, ...teachers, ...admins].find((x: any) => String(x?.username || '').toLowerCase() === ul);
       };
-
-      const ensureUsername = (name: string, desired?: string) => {
-        let username = (desired || '').trim();
-        if (!username) username = UsernameGenerator.generateFromName(name, 'student');
-        if (isUsernameTaken(username)) {
-          const base = UsernameGenerator.generateFromName(name, 'student');
-          let attempt = base;
-          let i = 1;
-          while (isUsernameTaken(attempt) && i < 1000) {
-            attempt = `${base}${i}`;
-            i++;
-          }
-          username = attempt;
-        }
-        return username;
-      };
+      const isUsernameTaken = (u: string) => Boolean(findUserByUsername(u));
 
       const normRole = (r: string) => {
         const v = r.toLowerCase();
@@ -4058,7 +4446,19 @@ export default function Configuration() {
         const name = getByAliases(row, ['name','nombre']);
         const rut = cleanRut(getByAliases(row, ['rut']));
         const email = getByAliases(row, ['email','correo']);
-        const username = ensureUsername(name, getByAliases(row, ['username','usuario']));
+        const desiredUsername = getByAliases(row, ['username','usuario']);
+        // Validaciones estrictas de username: requerido, formato y no duplicado
+        if (!desiredUsername) {
+          errors.push(`Fila ${rowIndex}: Falta username para "${name}"`);
+          continue;
+        }
+        const usernamePattern = /^[a-zA-Z0-9._-]{3,}$/; // username simple
+        const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/; // email válido
+        if (!usernamePattern.test(desiredUsername) && !emailPattern.test(desiredUsername)) {
+          errors.push(`Fila ${rowIndex}: Username inválido "${desiredUsername}" (usa letras/números . _ - o un email válido)`);
+          continue;
+        }
+        const username = desiredUsername;
         const password = getByAliases(row, ['password','contraseña','contrasena']);
         const courseName = getByAliases(row, ['course','curso']);
         const sectionName = getByAliases(row, ['section','sección','seccion']);
@@ -4081,7 +4481,18 @@ export default function Configuration() {
           updatedAt: new Date()
         } as any;
 
+        // El username puede ser un email o un nombre simple; no mutamos el valor entregado
+        // Asegurar displayName consistente basado en name
+        baseUser.displayName = baseUser.displayName || name;
+
   if (role === 'student') {
+          // Verificación de duplicados específica para estudiantes (no merge automático)
+          const existingStudent = (students.find((s:any)=> String(s.username||'').toLowerCase() === String(username).toLowerCase())
+            || (allUsers.find((u:any)=> String(u.username||'').toLowerCase() === String(username).toLowerCase() && String(u.role||'').toLowerCase()==='student')));
+          if (existingStudent) {
+            errors.push(`Fila ${rowIndex}: Username duplicado "${username}" (estudiante ya existe)`);
+            continue;
+          }
           const wantedCourseNorm = normalize(courseName);
           const course = courses.find((c: any) => normalize(c.name || '') === wantedCourseNorm);
           if (!course) {
@@ -4110,9 +4521,15 @@ export default function Configuration() {
           };
           students.push(newStudent);
           // Agregar al arreglo principal de usuarios SOLO cuando se crea el usuario
-          allUsers.push({ ...newStudent, role: 'student', password });
+          allUsers.push({ ...newStudent, role: 'student', password, displayName: name, email: baseUser.email, username: baseUser.username });
           createdStudents++;
         } else if (role === 'teacher') {
+          // Permitir múltiples filas para el mismo profesor (merge), pero bloquear si el username pertenece a OTRO rol
+          const existingUser = findUserByUsername(username);
+          if (existingUser && String(existingUser.role || '').toLowerCase() !== 'teacher') {
+            errors.push(`Fila ${rowIndex}: Username en uso por otro rol "${username}"`);
+            continue;
+          }
           // Profesores: permitir abreviaturas (MAT, LEN, HIST, CPC, etc.) o nombres completos
           const selectedSubjects = parseSubjectsToNames(subjectsStr);
           if (selectedSubjects.length === 0) {
@@ -4144,7 +4561,7 @@ export default function Configuration() {
             teachers.push(teacherRef);
             createdTeachers++;
             // Agregar al arreglo principal de usuarios SOLO cuando se crea el usuario
-            allUsers.push({ ...teacherRef, role: 'teacher', password });
+            allUsers.push({ ...teacherRef, role: 'teacher', password, displayName: name, email: baseUser.email, username: baseUser.username });
           }
 
           // Intentar crear asignaciones si vienen curso/sección en la fila
@@ -4189,6 +4606,13 @@ export default function Configuration() {
             });
           }
         } else if (role === 'admin') {
+          // Duplicados para admins: no permitir username ya existente
+          const existingAdmin = (admins.find((a:any)=> String(a.username||'').toLowerCase() === String(username).toLowerCase())
+            || (allUsers.find((u:any)=> String(u.username||'').toLowerCase() === String(username).toLowerCase() && String(u.role||'').toLowerCase()==='admin')));
+          if (existingAdmin) {
+            errors.push(`Fila ${rowIndex}: Username duplicado "${username}" (admin ya existe)`);
+            continue;
+          }
           const newAdmin = {
             ...baseUser,
             uniqueCode: EducationCodeGenerator.generateAdminCode(),
@@ -4199,7 +4623,7 @@ export default function Configuration() {
           };
           admins.push(newAdmin);
           // Agregar al arreglo principal de usuarios SOLO cuando se crea el usuario
-          allUsers.push({ ...newAdmin, role: 'admin', password });
+          allUsers.push({ ...newAdmin, role: 'admin', password, displayName: name, email: baseUser.email, username: baseUser.username });
           createdAdmins++;
         } else {
           errors.push(`Rol desconocido: ${getByAliases(row, ['role','rol'])}`);
@@ -4229,9 +4653,14 @@ export default function Configuration() {
         if (!dedupMap.has(key)) dedupMap.set(key, u);
       }
       const uniqueUsers = Array.from(dedupMap.values());
-  try { localStorage.setItem('smart-student-users', JSON.stringify(uniqueUsers)); }
-  catch (e) { console.warn('Quota when saving users:', e); }
+  if (!safeSaveSmartStudentUsers(uniqueUsers, 'bulk-excel users dedup')) {
+    console.warn('No se pudieron guardar usuarios (bulk-excel users dedup)');
+  }
+      try { window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-excel-users-dedup', total: uniqueUsers.length } })); } catch {}
   LocalStorageManager.setTeacherAssignmentsForYear(selectedYear, teacherAssignments);
+  // Espejo global para compatibilidad con páginas que leen sin año
+  try { localStorage.setItem('smart-student-teacher-assignments', JSON.stringify(teacherAssignments)); } catch {}
+  try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-teacher-assignments', newValue: JSON.stringify(teacherAssignments) })); } catch {}
   try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'bulk-import-excel-initial' } })); } catch {}
 
       // Auto: crear cursos/Secciones estándar si faltan y recalcular contadores
@@ -4303,6 +4732,17 @@ export default function Configuration() {
           window.dispatchEvent(new CustomEvent('coursesChanged', { detail: { source: 'bulk-import-excel' } }));
           window.dispatchEvent(new CustomEvent('sectionsChanged', { detail: { source: 'bulk-import-excel' } }));
         } catch {}
+        // Y reflejar espejo global para vistas legacy con StorageEvent
+        try {
+          const coursesY2 = LocalStorageManager.getCoursesForYear(selectedYear) || [];
+          localStorage.setItem('smart-student-courses', JSON.stringify(coursesY2));
+          window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-courses', newValue: JSON.stringify(coursesY2) }));
+        } catch {}
+        try {
+          const sectionsY2 = LocalStorageManager.getSectionsForYear(selectedYear) || [];
+          localStorage.setItem('smart-student-sections', JSON.stringify(sectionsY2));
+          window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-sections', newValue: JSON.stringify(sectionsY2) }));
+        } catch {}
       } catch (e) {
         console.warn('[BULK IMPORT][AUTO] No se pudo completar la automatización post-carga:', e);
       }
@@ -4315,9 +4755,21 @@ export default function Configuration() {
         }
       } catch {}
 
+      // Construir breve desglose de errores comunes
+      const dupStudentErrors = errors.filter(e=>/Username duplicado.*estudiante/i.test(e)).length;
+      const dupTeacherOtherRole = errors.filter(e=>/Username en uso por otro rol/i.test(e)).length;
+      const invalidUsernameErrors = errors.filter(e=>/Username inválido/i.test(e)).length;
+      const missingUsernameErrors = errors.filter(e=>/Falta username/i.test(e)).length;
+      const shortSummaryParts = [] as string[];
+      if (dupStudentErrors) shortSummaryParts.push(`Usernames duplicados (estudiantes): ${dupStudentErrors}`);
+      if (dupTeacherOtherRole) shortSummaryParts.push(`Usernames usados por otro rol: ${dupTeacherOtherRole}`);
+      if (invalidUsernameErrors) shortSummaryParts.push(`Usernames inválidos: ${invalidUsernameErrors}`);
+      if (missingUsernameErrors) shortSummaryParts.push(`Usernames faltantes: ${missingUsernameErrors}`);
+      const shortSummary = shortSummaryParts.length ? ` | ${shortSummaryParts.join(' | ')}` : '';
+
       toast({
         title: 'Carga masiva completada',
-        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}. Errores: ${errors.length}`,
+        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}. Errores: ${errors.length}${shortSummary}`,
         variant: errors.length ? 'destructive' : 'default'
       });
 
@@ -4425,7 +4877,7 @@ export default function Configuration() {
       });
 
       if (repairedCount > 0) {
-        localStorage.setItem('smart-student-users', JSON.stringify(repairedUsers));
+  safeSaveSmartStudentUsers(repairedUsers, 'repairExistingUsers');
         
         toast({
           title: translate('configUsersRepairedTitle') || 'Usuarios reparados',
@@ -4449,8 +4901,22 @@ export default function Configuration() {
 
   const resetAllData = async () => {
     try {
+      // Mostrar ventana de progreso
+      const STEP_TOTAL = 13;
+      setShowResetProgressModal(true);
+      setResetSystemProgress({ phase: t('configResetStarting', 'Iniciando reinicio…'), current: 0, total: STEP_TOTAL });
+      const advance = async (phase: string) => {
+        setResetSystemProgress(prev => ({ phase, current: Math.min(prev.current + 1, STEP_TOTAL), total: STEP_TOTAL }));
+        // Pequeña espera para permitir renderizar el avance y no bloquear la UI
+        await new Promise(res => setTimeout(res, 50));
+      };
+
+      // Cerrar diálogo de confirmación si estaba abierto
+      try { setShowResetDialog(false); } catch {}
+
       // 1) Limpiar SQL (IndexedDB/Supabase) antes que localStorage
       try {
+  await advance(t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…'));
         // Calificaciones + actividades
         if (clearAllSQLData) {
           await clearAllSQLData();
@@ -4467,6 +4933,7 @@ export default function Configuration() {
         console.warn('Advertencia: no se pudo limpiar por completo la base SQL antes del reset:', e);
       }
 
+  await advance(t('configResetPhaseMainKeys', 'Eliminando datos principales…'));
       // Helper: remove base key and any chunked artifacts (__parts, __where, __part_N)
       const removeLargeArtifacts = (baseKey: string) => {
         try { localStorage.removeItem(baseKey); } catch {}
@@ -4490,11 +4957,13 @@ export default function Configuration() {
       localStorage.removeItem('smart-student-assignments');
       localStorage.removeItem('smart-student-config');
 
+  await advance(t('configResetPhaseAdditional', 'Eliminando datos adicionales…'));
       // Clear additional data (nuevo)
       localStorage.removeItem('smart-student-administrators');
       localStorage.removeItem('smart-student-teacher-assignments');
   localStorage.removeItem('smart-student-communications');
 
+  await advance(t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…'));
       // Also clear legacy data
       localStorage.removeItem('smart-student-users');
       localStorage.removeItem('smart-student-tasks');
@@ -4522,6 +4991,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar resúmenes de asistencia:', e);
       }
 
+  await advance(t('configResetPhaseTests', 'Eliminando datos de pruebas…'));
       // NUEVO: Eliminar datos de pruebas (tests) y calificaciones de pruebas
       try {
         const testsRemoval: string[] = [];
@@ -4539,6 +5009,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar datos de pruebas:', e);
       }
 
+  await advance(t('configResetPhaseSubmissions', 'Eliminando envíos y calificaciones históricas…'));
       // NUEVO: Eliminar envíos y calificaciones (tareas/entregas históricas utilizadas por herramientas previas)
       try {
         ['smart-student-submissions', 'smart-student-grades', 'smart-student-teacher-feedback'].forEach(k => {
@@ -4548,6 +5019,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar claves de envíos/calificaciones:', e);
       }
 
+  await advance(t('configResetPhaseSlides', 'Eliminando presentaciones…'));
       // ✅ NUEVO: Eliminar presentaciones por usuario (todas las claves smart-student-slides-*)
       try {
         const toRemove: string[] = [];
@@ -4560,6 +5032,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar presentaciones por usuario:', e);
       }
 
+  await advance(t('configResetPhaseCalendar', 'Eliminando configuraciones de calendario…'));
       // ✅ NUEVO: Eliminar todas las configuraciones de calendario admin
       try {
         const keysToRemove: string[] = [];
@@ -4574,6 +5047,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar las configuraciones del calendario admin:', e);
       }
 
+  await advance(t('configResetPhaseYearly', 'Eliminando colecciones por año…'));
       // ✅ NUEVO: Eliminar colecciones por año (YYYY) para cursos, secciones, materias, usuarios, asignaciones y calificaciones
       try {
         const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments|test-grades))-\d{4}$/;
@@ -4625,6 +5099,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar las claves por año:', e);
       }
 
+  await advance(t('configResetPhaseArtifacts', 'Eliminando artefactos fragmentados…'));
       // NUEVO: Asegurar limpieza de artefactos chunked de claves principales
       try {
         [
@@ -4659,6 +5134,7 @@ export default function Configuration() {
         console.warn('No se pudieron limpiar artefactos chunked:', e);
       }
 
+  await advance(t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…'));
       // LIMPIEZA EXHAUSTIVA: Eliminar TODAS las claves que contengan test-grades, calificaciones o cualquier resto
       try {
         const allKeysToRemove: string[] = [];
@@ -4721,13 +5197,12 @@ export default function Configuration() {
         console.warn('Error en limpieza exhaustiva:', e);
       }
 
+      await advance(translate('configResetPhaseRestore') || 'Restaurando configuración base…');
       toast({
-        title: translate('systemReset') || 'System reset',
-        description: translate('configDataDeletedDescription') || 'Todos los datos locales y SQL han sido eliminados',
+        title: t('systemReset', 'Reinicio del sistema'),
+        description: t('configDataDeletedDescription', 'Todos los datos locales y SQL han sido eliminados'),
         variant: 'default'
       });
-
-      setShowResetDialog(false);
 
       // Reestablecer configuración base con maxStudentsPerSection=45 para futuros inicios
       try {
@@ -4748,16 +5223,18 @@ export default function Configuration() {
         } catch {}
       } catch {}
 
-      // Refresh page
+  await advance(t('configResetPhaseReload', 'Reiniciando…'));
+      // Refresh page (pequeño delay para mostrar 100%)
       setTimeout(() => {
         window.location.reload();
-      }, 1000);
+      }, 800);
     } catch (error) {
       toast({
         title: translate('error') || 'Error',
         description: translate('configResetSystemError') || 'No se pudo reiniciar el sistema',
         variant: 'destructive'
       });
+      try { setShowResetProgressModal(false); } catch {}
     }
   };
 
@@ -4777,7 +5254,7 @@ export default function Configuration() {
         return { ...user, password: newPassword };
       });
 
-      localStorage.setItem('smart-student-users', JSON.stringify(updatedUsers));
+  safeSaveSmartStudentUsers(updatedUsers, 'regeneratePasswords');
 
       toast({
         title: translate('configPasswordsRegeneratedTitle') || 'Contraseñas regeneradas',
@@ -5011,7 +5488,7 @@ export default function Configuration() {
       console.log('🔍 [USUARIO DEBUG] Usuario a agregar:', newUserForMain);
       
       const updatedAllUsers = [...allUsers, newUserForMain];
-      localStorage.setItem('smart-student-users', JSON.stringify(updatedAllUsers));
+  safeSaveSmartStudentUsers(updatedAllUsers, 'createUser');
       
       // Disparar eventos de sincronización global
       try {
@@ -5693,7 +6170,19 @@ export default function Configuration() {
                     </Button>
                   </DialogTrigger>
                 </div>
-                <DialogContent>
+                <DialogContent
+                  // Bloquear interacción externa y asegurar foco dentro del modal
+                  onInteractOutside={(e) => { try { e.preventDefault(); } catch {} }}
+                  onPointerDownOutside={(e) => { try { e.preventDefault(); } catch {} }}
+                  onEscapeKeyDown={(e) => { try { e.preventDefault(); } catch {} }}
+                  onOpenAutoFocus={(e) => {
+                    try {
+                      const el = document.getElementById('reset-confirm-accept');
+                      if (el) { e.preventDefault(); (el as HTMLElement).focus(); }
+                    } catch {}
+                  }}
+                  aria-modal="true"
+                >
                   <DialogHeader>
                     <DialogTitle className="flex items-center">
                       <AlertTriangle className="w-5 h-5 mr-2" />
@@ -5715,6 +6204,7 @@ export default function Configuration() {
 
                   <div className="flex gap-2">
                     <Button
+                      id="reset-confirm-accept"
                       variant="destructive"
                       onClick={resetAllData}
                       className="flex-1"
@@ -5723,6 +6213,7 @@ export default function Configuration() {
                       {translate('configConfirmResetButton') || 'Sí, reiniciar sistema'}
                     </Button>
                     <Button
+                      id="reset-confirm-cancel"
                       variant="outline"
                       onClick={() => setShowResetDialog(false)}
                       className="flex-1 border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none"
@@ -5736,6 +6227,66 @@ export default function Configuration() {
           </div>
         </CardContent>
       </Card>
+
+      {/* Modal: Progreso de Reinicio del Sistema */}
+      <Dialog
+        open={showResetProgressModal}
+        onOpenChange={(o)=>{
+          // Evitar que se cierre mientras esté en progreso
+          if (!o) {
+            if (resetSystemProgress.current >= resetSystemProgress.total) {
+              setShowResetProgressModal(false);
+            } else {
+              // Forzar a permanecer abierto
+              setShowResetProgressModal(true);
+            }
+          } else {
+            setShowResetProgressModal(true);
+          }
+        }}
+      >
+        <DialogContent
+          className="sm:max-w-md"
+          // Bloquear cierre por click fuera o Escape
+          onInteractOutside={(e: any) => { try { if (resetSystemProgress.current < resetSystemProgress.total) e.preventDefault(); } catch {} }}
+          onPointerDownOutside={(e: any) => { try { if (resetSystemProgress.current < resetSystemProgress.total) e.preventDefault(); } catch {} }}
+          onEscapeKeyDown={(e: any) => { try { if (resetSystemProgress.current < resetSystemProgress.total) e.preventDefault(); } catch {} }}
+          onOpenAutoFocus={(e: any) => {
+            // Asegurar foco dentro del modal
+            try {
+              const el = document.getElementById('reset-progress-close');
+              if (el) { e.preventDefault(); (el as HTMLElement).focus(); }
+            } catch {}
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center">
+              <Trash2 className="w-5 h-5 mr-2 text-red-600" />
+              {t('configResetInProgressTitle', 'Eliminando datos del sistema…')}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="text-sm text-muted-foreground flex justify-between">
+              <span>{t('configResetPhaseLabel', 'Fase:')}</span>
+              <span className="font-medium">{resetSystemProgress.phase}</span>
+            </div>
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>{resetSystemProgress.current}/{resetSystemProgress.total}</span>
+              </div>
+              <Progress value={resetSystemProgress.total ? (resetSystemProgress.current / resetSystemProgress.total) * 100 : 0} />
+            </div>
+            <div className="text-xs text-muted-foreground">
+              {t('configResetDoNotClose', 'No cierres esta ventana. La página se recargará automáticamente al finalizar.')}
+            </div>
+            <div className="flex justify-end">
+              <Button id="reset-progress-close" size="sm" variant="outline" onClick={()=>setShowResetProgressModal(false)} disabled={resetSystemProgress.current < resetSystemProgress.total}>
+                {t('close', 'Cerrar')}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Security Tools */}
       <Card>
@@ -5816,7 +6367,18 @@ export default function Configuration() {
 
   {/* Modal de confirmación de importación (UI del proyecto) */}
       <Dialog open={showImportConfirmDialog} onOpenChange={setShowImportConfirmDialog}>
-        <DialogContent>
+        <DialogContent
+          // Evitar que desaparezca por clic fuera o Escape
+          onPointerDownOutside={(e) => { try { e.preventDefault(); } catch {} }}
+          onInteractOutside={(e) => { try { e.preventDefault(); } catch {} }}
+          onEscapeKeyDown={(e) => { try { e.preventDefault(); } catch {} }}
+          onOpenAutoFocus={(e) => {
+            try {
+              const el = document.getElementById('import-confirm-accept');
+              if (el) { e.preventDefault(); (el as HTMLElement).focus(); }
+            } catch {}
+          }}
+        >
           <DialogHeader>
             <DialogTitle>
               {translate('configImportDataTitle') || 'Confirmar importación de datos'}
@@ -5839,6 +6401,7 @@ export default function Configuration() {
                 {translate('configCancelButton') || 'Cancelar'}
               </Button>
               <Button
+                id="import-confirm-accept"
                 className="bg-green-600 hover:bg-green-700"
                 onClick={() => {
                   const data = pendingImportData;
@@ -5860,7 +6423,17 @@ export default function Configuration() {
 
       {/* Ventana emergente: Resultado de la última carga por Excel */}
       <Dialog open={showExcelSummaryDialog} onOpenChange={setShowExcelSummaryDialog}>
-        <DialogContent>
+        <DialogContent
+          // Mantener el foco dentro y evitar cierre accidental
+          onInteractOutside={(e) => { try { e.preventDefault(); } catch {} }}
+          onEscapeKeyDown={(e) => { try { e.preventDefault(); } catch {} }}
+          onOpenAutoFocus={(e) => {
+            try {
+              const el = document.getElementById('excel-summary-close');
+              if (el) { e.preventDefault(); (el as HTMLElement).focus(); }
+            } catch {}
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="flex items-center">
               {excelImportSummary?.errors ? (
@@ -5896,6 +6469,7 @@ export default function Configuration() {
               <Button
                 variant="outline"
                 className="border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 transition-colors dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200"
+                id="excel-summary-close"
                 onClick={() => setShowExcelSummaryDialog(false)}
               >
                 {translate('close') || 'Cerrar'}
@@ -5910,7 +6484,7 @@ export default function Configuration() {
         open={showNewYearDialog}
         onOpenChange={setShowNewYearDialog}
         selectedYear={selectedYear}
-        t={t}
+        t={(key: string, fb?: string) => t(key, fb)}
         onCreated={(targetYear) => {
           try {
             setAvailableYears(LocalStorageManager.listYears());

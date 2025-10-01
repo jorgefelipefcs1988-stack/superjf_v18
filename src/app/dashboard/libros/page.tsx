@@ -216,6 +216,39 @@ export default function LibrosPage() {
   };
 
   // Group books by course - filtered by user permissions and teacher assignments
+  // Helper: cursos accesibles para estudiante (usa activeCourses; si no hay, deriva desde asignaciones)
+  const getStudentAccessibleCourses = () => {
+    const base = getAccessibleCourses() || [];
+    if (user.role !== 'student') return base;
+    if (Array.isArray(base) && base.length > 0) return base;
+
+    try {
+      const assignments = JSON.parse(localStorage.getItem('smart-student-student-assignments') || '[]');
+      const courses = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
+      const sections = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
+      const my = Array.isArray(assignments) ? assignments.filter((a: any) => String(a.studentId) === String(user.id) || String(a.studentUsername) === String(user.username)) : [];
+      const names = new Set<string>();
+      for (const a of my) {
+        let courseName: string | null = null;
+        if (a.courseId) {
+          const c = courses.find((c: any) => String(c.id) === String(a.courseId));
+          courseName = c?.name || null;
+        } else if (a.sectionId) {
+          const s = sections.find((s: any) => String(s.id) === String(a.sectionId));
+          if (s) {
+            const c = courses.find((c: any) => String(c.id) === String(s.courseId));
+            courseName = c?.name || null;
+          }
+        }
+        if (courseName) names.add(String(courseName));
+      }
+      const list = Array.from(names);
+      return list.length > 0 ? list : base;
+    } catch {
+      return base;
+    }
+  };
+
   const booksByCourse = useMemo(() => {
     let filteredBooks = [...bookPDFs];
 
@@ -252,12 +285,14 @@ export default function LibrosPage() {
         // Si no se pueden obtener asignaciones, mostrar solo libros básicos por defecto
         filteredBooks = bookPDFs.filter(book => book.course === '4to Básico' && book.subject === 'Matemáticas');
       }
+    } else if (user.role === 'student') {
+      // Para estudiantes: tomar cursos desde activeCourses; si está vacío, usar asignaciones
+      const accessibleCourses = getStudentAccessibleCourses();
+      filteredBooks = bookPDFs.filter(book => accessibleCourses.includes(book.course));
     } else {
-      // Para estudiantes y admin, usar lógica existente
+      // Admin u otros roles: lógica existente
       const accessibleCourses = getAccessibleCourses();
-      filteredBooks = bookPDFs.filter(book => 
-        hasAccessToCourse(book.course) && accessibleCourses.includes(book.course)
-      );
+      filteredBooks = bookPDFs.filter(book => accessibleCourses.includes(book.course));
     }
     
     // Agrupar libros filtrados por curso
@@ -270,7 +305,7 @@ export default function LibrosPage() {
     }, {} as Record<string, BookPDF[]>);
 
     return grouped;
-  }, [user.role, getAccessibleCourses, hasAccessToCourse]);
+  }, [user.role, user.id, user.username, getAccessibleCourses]);
 
   // 📚 FUNCIÓN PARA VERIFICAR ACCESO A UN LIBRO ESPECÍFICO
   const hasAccessToBook = (book: BookPDF) => {
@@ -286,9 +321,13 @@ export default function LibrosPage() {
       );
       
       return courseMatch && subjectMatch;
+    } else if (user.role === 'student') {
+      const accessibleCourses = getStudentAccessibleCourses();
+      return accessibleCourses.includes(book.course);
     } else {
-      // Para estudiantes y admin, usar verificación existente
-      return hasAccessToCourse(book.course);
+      // Admin u otros roles
+      const accessibleCourses = getAccessibleCourses();
+      return accessibleCourses.includes(book.course);
     }
   };
 

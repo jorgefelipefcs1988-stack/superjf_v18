@@ -15,6 +15,7 @@ import { submitEvaluationAction, generateEvaluationAction } from '@/actions/eval
 import { useToast } from "@/hooks/use-toast";
 import { useAIProgress } from "@/hooks/use-ai-progress";
 import { cn } from '@/lib/utils';
+import { contentDB } from '@/lib/sql-content';
 import { Label } from '@/components/ui/label';
 import type { EvaluationHistoryItem } from '@/lib/types';
 import { useSearchParams, useRouter } from 'next/navigation';
@@ -413,6 +414,26 @@ export default function EvaluacionPage() {
     const totalQuestions = evaluationQuestions.length;
     const percentage = totalQuestions > 0 ? (finalScore / totalQuestions) * 100 : 0;
     setCompletionPercentage(percentage);
+    // Guardar evaluación en la nueva base de datos (Supabase/IDB)
+    try {
+      await contentDB.saveEvaluation({
+        id: crypto.randomUUID(),
+        userId: (user as any)?.id || null,
+        username: user?.username || null,
+        courseId: selectedCourse || null,
+        sectionId: null,
+        subjectName: selectedBook || selectedSubject || null,
+        topic: currentTopicForDisplay || topic,
+        score: finalScore,
+        totalQuestions: totalQuestions,
+        percentage: Math.round(percentage),
+        timeSpentSeconds: startTime ? Math.floor((Date.now() - startTime.getTime()) / 1000) : undefined,
+        language: currentUiLanguage,
+        createdAt: new Date().toISOString()
+      });
+    } catch (e) {
+      console.warn('[Evaluación] No se pudo persistir evaluación en BD', e);
+    }
 
     if (percentage === 100) {
       setMotivationalMessageKey('evalMotivationalPerfect');

@@ -16,6 +16,8 @@ import { cn } from '@/lib/utils';
 import { userService, UserService } from '@/services/user.service';
 import type { UserProfile as BackendUserProfile, Course, Subject } from '@/services/user.service';
 import { getAllAvailableSubjects } from '@/lib/subjects-colors';
+import { getSubjectsForCourse as getBooksSubjectsForCourse, getAllCourses as getAllBooksCourses } from '@/lib/books-data';
+import { contentDB } from '@/lib/sql-content';
 
 // Mock Data - UserProfile actualizado para nueva estructura
 const userProfileData: UserProfile = {
@@ -110,7 +112,10 @@ export default function PerfilClient() {
       }
     };
 
-    const config = roleConfig[user.role];
+    // Normalizar clave de rol al conjunto esperado
+    const roleKey: 'admin' | 'teacher' | 'student' =
+      user.role === 'admin' ? 'admin' : user.role === 'teacher' ? 'teacher' : 'student';
+    const config = roleConfig[roleKey];
     if (!config) return null;
 
     const IconComponent = config.icon;
@@ -176,16 +181,38 @@ export default function PerfilClient() {
 
   // Función auxiliar para obtener las estadísticas filtradas por curso
   const getFilteredLearningStats = () => {
+    // Resolver nombre de curso contra catálogo de libros (tolerante a acentos/secciones)
+    const resolveCourseNameForBooks = (input: string): string | null => {
+      if (!input || typeof input !== 'string') return null;
+      const stripSection = (s: string) => s.split(' - ')[0];
+      const norm = (s: string) => s
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+      const target = norm(stripSection(input));
+      try {
+        const all = getAllBooksCourses() as string[];
+        // Prefer exact first, luego normalizado
+        if (all.includes(stripSection(input))) return stripSection(input);
+        const found = all.find(c => norm(c) === target);
+        return found || null;
+      } catch {
+        return stripSection(input);
+      }
+    };
     if (!user) return [];
     
     // Obtener datos actualizados del usuario desde localStorage
     let updatedUserData = user;
+    let fullUserData: any = null;
     try {
       const storedUsers = localStorage.getItem('smart-student-users');
       if (storedUsers) {
         const usersData = JSON.parse(storedUsers);
         const currentUserData = usersData.find((u: any) => u.username === user.username);
         if (currentUserData) {
+          fullUserData = currentUserData;
           updatedUserData = {
             ...user,
             activeCourses: currentUserData.activeCourses || [],
@@ -197,12 +224,84 @@ export default function PerfilClient() {
       console.error("Error loading updated user data:", error);
     }
 
-    // Obtener el curso actual del usuario (priorizar nombres reales)
-    const currentCourse = (updatedUserData as any).activeCourseNames && (updatedUserData as any).activeCourseNames.length > 0 
-      ? (updatedUserData as any).activeCourseNames[0]
-      : updatedUserData.activeCourses && updatedUserData.activeCourses.length > 0 
-        ? updatedUserData.activeCourses[0] 
-      : '';
+    // Mapeo común de nombres de asignaturas (del sistema de libros) a keys de locales
+    const mapNameToKey: Record<string, string> = {
+      'Matemáticas': 'subjectMath',
+      'Ciencias Naturales': 'subjectScience',
+      'Historia, Geografía y Ciencias Sociales': 'subjectHistory',
+      'Lenguaje y Comunicación': 'subjectLanguage',
+      'Física': 'subjectPhysics',
+      'Química': 'subjectChemistry',
+      'Biología': 'subjectBiology',
+      'Inglés': 'subjectEnglish',
+      'Ciencias para la Ciudadanía': 'subjectScience', // se agrupa bajo Ciencia
+      'Educación Ciudadana': 'subjectHistory', // se agrupa bajo Historia/CIENCIAS SOCIALES
+      'Filosofía': 'subjectHistory' // agrupación por sociales
+    };
+
+    // Si es profesor: usar sus asignaturas reales para filtrar el template
+    try {
+      if ((updatedUserData as any).role === 'teacher') {
+        // 1) Intentar desde smart-student-teacher-assignments
+        const assignments = JSON.parse(localStorage.getItem('smart-student-teacher-assignments') || '[]');
+        const teacherId = fullUserData?.id || (updatedUserData as any).id;
+        const teacherAssigns = Array.isArray(assignments) ? assignments.filter((a: any) => a.teacherId === teacherId) : [];
+        const subjectsFromAssignments = new Set<string>();
+        teacherAssigns.forEach((a: any) => { if (a?.subjectName) subjectsFromAssignments.add(String(a.subjectName)); });
+
+        // 2) Fallback: teachingSubjects o courseSubjectAssignments
+        if (subjectsFromAssignments.size === 0 && fullUserData) {
+          if (Array.isArray(fullUserData.teachingSubjects)) {
+            fullUserData.teachingSubjects.forEach((s: string) => subjectsFromAssignments.add(String(s)));
+          }
+          if (Array.isArray(fullUserData.courseSubjectAssignments)) {
+            fullUserData.courseSubjectAssignments.forEach((csa: any) => {
+              (csa?.subjects || []).forEach((s: string) => subjectsFromAssignments.add(String(s)));
+            });
+          }
+        }
+
+        const subjectsArray = Array.from(subjectsFromAssignments);
+        const subjectKeys = subjectsArray.map((name) => mapNameToKey[name]).filter(Boolean);
+
+        if (subjectKeys.length > 0) {
+          const selected = learningStatsTemplate.filter((t) => subjectKeys.includes(t.nameKey));
+          // adjuntar nombres reales como label para renderizar
+          const withLabels = selected.map((t) => {
+            const idx = subjectKeys.indexOf(t.nameKey);
+            const realName = subjectsArray[idx] || undefined;
+            return { ...t, label: realName };
+          });
+          return withLabels;
+        }
+        // si no hay asignaturas detectadas, continuar con lógica por curso
+      }
+    } catch (err) {
+      console.warn('No se pudo determinar asignaturas del profesor para Aprendizaje, usando fallback por curso.', err);
+    }
+
+    // Obtener el curso actual (priorizar nombres reales)
+    let currentCourse = '';
+    if ((updatedUserData as any).role === 'student') {
+      // Preferir curso/sección reales desde gestión
+      try {
+        const info = getStudentCourseInfo(fullUserData || updatedUserData);
+        if (info?.courseName) currentCourse = info.courseName;
+      } catch {}
+      // Fallback: convertir id a nombre si es necesario
+      if (!currentCourse) {
+        const ac = (fullUserData?.activeCourses || (updatedUserData as any)?.activeCourses || []) as string[];
+        if (ac.length > 0) {
+          currentCourse = getCourseNameById(ac[0]);
+        }
+      }
+    } else {
+      currentCourse = (updatedUserData as any).activeCourseNames && (updatedUserData as any).activeCourseNames.length > 0 
+        ? (updatedUserData as any).activeCourseNames[0]
+        : updatedUserData.activeCourses && updatedUserData.activeCourses.length > 0 
+          ? updatedUserData.activeCourses[0] 
+        : '';
+    }
 
     // Función para obtener asignaturas según el curso
     const getSubjectsForCourse = (course: string) => {
@@ -238,14 +337,28 @@ export default function PerfilClient() {
       ];
     };
 
-    // Obtener las asignaturas del curso actual del estudiante
+    // Estudiante: intentar derivar asignaturas REALES desde libros para el curso actual
+    try {
+  const resolvedCourse = resolveCourseNameForBooks(currentCourse) || currentCourse;
+  const subjectsFromBooks = getBooksSubjectsForCourse(resolvedCourse) as string[];
+      const subjectKeys = Array.isArray(subjectsFromBooks) ? subjectsFromBooks.map((n) => mapNameToKey[n]).filter(Boolean) : [];
+      if (subjectKeys.length > 0) {
+        const selected = learningStatsTemplate.filter((t) => subjectKeys.includes(t.nameKey));
+        const withLabels = selected.map((t) => {
+          const idx = subjectKeys.indexOf(t.nameKey);
+          const realName = subjectsFromBooks[idx] || undefined;
+          return { ...t, label: realName };
+        });
+        return withLabels;
+      }
+    } catch (e) {
+      console.warn('No se pudieron obtener asignaturas desde libros para el curso', currentCourse, e);
+    }
+
+    // Fallback: usar conjuntos genéricos por nivel si no se pudo mapear por libros
     const userSubjects = getSubjectsForCourse(currentCourse);
     const userSubjectKeys = userSubjects.map(subject => subject.nameKey);
-
-    // Filtrar el template para incluir solo las asignaturas del curso actual
-    return learningStatsTemplate.filter(statTemplate => 
-      userSubjectKeys.includes(statTemplate.nameKey)
-    );
+    return learningStatsTemplate.filter(statTemplate => userSubjectKeys.includes(statTemplate.nameKey));
   };
 
   // ✨ FUNCIÓN PARA CONVERTIR IDS A NOMBRES DE CURSO ✨
@@ -411,35 +524,54 @@ export default function PerfilClient() {
     if (!mounted) return;
     
     try {
-      const storedHistoryString = localStorage.getItem('evaluationHistory');
-      if (storedHistoryString) {
+      // Preferir historial por usuario; fallback a historial global si existe
+      const userHistoryKey = user?.username ? `evaluationHistory_${user.username}` : null;
+      const storedUserHistoryString = userHistoryKey ? localStorage.getItem(userHistoryKey) : null;
+      const storedGlobalHistoryString = localStorage.getItem('evaluationHistory');
+
+      const source = storedUserHistoryString ?? storedGlobalHistoryString;
+
+      if (source) {
         try {
-          const storedHistory: EvaluationHistoryItem[] = JSON.parse(storedHistoryString);
-          setEvaluationHistory(storedHistory);
+          const storedHistory: EvaluationHistoryItem[] = JSON.parse(source);
+          setEvaluationHistory(Array.isArray(storedHistory) ? storedHistory : []);
         } catch (error) {
           console.error("Failed to parse evaluation history from localStorage:", error);
           setEvaluationHistory([]); 
         }
       }
-       // Load counts for summaries, maps, and quizzes
-      const summariesCount = localStorage.getItem('summariesCreatedCount') || '0';
-      const mapsCount = localStorage.getItem('mapsCreatedCount') || '0';
-      const quizzesCount = localStorage.getItem('quizzesCreatedCount') || '0';
 
-      setDynamicProfileCards(prevCards => prevCards.map(card => {
-          if (card.labelKey === "statSummaries") return { ...card, value: summariesCount };
-          if (card.labelKey === "statMaps") return { ...card, value: mapsCount };
-          if (card.labelKey === "statQuizzes") return { ...card, value: quizzesCount };
-          return card;
-      }));
+      // Cargar contadores desde la BD (Supabase o IndexedDB); fallback a LocalStorage si falla
+      (async () => {
+        try {
+          const uname = user?.username || null;
+          const counts = await contentDB.countByUsername(uname);
+          setDynamicProfileCards(prevCards => prevCards.map(card => {
+            if (card.labelKey === 'statSummaries') return { ...card, value: String(counts.summaries) };
+            if (card.labelKey === 'statMaps') return { ...card, value: String(counts.maps) };
+            if (card.labelKey === 'statQuizzes') return { ...card, value: String(counts.quizzes) };
+            return card;
+          }));
+        } catch (e) {
+          const summariesCount = localStorage.getItem('summariesCreatedCount') || '0';
+          const mapsCount = localStorage.getItem('mapsCreatedCount') || '0';
+          const quizzesCount = localStorage.getItem('quizzesCreatedCount') || '0';
+          setDynamicProfileCards(prevCards => prevCards.map(card => {
+            if (card.labelKey === 'statSummaries') return { ...card, value: summariesCount };
+            if (card.labelKey === 'statMaps') return { ...card, value: mapsCount };
+            if (card.labelKey === 'statQuizzes') return { ...card, value: quizzesCount };
+            return card;
+          }));
+        }
+      })();
     } catch (error) {
       console.error("Error accessing localStorage:", error);
     }
 
-  }, [mounted]);
+  }, [mounted, user?.username, refreshTrigger]);
 
   useEffect(() => {
-    if (!mounted || evaluationHistory.length === 0 || !user) return;
+    if (!mounted || !user) return;
     
     const subjectMappings: Record<string, { es: string[], en: string[] }> = {
       subjectScience: {
@@ -507,33 +639,79 @@ export default function PerfilClient() {
           }
         });
       }
+      // Si el template tiene label (nombre real) úsalo; si no, mantener nameKey
       return {
-        ...statTemplate, 
+        ...statTemplate,
         progress: Math.round(maxPercentage),
       };
     });
     setDynamicLearningStats(newLearningStats);
 
-    let totalScoreSum = 0;
-    let totalPossibleScoreSum = 0;
-    evaluationHistory.forEach(item => {
-      totalScoreSum += item.score;
-      totalPossibleScoreSum += item.totalQuestions;
-    });
-    const averageScorePercentage = totalPossibleScoreSum > 0 
-      ? Math.round((totalScoreSum / totalPossibleScoreSum) * 100) 
-      : 0;
-    
-    const newProfileCards = dynamicProfileCards.map(card => {
-      if (card.labelKey === "statEvals") {
-        return { ...card, value: evaluationHistory.length.toString() };
+    // KPIs: diferentes para estudiante vs profesor
+    if (user.role === 'teacher') {
+      try {
+        const tasks: any[] = JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]');
+        const results: any[] = JSON.parse(localStorage.getItem('smart-student-evaluation-results') || '[]');
+        const uid = String((user as any).id || '').toLowerCase();
+        const uname = String((user as any).username || '').toLowerCase();
+        // Obtener IDs de evaluaciones asignadas por el profesor
+        const taskIds = new Set(
+          tasks
+            .filter((t: any) => {
+              const aid = String(t.assignedById || t.teacherId || t.ownerId || '').toLowerCase();
+              const aname = String(t.assignedByName || t.teacherName || t.ownerUsername || '').toLowerCase();
+              return aid === uid || aid === uname || aname === uname;
+            })
+            .map((t: any) => t.id)
+        );
+
+        // Filtrar resultados que correspondan a esas tareas
+        const teacherResults = Array.isArray(results)
+          ? results.filter((r: any) => taskIds.has(r.taskId))
+          : [];
+
+        const evalsCount = teacherResults.length;
+        const avgPct = evalsCount > 0
+          ? Math.round(
+              teacherResults.reduce((acc: number, r: any) => acc + (Number(r.percentage) || 0), 0) / evalsCount
+            )
+          : 0;
+
+        setDynamicProfileCards(prev => prev.map(card => {
+          if (card.labelKey === 'statEvals') return { ...card, value: String(evalsCount) };
+          if (card.labelKey === 'statAvgScore') return { ...card, value: `${avgPct}%` };
+          return card;
+        }));
+      } catch (err) {
+        console.warn('No se pudieron calcular KPIs de profesor, usando 0 por defecto.', err);
+        setDynamicProfileCards(prev => prev.map(card => {
+          if (card.labelKey === 'statEvals') return { ...card, value: '0' };
+          if (card.labelKey === 'statAvgScore') return { ...card, value: '0%' };
+          return card;
+        }));
       }
-      if (card.labelKey === "statAvgScore") {
-        return { ...card, value: `${averageScorePercentage}%` };
-      }
-      return card; 
-    });
-    setDynamicProfileCards(newProfileCards);
+    } else {
+      // Estudiante: usar su propio historial
+      let totalScoreSum = 0;
+      let totalPossibleScoreSum = 0;
+      evaluationHistory.forEach(item => {
+        totalScoreSum += item.score;
+        totalPossibleScoreSum += item.totalQuestions;
+      });
+      const averageScorePercentage = totalPossibleScoreSum > 0 
+        ? Math.round((totalScoreSum / totalPossibleScoreSum) * 100) 
+        : 0;
+
+      setDynamicProfileCards(prev => prev.map(card => {
+        if (card.labelKey === 'statEvals') {
+          return { ...card, value: evaluationHistory.length.toString() };
+        }
+        if (card.labelKey === 'statAvgScore') {
+          return { ...card, value: `${averageScorePercentage}%` };
+        }
+        return card; 
+      }));
+    }
 
   }, [evaluationHistory, language, translate, mounted, user]);
 
@@ -548,7 +726,13 @@ export default function PerfilClient() {
         'smart-student-student-assignments', 
         'smart-student-teacher-assignments',
         'smart-student-courses',
-        'smart-student-sections'
+        'smart-student-sections',
+        // 🔔 También escuchar cambios de contadores de herramientas
+        'summariesCreatedCount',
+        'mapsCreatedCount',
+        'quizzesCreatedCount',
+        // Historial de evaluaciones por usuario (para KPIs y conteo)
+        user?.username ? `evaluationHistory_${user.username}` : 'evaluationHistory'
       ].includes(e.key)) {
         console.log('🔄 Detectado cambio en gestión de usuarios:', e.key);
         setRefreshTrigger(prev => prev + 1);
@@ -562,10 +746,14 @@ export default function PerfilClient() {
 
     window.addEventListener('storage', handleStorageChange);
     window.addEventListener('localStorageUpdate', handleCustomStorageChange);
+    // Escuchar un evento personalizado emitido por herramientas (resumen/mapa/cuestionario)
+    const handleToolCountersUpdated = () => setRefreshTrigger(prev => prev + 1);
+    window.addEventListener('toolCountersUpdated', handleToolCountersUpdated as any);
 
     return () => {
       window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('localStorageUpdate', handleCustomStorageChange);
+      window.removeEventListener('toolCountersUpdated', handleToolCountersUpdated as any);
     };
   }, [mounted, user]);
 
@@ -965,7 +1153,8 @@ export default function PerfilClient() {
                 .filter((subject: any) => subject !== undefined); // Filtrar asignaturas no reconocidas
             } else {
               // Fallback: usar asignaturas por defecto del primer curso
-              const firstCourse = activeCourseNames.length > 0 ? activeCourseNames[0] : '';
+              const courseIds = (fullUserData?.activeCourses || (user as any)?.activeCourses || []) as string[];
+              const firstCourse = courseIds.length > 0 ? getCourseNameById(courseIds[0]) : '';
               userSubjects = getSubjectsForCourse(firstCourse);
             }
           } else {
@@ -1080,6 +1269,11 @@ export default function PerfilClient() {
     if (!mounted) return;
     
     try {
+      // Eliminar historial por usuario y global para mantener consistencia
+      const userHistoryKey = user?.username ? `evaluationHistory_${user.username}` : null;
+      if (userHistoryKey) {
+        localStorage.removeItem(userHistoryKey);
+      }
       localStorage.removeItem('evaluationHistory');
       localStorage.removeItem('summariesCreatedCount'); 
       localStorage.removeItem('mapsCreatedCount'); 
@@ -1771,7 +1965,7 @@ export default function PerfilClient() {
             {dynamicLearningStats.map((stat, index) => (
               <div key={index} className="space-y-2">
                 <div className="flex justify-between items-center">
-                  <span className="font-medium">{translate(stat.nameKey)}</span>
+                  <span className="font-medium">{stat.label || translate(stat.nameKey)}</span>
                   <span className="text-sm text-muted-foreground">{stat.progress}%</span>
                 </div>
                 <div className="relative">

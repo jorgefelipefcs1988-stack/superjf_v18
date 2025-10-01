@@ -4990,53 +4990,55 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
       coursesCount = uniqueCourseIds.size;
     }
 
-    // Estudiantes (SQL): contar estudiantes únicos desde CALIFICACIONES SQL en el año/filtros
-    // Esto alinea el total con Aprobados + Reprobados (que también se basan en calificaciones SQL)
+    // Estudiantes (ROSTER): contar estudiantes asignados desde Gestión de Usuarios por AÑO y filtros
+    // Objetivo: que el KPI de "Estudiantes" refleje el total real del proyecto (por curso/sección/nivel),
+    // igual que en la pestaña Gestión de Usuarios, sin depender de calificaciones o asistencia.
     let studentsCount = 0;
     {
       const yRef = filters?.year || new Date().getFullYear();
-      const periodFrom = (filters?.period && filters.period !== 'all') ? (getTimeWindow(filters.period).from) : undefined;
-      const gradesArr: any[] = (isGradesSQLConnected && Array.isArray(sqlGradesByYear[yRef])) ? (sqlGradesByYear[yRef] as any[]) : [];
-      const set = new Set<string>();
-      for (const g of gradesArr) {
-        // Fecha de calificación
-        const ts = typeof g?.gradedAt === 'number' ? g.gradedAt : (g?.gradedAt ? Date.parse(g.gradedAt) : undefined);
-        if (!ts) continue;
-        const d = new Date(ts);
-        if (d.getFullYear() !== yRef) continue;
-        if (filters?.semester && !matchSemester(ts)) continue;
-        if (periodFrom && ts < periodFrom) continue;
-        // Filtros por nivel/curso/sección
-        const cid = String(g?.courseId || '');
-        const sid = String(g?.sectionId || '');
-        if (filters?.courseId && cid !== String(filters.courseId)) continue;
-        if (filters?.sectionId && sid !== String(filters.sectionId)) continue;
-        if (filters?.level && !matchLevelCourse(cid)) continue;
-        const key = String(g?.studentId || g?.studentUsername || g?.username || g?.userId || g?.user || '');
-        if (key) set.add(key);
+      // 1) Obtener catálogo de estudiantes por año (preferido)
+      let studentsArr: any[] = [];
+      try {
+        studentsArr = LocalStorageManager.getStudentsForYear?.(yRef) || [];
+      } catch {}
+      // 2) Fallback: clave legacy específica del año
+      if (!Array.isArray(studentsArr) || studentsArr.length === 0) {
+        try {
+          const legacyYear = JSON.parse(localStorage.getItem(`smart-student-students-${yRef}`) || '[]');
+          if (Array.isArray(legacyYear)) studentsArr = legacyYear;
+        } catch {}
       }
-      studentsCount = set.size;
-      // Fallback: si no hay calificaciones, usar asistencia para no dejar la tarjeta en 0 cuando existan datos de asistencia
-      if (studentsCount === 0) {
-        const attArr: any[] = (isAttendanceSQLConnected && Array.isArray(sqlAttendanceByYear[yRef])) ? sqlAttendanceByYear[yRef] : [];
-        const fallbackSet = new Set<string>();
-        for (const rec of attArr) {
-          const t = parseWhen(rec);
-          if (!t) continue;
-          const d = new Date(t);
-          if (d.getFullYear() !== yRef) continue;
-          if (filters?.semester && !matchSemester(t)) continue;
-          if (periodFrom && t < periodFrom) continue;
-          const cid = String(rec?.courseId || rec?.course || '');
-          const sid = String(rec?.sectionId || rec?.section || '');
-          if (filters?.courseId && cid !== String(filters.courseId)) continue;
-          if (filters?.sectionId && sid !== String(filters.sectionId)) continue;
-          if (filters?.level && !matchLevelCourse(cid)) continue;
-          const studentKey = String(rec?.studentId || rec?.studentUsername || rec?.username || rec?.userId || rec?.user || '');
-          if (studentKey) fallbackSet.add(studentKey);
+      // 3) Último recurso: lista global de usuarios (filtrar estudiantes)
+      if (!Array.isArray(studentsArr) || studentsArr.length === 0) {
+        try {
+          const usersGlobal = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
+          if (Array.isArray(usersGlobal)) {
+            studentsArr = usersGlobal.filter((u: any) => (u?.role === 'student' || u?.role === 'estudiante'));
+          }
+        } catch {}
+      }
+
+      // Considerar solo estudiantes asignados (con courseId y sectionId) para alinear con Gestión de Usuarios
+      // y aplicar filtros de nivel/curso/sección. Ignoramos filtros de tiempo (period/semester) pues el roster no depende de fechas.
+      try {
+        const assigned = (Array.isArray(studentsArr) ? studentsArr : [])
+          .filter((s: any) => s && s.courseId && s.sectionId)
+          .filter((s: any) => {
+            const cid = String(s.courseId || '');
+            const sid = String(s.sectionId || '');
+            if (filters?.courseId && cid !== String(filters.courseId)) return false;
+            if (filters?.sectionId && sid !== String(filters.sectionId)) return false;
+            if (filters?.level && levelByCourseId[cid] !== filters.level) return false;
+            return true;
+          });
+        studentsCount = assigned.length;
+
+        // Si no hay asignados y tampoco hay filtros por curso/sección/nivel, como último recurso
+        // mostrar el total de estudiantes del año (aunque no estén asignados aún).
+        if (studentsCount === 0 && !filters?.courseId && !filters?.sectionId && !filters?.level && Array.isArray(studentsArr)) {
+          studentsCount = studentsArr.filter((s: any) => s?.role ? (s.role === 'student' || s.role === 'estudiante') : true).length;
         }
-        studentsCount = fallbackSet.size;
-      }
+      } catch {}
     }
 
     // Profesores (SQL): contar profesores únicos desde actividades SQL (assignedById) por año/filtros

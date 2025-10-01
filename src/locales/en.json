@@ -602,7 +602,7 @@
     "pendingGradingNotification": "Pending grading",
     "pendingGradingDescription": "You have ungraded students in this task/evaluation",
     "tableActions": "Actions",
-    "reviewButton": "View Results",
+    "reviewButton": "Repeat",
     "roleAdmin": "Administrator",
     "roleTeacher": "Teacher",
     "roleStudent": "Student",
@@ -1658,4 +1658,22 @@
     "configResetWarningAttendance": "Full attendance data",
     "removeFiltersToSeeApproved": "Remove all filters to see approved students",
     "removeFiltersToSeeFailures": "Remove all filters to see failed students"
+
+    , "configResetInProgressTitle": "Deleting system data…",
+    "configResetPhaseLabel": "Phase:",
+    "configResetDoNotClose": "Do not close this window. The page will reload automatically when finished.",
+    "configResetStarting": "Starting reset…",
+    "configResetPhaseSQL": "Cleaning Database (SQL)…",
+    "configResetPhaseMainKeys": "Removing main data…",
+    "configResetPhaseAdditional": "Removing additional data…",
+    "configResetPhaseLegacy": "Removing legacy data and attendance summaries…",
+    "configResetPhaseTests": "Removing test data…",
+    "configResetPhaseSubmissions": "Removing submissions and historical grades…",
+    "configResetPhaseSlides": "Removing presentations…",
+    "configResetPhaseCalendar": "Removing calendar settings…",
+    "configResetPhaseYearly": "Removing yearly collections…",
+    "configResetPhaseArtifacts": "Removing chunked artifacts…",
+    "configResetPhaseDeepClean": "Final deep clean…",
+    "configResetPhaseRestore": "Restoring base configuration…",
+    "configResetPhaseReload": "Restarting…"
 }

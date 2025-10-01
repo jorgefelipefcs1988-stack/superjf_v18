@@ -37,6 +37,38 @@ export function BookCourseSelector({
   const [booksForCourse, setBooksForCourse] = useState<string[]>([]);
   const [availableSubjects, setAvailableSubjects] = useState<string[]>([]);
 
+  // Helper: cursos accesibles para estudiante; si no hay en activeCourses, derivar desde asignaciones
+  const getStudentAccessibleCourses = (): string[] => {
+    const base = getAccessibleCourses() || [];
+    if (user?.role !== 'student') return base;
+    if (Array.isArray(base) && base.length > 0) return base;
+    try {
+      const assignments = JSON.parse(localStorage.getItem('smart-student-student-assignments') || '[]');
+      const coursesLS = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
+      const sectionsLS = JSON.parse(localStorage.getItem('smart-student-sections') || '[]');
+      const mine = Array.isArray(assignments) ? assignments.filter((a: any) => String(a.studentId) === String(user.id) || String(a.studentUsername) === String(user.username)) : [];
+      const names = new Set<string>();
+      for (const a of mine) {
+        let courseName: string | null = null;
+        if (a.courseId) {
+          const c = coursesLS.find((c: any) => String(c.id) === String(a.courseId));
+          courseName = c?.name || null;
+        } else if (a.sectionId) {
+          const s = sectionsLS.find((s: any) => String(s.id) === String(a.sectionId));
+          if (s) {
+            const c = coursesLS.find((c: any) => String(c.id) === String(s.courseId));
+            courseName = c?.name || null;
+          }
+        }
+        if (courseName) names.add(String(courseName));
+      }
+      const list = Array.from(names);
+      return list.length > 0 ? list : base;
+    } catch {
+      return base;
+    }
+  };
+
   // Función para traducir nombres de asignaturas
   const translateSubjectName = (subjectName: string): string => {
     // Mapeo directo de nombres exactos de asignaturas
@@ -327,8 +359,8 @@ export function BookCourseSelector({
       );
     }
   } else {
-    // Para admin y estudiantes, usar lógica original
-    const userAccessibleCourses = getAccessibleCourses();
+    // Admin: todos; Estudiante: usar activeCourses o derivar desde asignaciones si vacío
+    const userAccessibleCourses = user?.role === 'student' ? getStudentAccessibleCourses() : getAccessibleCourses();
     const accessibleCourses = isUserAdmin ? Object.keys(courses || {}) : (userAccessibleCourses || []);
     filteredCourses = Object.keys(courses || {}).filter(course => 
       Array.isArray(accessibleCourses) && accessibleCourses.includes(course)
@@ -374,7 +406,10 @@ export function BookCourseSelector({
   }, [showSubjectSelector, user?.role, selectedCourse, selectedSubject, onSubjectChange, language]);
 
   useEffect(() => {
-    if (selectedCourse && courses[selectedCourse] && hasAccessToCourse(selectedCourse)) {
+    const canUseSelected = selectedCourse && courses[selectedCourse] && (
+      filteredCourses.includes(selectedCourse)
+    );
+    if (canUseSelected) {
       let newBooks = courses[selectedCourse][language] || [];
       
       // 🎓 FILTRAR LIBROS PARA PROFESORES BASADO EN SUS ASIGNATURAS ASIGNADAS
@@ -399,7 +434,7 @@ export function BookCourseSelector({
       onBookChange(''); 
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCourse, selectedSubject, language, courses, initialBookNameToSelect, hasAccessToCourse, user?.role, showSubjectSelector]); // agregado selectedSubject
+  }, [selectedCourse, selectedSubject, language, courses, initialBookNameToSelect, user?.role, showSubjectSelector]); // agregado selectedSubject; permiso derivado de filteredCourses
 
   return (
     <>

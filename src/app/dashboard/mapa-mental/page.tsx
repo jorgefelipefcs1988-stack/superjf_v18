@@ -16,11 +16,14 @@ import { createMindMapAction } from '@/actions/mind-map-actions';
 import { useToast } from "@/hooks/use-toast";
 import { useAIProgress } from "@/hooks/use-ai-progress";
 import { cn } from '@/lib/utils';
+import { contentDB } from '@/lib/sql-content';
+import { useAuth } from '@/contexts/auth-context';
 
 export default function MapaMentalPage() {
   const { translate, language: currentUiLanguage } = useLanguage();
   const { toast } = useToast();
   const { progress, progressText, isLoading, startProgress, stopProgress } = useAIProgress();
+  const { user } = useAuth();
   const [selectedCourse, setSelectedCourse] = useState('');
   const [selectedSubject, setSelectedSubject] = useState('');
   const [selectedBook, setSelectedBook] = useState('');
@@ -56,6 +59,20 @@ export default function MapaMentalPage() {
           isHorizontal: isHorizontal,
         });
         setMindMapResult(result.imageDataUri);
+        try {
+          await contentDB.saveMindMap({
+            id: crypto.randomUUID(),
+            userId: (user as any)?.id || null,
+            username: user?.username || null,
+            courseId: selectedCourse || null,
+            sectionId: null,
+            subjectName: selectedBook || selectedSubject || null,
+            centralTheme: centralTheme.trim(),
+            imageDataUri: result.imageDataUri,
+            language: currentUiLanguage,
+            createdAt: new Date().toISOString()
+          });
+        } catch (e) { console.warn('[MapaMental] No se pudo persistir en BD', e); }
       } catch (err: any) {
         const msg = String(err?.message || err || '');
         const looksLikeInvalidServerActions = msg.includes('Invalid Server Actions request');
@@ -79,6 +96,20 @@ export default function MapaMentalPage() {
         const data = await resp.json();
         if (!data?.imageDataUri) throw new Error('Respuesta inválida del generador de mapas');
         setMindMapResult(data.imageDataUri);
+        try {
+          await contentDB.saveMindMap({
+            id: crypto.randomUUID(),
+            userId: (user as any)?.id || null,
+            username: user?.username || null,
+            courseId: selectedCourse || null,
+            sectionId: null,
+            subjectName: selectedBook || selectedSubject || null,
+            centralTheme: centralTheme.trim(),
+            imageDataUri: data.imageDataUri,
+            language: currentUiLanguage,
+            createdAt: new Date().toISOString()
+          });
+        } catch (e) { console.warn('[MapaMental] No se pudo persistir en BD', e); }
       }
       
       // Show success notification
@@ -89,8 +120,10 @@ export default function MapaMentalPage() {
       });
       
       // Increment maps count
-      const currentCount = parseInt(localStorage.getItem('mapsCreatedCount') || '0', 10);
-      localStorage.setItem('mapsCreatedCount', (currentCount + 1).toString());
+  const currentCount = parseInt(localStorage.getItem('mapsCreatedCount') || '0', 10);
+  localStorage.setItem('mapsCreatedCount', (currentCount + 1).toString());
+  try { window.dispatchEvent(new Event('localStorageUpdate')); } catch {}
+  try { window.dispatchEvent(new Event('toolCountersUpdated')); } catch {}
   } catch (error) {
       console.error("Error generating mind map:", error);
       toast({ title: translate('errorGenerating'), description: (error as Error).message, variant: 'destructive'});

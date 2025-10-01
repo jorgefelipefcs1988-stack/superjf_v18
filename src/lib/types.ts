@@ -24,6 +24,7 @@ export interface SubjectProgress {
   nameKey: string;
   progress: number; // 0-100
   colorClass: string; // e.g. "bg-blue-500"
+  label?: string; // Nombre exacto de la asignatura (cuando aplica)
 }
 
 export interface EvaluationHistoryItem {

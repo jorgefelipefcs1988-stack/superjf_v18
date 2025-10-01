@@ -459,22 +459,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     
     // Validate student course assignment (only one course allowed)
-    if (userData.role === 'student' && userData.activeCourses.length > 1) {
-      // Fix the data: keep only the first course
-      userData.activeCourses = [userData.activeCourses[0]];
-      
-      // Update in localStorage if it exists there
-      try {
-        const storedUsers = localStorage.getItem('smart-student-users');
-        if (storedUsers) {
-          const users = JSON.parse(storedUsers);
-          const updatedUsers = users.map((u: any) => 
-            u.username === userKey ? { ...u, activeCourses: userData.activeCourses } : u
-          );
-          localStorage.setItem('smart-student-users', JSON.stringify(updatedUsers));
+    const safeActiveCourses = Array.isArray(userData.activeCourses) ? userData.activeCourses : [];
+    if (userData.role === 'student') {
+      if (safeActiveCourses.length > 1) {
+        // Fix the data: keep only the first course
+        userData.activeCourses = [safeActiveCourses[0]];
+        // Update in localStorage if it exists there (only when we fixed data)
+        try {
+          const storedUsers = localStorage.getItem('smart-student-users');
+          if (storedUsers) {
+            const users = JSON.parse(storedUsers);
+            const updatedUsers = users.map((u: any) => 
+              u.username === userKey ? { ...u, activeCourses: userData.activeCourses } : u
+            );
+            localStorage.setItem('smart-student-users', JSON.stringify(updatedUsers));
+          }
+        } catch (error) {
+          console.warn('Could not update user data in localStorage:', error);
         }
-      } catch (error) {
-        console.warn('Could not update user data in localStorage:', error);
+      } else if (!Array.isArray(userData.activeCourses)) {
+        // Ensure array shape to avoid runtime errors
+        userData.activeCourses = [];
       }
     }
     
@@ -483,7 +488,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       username: userKey,
       role: userData.role,
       displayName: userData.displayName,
-      activeCourses: userData.activeCourses,
+      activeCourses: Array.isArray(userData.activeCourses) ? userData.activeCourses : [],
       email: userData.email,
       // Ensure assignedTeachers and teachingAssignments are also passed if they exist on userData
       assignedTeachers: userData.assignedTeachers,
