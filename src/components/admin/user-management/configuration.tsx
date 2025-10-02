@@ -602,16 +602,91 @@ export default function Configuration() {
       e.target.value = '';
     }
   };
-  const exportStudentAssignmentsExcel = () => {
-    // Placeholder mínimo; implementación previa probablemente eliminada en refactor
-    toast({ title: t('exportNotImplemented','Exportación simple'), description: t('exportAssignmentsPlaceholder','Generando CSV básico de asignaciones') });
+  const exportStudentAssignmentsExcel = async () => {
+    // Genera un CSV de "asignaciones": una fila por estudiante matriculado en una sección
+    // para cada asignatura asignada a esa sección vía profesor.
     try {
-      const grades = LocalStorageManager.getTestGradesForYear(selectedYear) || [];
-      const headers = ['testId','studentId','score','courseId','sectionId','subjectId','gradedAt'];
-      const lines = [headers.join(',')].concat(grades.map((g:any)=> headers.map(h=> g[h] ?? '').join(',')));
-      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'calificaciones-export.csv'; a.click();
-    } catch (e) { console.error(e); }
+      const year = selectedYear;
+      const students = LocalStorageManager.getStudentsForYear(year) || [];
+      const teachers = LocalStorageManager.getTeachersForYear(year) || [];
+      const courses = LocalStorageManager.getCoursesForYear(year) || [];
+      const sections = LocalStorageManager.getSectionsForYear(year) || [];
+      const teacherAssignments = LocalStorageManager.getTeacherAssignmentsForYear(year) || [];
+
+      // Mapas de ayuda
+  const courseById = new Map<string, any>(courses.map((c:any)=> [String(c.id), c]));
+  const sectionById = new Map<string, any>(sections.map((s:any)=> [String(s.id), s]));
+  const teacherById = new Map<string, any>(teachers.map((t:any)=> [String(t.id), t]));
+
+      // Índice: estudiantes por sección
+  const studentsBySection = new Map<string, any[]>();
+      for (const s of students) {
+        if (!s.sectionId) continue;
+        if (!studentsBySection.has(s.sectionId)) studentsBySection.set(s.sectionId, []);
+        studentsBySection.get(s.sectionId)!.push(s);
+      }
+
+      // Filas del CSV
+      const headers = ['Nombre','RUT','Curso','Sección','Asignatura','Profesor'];
+      const rows: string[][] = [];
+
+      // Para cada asignación profesor-sección-asignatura, emitir una fila por estudiante de esa sección
+      for (const a of teacherAssignments) {
+  const section = sectionById.get(String(a.sectionId)) as any;
+  const course = section ? (courseById.get(String(section.courseId)) as any) : null;
+  const teacher = teacherById.get(String(a.teacherId)) as any;
+        const subject = a.subjectName || '';
+        if (!section || !course || !teacher) continue;
+
+  const studentsInSection = studentsBySection.get(String(section.id)) || [];
+        for (const st of studentsInSection) {
+          rows.push([
+            st.name || '',
+            st.rut || '',
+            course.name || '',
+            section.name || '',
+            subject,
+            teacher.name || teacher.username || ''
+          ]);
+        }
+      }
+
+      // Si no hay filas, avisar
+      if (rows.length === 0) {
+        toast({
+          title: t('noAssignmentsFound','Sin asignaciones'),
+          description: t('noAssignmentsFoundDesc','No se encontraron asignaciones de profesores o estudiantes en secciones para este año.'),
+          variant: 'destructive'
+        });
+        return;
+      }
+
+      // Exportar como XLSX con columnas separadas
+      const XLSX = await import('xlsx');
+      const aoa = [headers, ...rows];
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      // Opcional: auto-filtro y anchos de columna
+      ws['!autofilter'] = { ref: `A1:F${rows.length + 1}` } as any;
+      ws['!cols'] = [
+        { wch: 22 }, // Nombre
+        { wch: 14 }, // RUT
+        { wch: 14 }, // Curso
+        { wch: 9 },  // Sección
+        { wch: 22 }, // Asignatura
+        { wch: 22 }, // Profesor
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, `Asignaciones ${year}`);
+      XLSX.writeFile(wb, `asignaciones-${year}.xlsx`);
+
+      toast({
+        title: t('downloadAssignments','Descargar Asignaciones'),
+        description: (t('assignmentsGenerated','Asignaciones generadas') + `: ${rows.length}`),
+      });
+    } catch (e) {
+      console.error('[EXPORT ASSIGNMENTS] Error:', e);
+      toast({ title: t('error','Error'), description: t('couldNotExport','No se pudo generar el archivo de asignaciones'), variant: 'destructive' });
+    }
   };
 
   // === Nueva: Importar Calificaciones desde CSV a smart-student-test-grades ===
@@ -3192,10 +3267,12 @@ export default function Configuration() {
       const XLSX = await import('xlsx');
       const headers = ['role','name','rut','email','username','password','course','section','subjects'];
       const example = [
-        ['student','Juan Pérez','12345678-9','juan@example.com','','','1ro Básico','A',''],
+        ['student','Juan Pérez','12345678-9','juan@example.com','juan.perez','1234','1ro Básico','A',''],
   // Para profesores usa abreviaturas: MAT, LEN, HIST, CIEN, etc.
-  ['teacher','Ana López','11111111-1','ana@example.com','','','','','MAT, LEN'],
-        ['admin','Admin Colegio','99999999-9','admin@example.com','admin','','','','']
+  ['teacher','Ana López','11111111-1','ana@example.com','ana.lopez','1234','','','MAT, LEN'],
+        ['admin','Admin Colegio','99999999-9','admin@example.com','admin','1234','','',''],
+        // Nota: Si dejas username vacío, se auto-generará desde email o nombre+RUT
+        ['student','María Silva','22222222-2','maria@example.com','','1234','2do Básico','B','']
       ];
       const aoa = [headers, ...example];
       const ws = XLSX.utils.aoa_to_sheet(aoa);
@@ -4326,9 +4403,71 @@ export default function Configuration() {
       const XLSX = await import('xlsx');
       const data = await file.arrayBuffer();
       const workbook = XLSX.read(data, { type: 'array' });
-      const sheetName = workbook.SheetNames[0];
-      const sheet = workbook.Sheets[sheetName];
-      const rows: any[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+      // Elegir la mejor hoja: buscar una con headers válidos y sin señales de pivot
+      const requiredHeaders = ['role', 'name', 'rut'];
+      const normalizeHeader = (h: string) => String(h || '')
+        .trim()
+        .replace(/^\uFEFF/, '')
+        .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+
+      const looksLikePivot = (obj: any) => {
+        const keys = Object.keys(obj);
+        return keys.includes('Etiquetas de fila') ||
+               keys.includes('Row Labels') ||
+               keys.includes('Etiquetas de columna') ||
+               keys.includes('Column Labels') ||
+               keys.some(k => normalizeHeader(k).includes('total'));
+      };
+
+      let sheetName = workbook.SheetNames[0];
+      let sheet = workbook.Sheets[sheetName];
+      let rows: any[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+
+      const hasRequired = (r: any[]) => {
+        if (!Array.isArray(r) || r.length === 0) return false;
+        const headers = Object.keys(r[0]).map(normalizeHeader);
+        return requiredHeaders.every(req => headers.some(h => h.includes(req)));
+      };
+
+      // Si la primera hoja parece pivot o no tiene headers, buscar otra hoja válida
+      if (!hasRequired(rows) || rows.some(looksLikePivot)) {
+        for (const name of workbook.SheetNames) {
+          const candidate = workbook.Sheets[name];
+          const candidateRows: any[] = XLSX.utils.sheet_to_json(candidate, { defval: '' });
+          if (hasRequired(candidateRows) && !candidateRows.some(looksLikePivot)) {
+            sheetName = name;
+            sheet = candidate;
+            rows = candidateRows;
+            break;
+          }
+        }
+      }
+
+      // Validaciones después de seleccionar hoja
+      if (!Array.isArray(rows) || rows.length === 0) {
+        setIsExcelProcessing(false);
+        toast({
+          title: 'Excel vacío',
+          description: 'El archivo Excel no contiene datos válidos en ninguna hoja',
+          variant: 'destructive'
+        });
+        event.target.value = '';
+        return;
+      }
+
+      if (!hasRequired(rows)) {
+        const headersFound = Object.keys(rows[0] || {});
+        setIsExcelProcessing(false);
+        toast({
+          title: 'Headers faltantes en Excel',
+          description: `❌ No se encontraron las columnas requeridas (role, name, rut). Headers detectados: ${headersFound.join(', ')}. Coloca la tabla en una hoja con formato tabular o usa la plantilla.`,
+          variant: 'destructive'
+        });
+        event.target.value = '';
+        return;
+      }
 
       // Normalizador para comparar nombres con y sin tildes/símbolos
       const normalize = (s: string) => String(s || '')
@@ -4340,9 +4479,19 @@ export default function Configuration() {
         .replace(/\s+/g, ' ') // colapsar espacios
         .trim();
 
-      // utilitario para obtener propiedad por múltiples alias
+      // utilitario para obtener propiedad por múltiples alias (mejorado para headers problemáticos)
       const getByAliases = (obj: any, aliases: string[]) => {
-        const key = Object.keys(obj).find(k => aliases.includes(k.trim().toLowerCase()));
+        const normalizeHeader = (header: string) => String(header || '')
+          .trim()
+          .replace(/^\uFEFF/, '') // remover BOM UTF-8
+          .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ') // espacios no-breaking a espacios normales
+          .replace(/\s+/g, ' ') // colapsar espacios múltiples
+          .toLowerCase();
+        
+        const key = Object.keys(obj).find(k => {
+          const normalizedKey = normalizeHeader(k);
+          return aliases.some(alias => normalizedKey === alias.toLowerCase() || normalizedKey.includes(alias.toLowerCase()));
+        });
         return key ? String(obj[key]).trim() : '';
       };
 
@@ -4439,6 +4588,9 @@ export default function Configuration() {
       const hasAssignment = (a: any[], teacherId: string, sectionId: string, subjectName?: string) =>
         a.some(x => x.teacherId === teacherId && x.sectionId === sectionId && (x.subjectName || '') === (subjectName || ''));
 
+      // Nuevo: rastrear profesores ya limpiados para esta importación
+      const clearedTeachers = new Set<string>();
+
       let rowIndex = 1; // para mensajes (1 = encabezado), datos inician en 2
       for (const row of rows) {
         rowIndex++;
@@ -4447,18 +4599,32 @@ export default function Configuration() {
         const rut = cleanRut(getByAliases(row, ['rut']));
         const email = getByAliases(row, ['email','correo']);
         const desiredUsername = getByAliases(row, ['username','usuario']);
-        // Validaciones estrictas de username: requerido, formato y no duplicado
-        if (!desiredUsername) {
-          errors.push(`Fila ${rowIndex}: Falta username para "${name}"`);
-          continue;
+        
+        // Auto-generar username si está vacío
+        let username = desiredUsername;
+        if (!username || username.trim() === '') {
+          // Intentar generar desde email
+          if (email && email.includes('@')) {
+            username = email.split('@')[0].toLowerCase().replace(/[^a-zA-Z0-9._-]/g, '');
+          }
+          // Si no hay email válido, generar desde nombre + RUT
+          if (!username || username.length < 3) {
+            const namePart = name.toLowerCase()
+              .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // quitar tildes
+              .replace(/[^a-zA-Z0-9]/g, '').slice(0, 6); // solo letras/números, máx 6 chars
+            const rutPart = rut ? rut.replace(/[^0-9]/g, '').slice(-4) : Math.random().toString().slice(2, 6);
+            username = namePart + rutPart;
+          }
+          console.log(`🔧 Username auto-generado para "${name}": ${username}`);
         }
+        
+        // Validaciones de formato (mantenidas)
         const usernamePattern = /^[a-zA-Z0-9._-]{3,}$/; // username simple
         const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/; // email válido
-        if (!usernamePattern.test(desiredUsername) && !emailPattern.test(desiredUsername)) {
-          errors.push(`Fila ${rowIndex}: Username inválido "${desiredUsername}" (usa letras/números . _ - o un email válido)`);
+        if (!usernamePattern.test(username) && !emailPattern.test(username)) {
+          errors.push(`Fila ${rowIndex}: Username inválido "${username}" (usa letras/números . _ - o un email válido)`);
           continue;
         }
-        const username = desiredUsername;
         const password = getByAliases(row, ['password','contraseña','contrasena']);
         const courseName = getByAliases(row, ['course','curso']);
         const sectionName = getByAliases(row, ['section','sección','seccion']);
@@ -4564,6 +4730,21 @@ export default function Configuration() {
             allUsers.push({ ...teacherRef, role: 'teacher', password, displayName: name, email: baseUser.email, username: baseUser.username });
           }
 
+          // Si este archivo especifica curso/sección para este profesor, limpiar asignaciones anteriores UNA vez
+          if (courseName && !clearedTeachers.has(teacherRef.id)) {
+            // 1) Limpiar asignaciones existentes del profesor
+            for (let i = teacherAssignments.length - 1; i >= 0; i--) {
+              if (teacherAssignments[i]?.teacherId === teacherRef.id) {
+                teacherAssignments.splice(i, 1);
+              }
+            }
+            // 2) Reiniciar secciones asignadas del profesor
+            teacherRef.assignedSections = [];
+            // 3) Reiniciar materias seleccionadas: se reconstruyen con las filas del archivo
+            teacherRef.selectedSubjects = [];
+            clearedTeachers.add(teacherRef.id);
+          }
+
           // Intentar crear asignaciones si vienen curso/sección en la fila
           const wantedCourseNorm = normalize(courseName);
           const wantedSectionNorm = normalize(sectionName);
@@ -4572,7 +4753,14 @@ export default function Configuration() {
             ? sections.filter((s: any) => s.courseId === course.id && (!wantedSectionNorm || normalize(s.name || '') === wantedSectionNorm))
             : [];
 
-          const subjectsForAssign = selectedSubjects.length > 0 ? selectedSubjects : (teacherRef.selectedSubjects || []);
+          // Unir materias a nivel de profesor cuando se van procesando filas (si fue limpiado, parte vacío)
+          if (selectedSubjects.length > 0) {
+            const merged = Array.from(new Set([...(teacherRef.selectedSubjects || []), ...selectedSubjects]));
+            teacherRef.selectedSubjects = merged;
+          }
+          const subjectsForAssign = (teacherRef.selectedSubjects && teacherRef.selectedSubjects.length > 0)
+            ? teacherRef.selectedSubjects
+            : selectedSubjects;
           if (course && secs.length > 0) {
             for (const sec of secs) {
               for (const subjectName of subjectsForAssign) {

@@ -32,7 +32,7 @@
 
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -111,6 +111,27 @@ export default function UserManagement() {
 
   // Form validation errors
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
+
+  // Role filter state (for clickable statistic cards)
+  const [activeRoleFilter, setActiveRoleFilter] = useState<'all' | 'student' | 'teacher' | 'admin'>('all');
+  const studentsSectionRef = useRef<HTMLDivElement | null>(null);
+  const teachersSectionRef = useRef<HTMLDivElement | null>(null);
+  const adminsSectionRef = useRef<HTMLDivElement | null>(null);
+
+  // Load persisted role filter (if any)
+  useEffect(() => {
+    try {
+      const saved = (localStorage.getItem('user-mgmt-role-filter') || 'all') as 'all' | 'student' | 'teacher' | 'admin';
+      if (saved) setActiveRoleFilter(saved);
+    } catch {}
+  }, []);
+
+  // Persist role filter changes
+  useEffect(() => {
+    try {
+      localStorage.setItem('user-mgmt-role-filter', activeRoleFilter);
+    } catch {}
+  }, [activeRoleFilter]);
 
   // Load data on component mount: inicializa años y datos (preferir admin-selected-year; fallback 2025)
   useEffect(() => {
@@ -845,6 +866,20 @@ export default function UserManagement() {
     }
   };
 
+  const handleSelectRoleFilter = (role: 'all' | 'student' | 'teacher' | 'admin') => {
+    setActiveRoleFilter(role);
+    // Smooth scroll to the corresponding section (when visible)
+    requestAnimationFrame(() => {
+      const target = role === 'student' ? studentsSectionRef.current
+        : role === 'teacher' ? teachersSectionRef.current
+        : role === 'admin' ? adminsSectionRef.current
+        : null;
+      if (target) {
+        try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch {}
+      }
+    });
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -921,9 +956,15 @@ export default function UserManagement() {
         </div>
       </div>
 
-      {/* Statistics Cards */}
+      {/* Statistics Cards (clickable filters) */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card>
+        <Card
+          onClick={() => handleSelectRoleFilter('student')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleSelectRoleFilter('student'); }}
+          className={`transition cursor-pointer hover:shadow ${activeRoleFilter === 'student' ? 'ring-2 ring-green-500' : ''}`}
+        >
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium flex items-center">
               <GraduationCap className="w-4 h-4 mr-2" />
@@ -938,7 +979,13 @@ export default function UserManagement() {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          onClick={() => handleSelectRoleFilter('teacher')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleSelectRoleFilter('teacher'); }}
+          className={`transition cursor-pointer hover:shadow ${activeRoleFilter === 'teacher' ? 'ring-2 ring-blue-500' : ''}`}
+        >
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium flex items-center">
               <Users className="w-4 h-4 mr-2" />
@@ -953,7 +1000,13 @@ export default function UserManagement() {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          onClick={() => handleSelectRoleFilter('admin')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleSelectRoleFilter('admin'); }}
+          className={`transition cursor-pointer hover:shadow ${activeRoleFilter === 'admin' ? 'ring-2 ring-red-500' : ''}`}
+        >
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium flex items-center">
               <Shield className="w-4 h-4 mr-2" />
@@ -968,7 +1021,13 @@ export default function UserManagement() {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card
+          onClick={() => handleSelectRoleFilter('all')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') handleSelectRoleFilter('all'); }}
+          className={`transition cursor-pointer hover:shadow ${activeRoleFilter === 'all' ? 'ring-2 ring-gray-500' : ''}`}
+        >
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium">
               {translate('userManagementTotalUsers') || 'Total Usuarios'}
@@ -983,8 +1042,26 @@ export default function UserManagement() {
         </Card>
       </div>
 
+      {/* Active filter banner */}
+      {activeRoleFilter !== 'all' && (
+        <div className="flex items-center justify-between p-3 border rounded-md bg-muted/40">
+          <div className="text-sm">
+            {translate('filterShowing') || 'Mostrando'}{' '}
+            <strong>
+              {activeRoleFilter === 'student' ? (translate('userManagementStudents') || 'Estudiantes') :
+               activeRoleFilter === 'teacher' ? (translate('userManagementTeachers') || 'Profesores') :
+               (translate('userManagementAdministrators') || 'Administradores')}
+            </strong>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => handleSelectRoleFilter('all')}>
+            {translate('clearFilter') || 'Quitar filtro'}
+          </Button>
+        </div>
+      )}
+
       {/* Students Table */}
-      <Card>
+      {(activeRoleFilter === 'all' || activeRoleFilter === 'student') && (
+      <Card ref={studentsSectionRef as any}>
         <CardHeader>
           <CardTitle className="flex items-center">
             <GraduationCap className="w-5 h-5 mr-2" />
@@ -1062,9 +1139,11 @@ export default function UserManagement() {
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* Teachers Table */}
-      <Card>
+      {(activeRoleFilter === 'all' || activeRoleFilter === 'teacher') && (
+      <Card ref={teachersSectionRef as any}>
         <CardHeader>
           <CardTitle className="flex items-center">
             <Users className="w-5 h-5 mr-2" />
@@ -1208,9 +1287,11 @@ export default function UserManagement() {
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* Administrators Table */}
-      <Card>
+      {(activeRoleFilter === 'all' || activeRoleFilter === 'admin') && (
+      <Card ref={adminsSectionRef as any}>
         <CardHeader>
           <CardTitle className="flex items-center">
             <Shield className="w-5 h-5 mr-2" />
@@ -1283,6 +1364,7 @@ export default function UserManagement() {
           )}
         </CardContent>
       </Card>
+      )}
     </div>
   );
 }
