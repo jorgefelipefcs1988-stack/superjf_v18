@@ -139,7 +139,23 @@ C) Corazón y arterias  D) Riñones y vejiga
 - Panel UI: `src/components/common/notifications-panel.tsx`.
 - Reglas de asistencia pendiente por curso-sección visibles en campana.
 
-## 🗓️ Asistencia (estado actual)
+## � Calificaciones (nuevo comportamiento – Oct 2025)
+- Semestre por defecto (auto):
+  - Si existe calendario de semestres configurado en Admin para el año actual, se selecciona automáticamente S1 o S2 según la fecha de hoy.
+  - Si no hay calendario, se usa el fallback por mes: Ene–Jun = 1er Semestre; Jul–Dic = 2do Semestre.
+  - La auto-selección ocurre una sola vez al entrar para el año actual; luego puedes cambiar el semestre manualmente.
+- Overlay de carga enfocado (rol estudiante):
+  - Al entrar a Calificaciones, muestra una superposición de carga mientras:
+    1) se fija el semestre (S1/S2),
+    2) se auto-detecta el curso-sección del estudiante, y
+    3) finaliza la carga inicial de notas desde SQL (o su intento).
+  - Cierra suavemente cuando todo está listo o tras un máximo de ~8s como fallback para no bloquear la vista.
+  - No se muestra para Admin/Profesor.
+- Consideraciones:
+  - Si no hay conexión SQL, el overlay cierra rápido y se muestran notas locales (si existen) sin bloquear.
+  - El filtrado para estudiante queda inmediatamente en su propia sección + semestre actual para una percepción de carga instantánea.
+
+## �🗓️ Asistencia (estado actual)
 - Vista principal: `src/app/dashboard/asistencia/page.tsx`.
 - Estadísticas: cálculo dinámico (en ajuste) se basará en claves segmentadas por año (`smart-student-attendance-YYYY`) + calendario escolar (`admin-calendar-YYYY`).
 - Próximos pasos: integración de rangos personalizados de semestre, conteos por estudiante y normalización de registros masivos (Fecha / Estado / Curso / Sección) → KPI de asistencia.
@@ -200,6 +216,9 @@ npm run dev
 - Campana: verificar listeners a `storage` y eventos personalizados.
 
 ## 🕒 Historial de Versiones
+### v15 (Oct 2025)
+- Calificaciones: semestre por defecto (según calendario o mes actual) y overlay de carga inicial para estudiante esperando la primera lectura desde SQL y filtros automáticos.
+- Estadísticas: loader inicial más largo y priming/caches por año para interacciones fluidas tras el primer render.
 ### v13 (Sept 2025)
 - Reparación y poda avanzada de notificaciones; filtro Año + Asignatura; KPI Secciones; normalización de cursos/secciones; scripts de saneamiento.
 ### v12 (Ago 2025)
