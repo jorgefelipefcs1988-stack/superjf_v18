@@ -172,6 +172,11 @@ export default function GradesPage() {
   const [comboSectionId, setComboSectionId] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [semester, setSemester] = useState<'all' | '1' | '2'>('all');
+  // Overlay inicial enfocado (solo estudiante) y progreso
+  const [showInitialOverlay, setShowInitialOverlay] = useState<boolean>(true);
+  const [overlayProgress, setOverlayProgress] = useState<number>(0);
+  const [autoSemesterDone, setAutoSemesterDone] = useState<boolean>(false);
+  const [sqlFetchDone, setSqlFetchDone] = useState<boolean>(false);
   // Calendario de semestres (configurable en Admin)
   type SemestersCfg = { first: { start: string; end: string }; second: { start: string; end: string } };
   const [semestersCfg, setSemestersCfg] = useState<SemestersCfg | null>(null);
@@ -230,6 +235,7 @@ export default function GradesPage() {
       if (isSQLConnected) {
         try {
           console.log(`🔍 Loading SQL grades for year ${selectedYear}...`);
+          setSqlFetchDone(false);
           sqlGrades = await getGradesByYear(selectedYear);
           console.log(`📊 Found ${sqlGrades.length} SQL grades:`, sqlGrades.slice(0, 3));
           
@@ -240,11 +246,14 @@ export default function GradesPage() {
           }));
           
           console.log(`✅ SQL grades converted for UI:`, sqlGrades.slice(0, 2));
+          setSqlFetchDone(true);
         } catch (e) {
           console.error('❌ Error loading SQL grades:', e);
+          setSqlFetchDone(true); // finalizar intento aunque falle para no bloquear overlay
         }
       } else {
         console.log(`❌ SQL not connected (${isSQLConnected}), skipping SQL grades load`);
+        setSqlFetchDone(true);
       }
       
       // En modo SQL preferimos SQL, pero si no hay datos para el año seleccionado,
@@ -446,6 +455,84 @@ export default function GradesPage() {
       window.removeEventListener('sqlMigrationCompleted', onSqlMigrationCompleted as any);
     };
   }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
+
+  // Semestre por defecto: al entrar y solo una vez (para el año actual)
+  useEffect(() => {
+    try {
+      if (autoSemesterDone) return;
+      const now = new Date();
+      const currentYear = now.getFullYear();
+      if (selectedYear !== currentYear) return; // solo auto-aplica en el año actual
+      if (semester !== 'all') { setAutoSemesterDone(true); return; }
+      const sameDayFloor = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      const today = sameDayFloor(now);
+      const parseYmdLocal = (ymd?: string) => {
+        if (!ymd) return undefined as unknown as Date | undefined;
+        const [y, m, d] = String(ymd).split('-').map(Number);
+        if (!y || !m || !d) return undefined as unknown as Date | undefined;
+        return new Date(y, (m || 1) - 1, d || 1);
+      };
+      const startEndFor = (cfg: any, which: '1' | '2') => {
+        const start = parseYmdLocal(which === '1' ? cfg?.first?.start : cfg?.second?.start);
+        const end = parseYmdLocal(which === '1' ? cfg?.first?.end : cfg?.second?.end);
+        return { start, end } as { start?: Date; end?: Date };
+      };
+      let def: '1' | '2' = '1';
+      if (semestersCfg) {
+        const s1 = startEndFor(semestersCfg, '1');
+        const s2 = startEndFor(semestersCfg, '2');
+        if (s1.start && s1.end && today >= s1.start && today <= s1.end) def = '1';
+        else if (s2.start && s2.end && today >= s2.start && today <= s2.end) def = '2';
+        else {
+          // Fallback por mes si hoy no cae dentro de los rangos configurados
+          const m = now.getMonth();
+          def = m <= 5 ? '1' : '2'; // Ene-Jun => 1; Jul-Dic => 2
+        }
+      } else {
+        const m = now.getMonth();
+        def = m <= 5 ? '1' : '2';
+      }
+      setSemester(def);
+      setAutoSemesterDone(true);
+    } catch {}
+  }, [autoSemesterDone, semester, semestersCfg, selectedYear]);
+
+  // Progreso visual del overlay inicial (solo si estudiante)
+  useEffect(() => {
+    if (user?.role !== 'student') { setShowInitialOverlay(false); return; }
+    if (!showInitialOverlay) return;
+    let raf: number | null = null;
+    let start: number | null = null;
+    const animate = (ts: number) => {
+      if (start == null) start = ts;
+      const elapsed = ts - start;
+      // Avanza suave hasta 90% en ~4s
+      const target = Math.min(90, Math.floor((elapsed / 4000) * 90));
+      setOverlayProgress(p => (p < target ? target : p));
+      raf = requestAnimationFrame(animate);
+    };
+    raf = requestAnimationFrame(animate);
+    // Fallback: ocultar si demora demasiado (8s)
+    const to = setTimeout(() => setShowInitialOverlay(false), 8000);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      clearTimeout(to);
+    };
+  }, [user, showInitialOverlay]);
+
+  // Ocultar overlay cuando la vista mínima esté lista (estudiante: sección+semestre) y terminó fetch SQL
+  useEffect(() => {
+    if (user?.role !== 'student') return;
+    if (!showInitialOverlay) return;
+    const semOK = semester === '1' || semester === '2';
+    const sectionOK = Boolean(cascadeSectionId || (comboSectionId && comboSectionId !== 'all'));
+    if (semOK && sectionOK && sqlFetchDone) {
+      // pulir progreso a 100% y cerrar
+      setOverlayProgress(100);
+      const t = setTimeout(() => setShowInitialOverlay(false), 150);
+      return () => clearTimeout(t);
+    }
+  }, [user, showInitialOverlay, semester, cascadeSectionId, comboSectionId, sqlFetchDone]);
 
   // Cargar actividades SQL cuando cambian año o conexión
   useEffect(() => {
@@ -2692,6 +2779,19 @@ export default function GradesPage() {
 
   return (
     <div className="container mx-auto px-4 py-6">
+      {/* Overlay inicial de carga (estudiante) */}
+      {user?.role === 'student' && showInitialOverlay && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-white/80 dark:bg-slate-900/80 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-3 p-6 rounded-2xl border border-indigo-200 dark:border-indigo-700 bg-white/90 dark:bg-slate-900/90 shadow-xl">
+            <div className="h-10 w-10 rounded-full border-2 border-indigo-500 border-t-transparent animate-spin" aria-label="Cargando" />
+            <div className="text-sm font-medium text-indigo-700 dark:text-indigo-200">Preparando calificaciones…</div>
+            <div className="w-48 h-2 rounded-full bg-indigo-100 dark:bg-indigo-800 overflow-hidden">
+              <div className="h-2 bg-indigo-600 transition-all" style={{ width: `${overlayProgress}%` }} />
+            </div>
+            <div className="text-[11px] text-indigo-500 dark:text-indigo-300">Conectando a SQL y aplicando filtros</div>
+          </div>
+        </div>
+      )}
       {/* Avisos de migración SQL */}
       {sqlMigrating && (
         <div className="mb-3 rounded-md border border-amber-300 bg-amber-50 text-amber-800 px-3 py-2 text-sm dark:bg-amber-900/20 dark:border-amber-700 dark:text-amber-200">
