@@ -95,6 +95,17 @@ const courseLevelMapCache = new Map<number, Record<string, string>>();
 const studentLevelMapCache = new Map<number, Record<string, Level>>();
 const allStudentsCache = new Map<number, any[]>();
 
+// Cache por año para calificaciones indexadas por mes
+type NormalizedGrade = {
+  ts: number;
+  monthKey: string; // YYYY-MM
+  courseId: string;
+  sectionId: string;
+  score: number; // 0-100
+  raw: any;
+};
+const gradesYearCache = new Map<number, { monthIndex: Map<string, NormalizedGrade[]>; sourceCount: number; builtAt: number }>();
+
 const keyOfDayLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const parseDayKeyLocal = (k: string) => {
   const [y, m, d] = k.split('-').map(Number);
@@ -214,6 +225,46 @@ function buildAttendanceYearIndex(year: number, source: any[]): { dayIndex: Map<
   } catch { /* ignore */ }
   attendanceYearCache.set(year, { dayIndex: map, sourceCount, builtAt: Date.now() });
   return { dayIndex: map, sourceCount };
+}
+
+function normalizeGradeRecord(g: any): NormalizedGrade | null {
+  // timestamp
+  const v = g?.gradedAt ?? g?.createdAt ?? g?.timestamp ?? g?.when ?? g?.date;
+  let ts = 0;
+  if (typeof v === 'number') ts = v; else if (typeof v === 'string') { const t = Date.parse(v); if (!isNaN(t)) ts = t; }
+  if (!ts) return null;
+  const d = new Date(ts);
+  const y = d.getFullYear(); const m = String(d.getMonth()+1).padStart(2,'0');
+  const monthKey = `${y}-${m}`;
+  // ids
+  const courseId = String(g?.courseId || g?.course || '');
+  const sectionId = String(g?.sectionId || g?.section || '');
+  // score → 0-100
+  const rawScore = typeof g?.score === 'number' ? g.score : (typeof g?.grade === 'number' ? toPercentFromConfigured(g.grade) : undefined);
+  if (typeof rawScore !== 'number' || !isFinite(rawScore)) return null;
+  const score = Math.max(0, Math.min(100, rawScore));
+  return { ts, monthKey, courseId, sectionId, score, raw: g };
+}
+
+function buildGradesYearIndex(year: number, source: any[]): { monthIndex: Map<string, NormalizedGrade[]>; sourceCount: number } {
+  const cached = gradesYearCache.get(year);
+  const sourceCount = Array.isArray(source) ? source.length : 0;
+  if (cached && cached.sourceCount === sourceCount) {
+    return { monthIndex: cached.monthIndex, sourceCount: cached.sourceCount };
+  }
+  const map = new Map<string, NormalizedGrade[]>();
+  try {
+    (source || []).forEach((r: any) => {
+      const n = normalizeGradeRecord(r);
+      if (!n) return;
+      const d = new Date(n.ts);
+      if (d.getFullYear() !== year) return;
+      if (!map.has(n.monthKey)) map.set(n.monthKey, []);
+      map.get(n.monthKey)!.push(n);
+    });
+  } catch { /* ignore */ }
+  gradesYearCache.set(year, { monthIndex: map, sourceCount, builtAt: Date.now() });
+  return { monthIndex: map, sourceCount };
 }
 
 // Hook de debounce optimizado (local a esta página)
@@ -750,13 +801,12 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       ];
     }
 
-    // Cargar asistencia del año seleccionado (SQL primero, fallback a LocalStorage)
+    // Cargar asistencia del año seleccionado y construir/usar índice por día (para cambios de filtros más fluidos)
     let attendance: any[] = [];
     try {
       if (isAttendanceSQLConnected && sqlAttendance && Array.isArray(sqlAttendance[year]) && sqlAttendance[year].length > 0) {
         attendance = sqlAttendance[year] || [];
       } else {
-        // Fallback a almacenamiento local por año
         try {
           const { LocalStorageManager } = require('@/lib/education-utils');
           attendance = LocalStorageManager.getAttendanceForYear?.(year) || [];
@@ -764,19 +814,9 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
           attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
         }
       }
-    } catch {
-      try {
-        const { LocalStorageManager } = require('@/lib/education-utils');
-        attendance = LocalStorageManager.getAttendanceForYear?.(year) || [];
-      } catch {
-        attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${year}`) || '[]');
-      }
-    }
-    
-    // Garantizar que attendance siempre sea un array
-    if (!Array.isArray(attendance)) {
-      attendance = [];
-    }
+    } catch { attendance = []; }
+    if (!Array.isArray(attendance)) attendance = [];
+    const { dayIndex } = buildAttendanceYearIndex(year, attendance);
 
     // Helper para parsear fecha y obtener mes
     const parseTs = (r:any): Date | null => {
@@ -880,45 +920,35 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       return true;
     };
 
-    // Crear mapeo de fecha a índice para búsqueda rápida
+    // Crear mapeo de fecha a índice para búsqueda rápida (formato YYYY-MM-DD)
     const dateToIndex = new Map<string, number>();
     sortedDates.forEach((date, index) => {
-      const dateKey = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      const dateKey = `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
       dateToIndex.set(dateKey, index);
     });
 
-    // Asegurar que attendance sea un array antes de usar forEach
-    if (Array.isArray(attendance)) {
-      attendance.forEach(rec => {
-        const d = parseTs(rec); if (!d) return;
-        if (d.getFullYear() !== year) return; // seguridad
-        
-        // Indexar por día usando el mapeo
-        const recordDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-        const recordTs = recordDate.getTime();
-        if (recordTs < startTs || recordTs > endTs) return;
-        
-        const dateKey = `${recordDate.getFullYear()}-${recordDate.getMonth()}-${recordDate.getDate()}`;
-        const dayIndex = dateToIndex.get(dateKey);
-        if (dayIndex === undefined) return;
-        
+    // Recorrer solo días visibles usando el índice precalculado
+    for (const [dateKey, idx] of dateToIndex.entries()) {
+      const list = dayIndex.get(dateKey);
+      if (!list || list.length === 0) continue;
+      list.forEach((rec) => {
         // Determinar conteos de presentes/total del registro
         let presentCount = 0; let totalCount = 0;
-        if (Array.isArray(rec.presentStudents)) {
-          presentCount = rec.presentCount || rec.presentStudents.length || 0;
-          totalCount = rec.totalCount || (Array.isArray(rec.students) ? rec.students.length : presentCount);
-        } else if (typeof rec.status === 'string') {
-          totalCount = 1; presentCount = (rec.status === 'present' || rec.present === true) ? 1 : 0;
-        } else if (typeof rec.present === 'boolean') {
-          totalCount = 1; presentCount = rec.present ? 1 : 0;
+        if (Array.isArray(rec.presentIds)) {
+          presentCount = rec.presentCount || rec.presentIds.length || 0;
+          totalCount = rec.totalCount || presentCount;
+        } else if (rec.status === 'present' || rec.status === 'absent') {
+          totalCount = 1; presentCount = rec.status === 'present' ? 1 : 0;
+        } else {
+          totalCount = rec.totalCount || 0; presentCount = rec.presentCount || 0;
         }
         if (totalCount <= 0) return;
 
         scopes.forEach((s, si) => {
-          if (!matchScope(rec, s)) return;
-          if (aggDetail[si] && aggDetail[si][dayIndex]) {
-            aggDetail[si][dayIndex].present += presentCount;
-            aggDetail[si][dayIndex].total += totalCount;
+          if (!matchScope(rec.raw ?? rec, s)) return;
+          if (aggDetail[si] && aggDetail[si][idx]) {
+            aggDetail[si][idx].present += presentCount;
+            aggDetail[si][idx].total += totalCount;
           }
         });
       });
@@ -1101,34 +1131,38 @@ function GradesOverTimeChart({ monthlyPctByKey, semester, comparisonType, displa
       ];
     }
 
-    // Cargar calificaciones del año (preferir SQL si está disponible)
+    // Cargar calificaciones del año (preferir SQL si está disponible) y usar índice mensual
     let grades: any[] = [];
-    if (isSQLConnected && sqlGrades && Array.isArray(sqlGrades[year])) {
-      grades = (sqlGrades[year] || []).map((g: any) => ({
-        ...g,
-        gradedAt: typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : 0)
-      }));
-    }
-    if (!Array.isArray(grades) || grades.length === 0) {
-      try { grades = LocalStorageManager.getTestGradesForYear?.(year) || []; } catch { grades = []; }
-      if (!Array.isArray(grades) || grades.length === 0) {
-        try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`)||'[]'); } catch { grades = []; }
+    try {
+      if (isSQLConnected && sqlGrades && Array.isArray(sqlGrades[year])) {
+        grades = sqlGrades[year] || [];
+      } else {
+        try { grades = LocalStorageManager.getTestGradesForYear?.(year) || []; } catch { grades = []; }
+        if (!Array.isArray(grades) || grades.length === 0) {
+          try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${year}`)||'[]'); } catch { grades = []; }
+        }
       }
-    }
+    } catch { grades = []; }
+    const { monthIndex } = buildGradesYearIndex(year, grades);
 
-    // Agregación mensual por scope
+    // Agregación mensual por scope vía índice
     const monthCount = Math.max(0, actualVisibleEnd - visibleStart + 1);
     const agg = scopes.map(() => Array.from({length: monthCount}, () => [] as number[]));
-    grades.forEach(g => {
-      const ts = typeof g.gradedAt === 'number' ? g.gradedAt : (g.gradedAt ? Date.parse(g.gradedAt) : (g.createdAt ? Date.parse(g.createdAt) : 0));
-      if (!ts || isNaN(ts)) return; const d = new Date(ts); if (d.getFullYear() !== year) return; const m = d.getMonth(); if (m < visibleStart || m > actualVisibleEnd) return; const idx = m - visibleStart;
-      const courseId = String(g.courseId || ''); const sectionId = String(g.sectionId || ''); const scoreRaw = typeof g.score === 'number' ? g.score : (typeof g.grade === 'number' ? toPercentFromConfigured(g.grade) : undefined);
-      if (typeof scoreRaw !== 'number' || !isFinite(scoreRaw)) return; const score = Math.max(0, Math.min(100, scoreRaw));
-      scopes.forEach((s, si) => {
-        if (s.sectionIds && s.sectionIds.length) { if (s.sectionIds.some(id => String(id)===sectionId)) agg[si][idx].push(score); return; }
-        if (s.courseIds && s.courseIds.length) { if (s.courseIds.some(id => String(id)===courseId)) agg[si][idx].push(score); return; }
+    for (let m = visibleStart; m <= actualVisibleEnd; m++) {
+      const mk = `${year}-${String(m+1).padStart(2,'0')}`;
+      const list = monthIndex.get(mk) || [];
+      const idx = m - visibleStart;
+      if (!list.length) continue;
+      list.forEach(gr => {
+        const courseId = String(gr.courseId || '');
+        const sectionId = String(gr.sectionId || '');
+        const score = gr.score;
+        scopes.forEach((s, si) => {
+          if (s.sectionIds && s.sectionIds.length) { if (s.sectionIds.some(id => String(id)===sectionId)) agg[si][idx].push(score); return; }
+          if (s.courseIds && s.courseIds.length) { if (s.courseIds.some(id => String(id)===courseId)) agg[si][idx].push(score); return; }
+        });
       });
-    });
+    }
 
     const seriesData = scopes.map((s, si) => ({
       label: s.label,
@@ -5966,8 +6000,16 @@ export default function TeacherStatisticsPage() {
   const hasShownLoaderRef = useRef(false);
   const [showLoader, setShowLoader] = useState<boolean>(false);
   const [loadProgress, setLoadProgress] = useState<number>(0);
+  // Cambio de año con precarga (para evitar vacíos en tarjetas/gráficos)
+  const [yearChanging, setYearChanging] = useState<boolean>(false);
+  const [pendingYear, setPendingYear] = useState<number | null>(null);
+  const [yearChangeProgress, setYearChangeProgress] = useState<number>(0);
+  const yearChangeIntervalRef = useRef<number | null>(null);
   const loaderIntervalRef = useRef<number | null>(null);
   const loaderTimeoutRef = useRef<number | null>(null);
+  // Priming/caching de datos pesados por año (para evitar recalcular en cada filtro)
+  const [primedYears, setPrimedYears] = useState<Record<number, boolean>>({});
+  const [isPriming, setIsPriming] = useState<boolean>(false);
   // Catálogo de asignaturas para badges consistentes con Gestión de Usuarios
   const subjectsCatalog = useMemo(() => {
     try { return getAllAvailableSubjects(); } catch { return []; }
@@ -6184,20 +6226,22 @@ export default function TeacherStatisticsPage() {
     loaderIntervalRef.current = window.setInterval(() => {
       setLoadProgress(prev => Math.min(prev + (2 + Math.random() * 6), 80));
     }, 90);
-    // Fallback de seguridad: auto-cerrar en 6s aunque no detecte ready
+    // Fallback de seguridad: auto-cerrar en 9s aunque no detecte ready (más largo por preferencia del usuario)
     loaderTimeoutRef.current = window.setTimeout(() => {
       setLoadProgress(100);
       setTimeout(() => setShowLoader(false), 400);
-    }, 6000);
+    }, 9000);
     return () => {
       if (loaderIntervalRef.current) { window.clearInterval(loaderIntervalRef.current); loaderIntervalRef.current = null; }
       if (loaderTimeoutRef.current) { window.clearTimeout(loaderTimeoutRef.current); loaderTimeoutRef.current = null; }
     };
   }, []);
 
-  // Cuando los datos clave están listos, completar al 100% y ocultar
+  // Cuando los datos clave están listos y el priming del año actual terminó, completar al 100% y ocultar
   useEffect(() => {
     if (!showLoader || !initialDataReady) return;
+    // Esperar a que el priming del año visible termine antes de cerrar el overlay (mejor UX en filtros)
+    if (!primedYears[selectedYear]) return;
     if (loaderIntervalRef.current) { window.clearInterval(loaderIntervalRef.current); loaderIntervalRef.current = null; }
     if (loaderTimeoutRef.current) { window.clearTimeout(loaderTimeoutRef.current); loaderTimeoutRef.current = null; }
     const fin = window.setInterval(() => {
@@ -6211,7 +6255,73 @@ export default function TeacherStatisticsPage() {
       });
     }, 40);
     return () => window.clearInterval(fin);
-  }, [initialDataReady, showLoader]);
+  }, [initialDataReady, showLoader, primedYears, selectedYear]);
+
+  // Priming: construir índices y caches por año mientras el loader está activo para acelerar cambios de filtros
+  useEffect(() => {
+    if (!showLoader || !initialDataReady) return;
+    // Evitar repetir si ya existe
+    const yearsToPrime = [selectedYear, periodYear].filter((y, idx, arr) => Number.isFinite(y) && (idx === arr.indexOf(y)) && !primedYears[y]);
+    if (yearsToPrime.length === 0) return;
+    let cancelled = false;
+    const prime = async () => {
+      try {
+        setIsPriming(true);
+        for (const y of yearsToPrime) {
+          if (cancelled) break;
+          // 1) Asistencia: preferir SQL; fallback a LocalStorageManager o claves locales
+          let attendance: any[] = [];
+          try {
+            if (isAttendanceSQLConnected && Array.isArray(sqlAttendanceByYear[y])) {
+              attendance = sqlAttendanceByYear[y] || [];
+            } else {
+              try {
+                const { LocalStorageManager } = require('@/lib/education-utils');
+                attendance = LocalStorageManager.getAttendanceForYear?.(y) || [];
+              } catch {
+                attendance = JSON.parse(localStorage.getItem(`smart-student-attendance-${y}`) || '[]');
+              }
+            }
+          } catch {
+            attendance = [];
+          }
+          // Construir índice por día (usa cache interna si no cambió el origen)
+          try {
+            const res = buildAttendanceYearIndex(y, attendance);
+            if (res?.dayIndex) {
+              // Actualizar progreso intermedio
+              setLoadProgress(p => Math.max(p, 90));
+            }
+          } catch {}
+
+          // 2) Calificaciones: preferir SQL; fallback a LocalStorage/Manager
+          let grades: any[] = [];
+          try {
+            if (isSQLConnected && Array.isArray(sqlGradesByYear[y])) {
+              grades = sqlGradesByYear[y] || [];
+            } else {
+              try { const { LocalStorageManager } = require('@/lib/education-utils'); grades = LocalStorageManager.getTestGradesForYear?.(y) || []; } catch { grades = []; }
+              if (!Array.isArray(grades) || grades.length === 0) {
+                try { grades = JSON.parse(localStorage.getItem(`smart-student-submissions-${y}`) || '[]'); } catch { grades = []; }
+              }
+            }
+          } catch { grades = []; }
+          try {
+            const resG = buildGradesYearIndex(y, grades);
+            if (resG?.monthIndex) {
+              setLoadProgress(p => Math.max(p, 95));
+            }
+          } catch {}
+          // Marcar año como primed
+          setPrimedYears(prev => ({ ...prev, [y]: true }));
+        }
+      } finally {
+        if (!cancelled) setIsPriming(false);
+      }
+    };
+    prime();
+    return () => { cancelled = true; };
+  }, [showLoader, initialDataReady, selectedYear, periodYear, isAttendanceSQLConnected, sqlAttendanceByYear, isSQLConnected, sqlGradesByYear, primedYears]);
 
   // Cargar asistencia SQL para años relevantes (selectedYear y periodYear)
   useEffect(() => {
@@ -6325,19 +6435,27 @@ export default function TeacherStatisticsPage() {
 
   // (Eliminado) Antes se forzaba period='all' para años pasados. Ahora se permite 7d/30d/90d históricos.
 
-  // Escuchar cambios del año global desde otras pestañas
+  // Cambio directo a un año específico con precarga (usado por storage listener)
+  const changeYearTo = useCallback((target: number) => {
+    if (!availableYears.includes(target)) return;
+    const delta = availableYears.indexOf(target) - availableYears.indexOf(selectedYear);
+    if (delta === 0) return;
+    changeYear(delta);
+  }, [availableYears, selectedYear]);
+
+  // Escuchar cambios del año global desde otras pestañas y aplicar precarga
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === 'admin-selected-year' && e.newValue) {
         const y = Number(e.newValue);
         if (Number.isFinite(y) && y > 0 && y !== selectedYear) {
-          setSelectedYear(y);
+          changeYearTo(y);
         }
       }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [selectedYear]);
+  }, [selectedYear, changeYearTo]);
 
   // Estado para los filtros previos
   const [prevFilters, setPrevFilters] = useState({
@@ -6382,18 +6500,122 @@ export default function TeacherStatisticsPage() {
 
   // Helper para cambiar año y persistir
   const changeYear = (delta: number) => {
-    setSelectedYear(prev => {
-      const currentIndex = availableYears.indexOf(prev);
-      if (currentIndex === -1) return prev;
-      const nextIndex = currentIndex + delta;
-      if (nextIndex < 0 || nextIndex >= availableYears.length) return prev; // fuera de rango
-      const next = availableYears[nextIndex];
-      try { localStorage.setItem('admin-selected-year', String(next)); } catch {}
-      // Reset filtros dependientes del catálogo anual
-      setAdminCourse('all');
-      setAdminSection('all');
-      return next;
-    });
+    if (yearChanging) return; // evitar múltiples cambios simultáneos
+    const current = selectedYear;
+    const currentIndex = availableYears.indexOf(current);
+    if (currentIndex === -1) return;
+    const nextIndex = currentIndex + delta;
+    if (nextIndex < 0 || nextIndex >= availableYears.length) return; // fuera de rango
+    const next = availableYears[nextIndex];
+    if (next === current) return;
+
+    // Iniciar transición con precarga
+    setYearChanging(true);
+    setPendingYear(next);
+    setYearChangeProgress(0);
+    // Progreso suave hasta 80% mientras se cargan fuentes
+    if (yearChangeIntervalRef.current) { window.clearInterval(yearChangeIntervalRef.current); yearChangeIntervalRef.current = null; }
+    yearChangeIntervalRef.current = window.setInterval(() => {
+      setYearChangeProgress(prev => Math.min(prev + (3 + Math.random() * 5), 80));
+    }, 120);
+
+    // Precarga: SQL (si aplica) + snapshots locales
+    const preload = async () => {
+      try {
+        // 1) Calificaciones SQL para el año objetivo
+        if (isSQLConnected && !Array.isArray(sqlGradesByYear?.[next])) {
+          try {
+            const arr = await getGradesByYear(next);
+            setSqlGradesByYear(prev => ({ ...prev, [next]: Array.isArray(arr) ? arr : [] }));
+          } catch {}
+        }
+        setYearChangeProgress(p => Math.max(p, 35));
+
+        // 2) Asistencia SQL para el año objetivo
+        if (isAttendanceSQLConnected && !Array.isArray(sqlAttendanceByYear?.[next])) {
+          try {
+            const arr = await getAttendanceByYear(next);
+            setSqlAttendanceByYear(prev => ({ ...prev, [next]: Array.isArray(arr) ? arr : [] }));
+          } catch {}
+        }
+        setYearChangeProgress(p => Math.max(p, 60));
+
+        // 3) Snapshots locales de KPIs/Stats para mostrar algo inmediato si API demora
+        try {
+          const k = readKPIsSnapshot(next);
+          if (k) setFallbackKPIs({ year: next, attendancePct: k.attendancePct, studentsCount: k.studentsCount, approvedCount: k.approvedCount, failedCount: k.failedCount, overallAvgPct: k.overallAvgPct });
+        } catch {}
+        try {
+          const s = readStatsSnapshot(next);
+          if (s) setFallbackStats({ year: next, attendanceMonthly: s.attendanceMonthly, sectionAgg: s.sectionAgg });
+        } catch {}
+        setYearChangeProgress(p => Math.max(p, 75));
+
+        // 3b) Warm-up API: pre-cargar estadísticas del año destino para minimizar uso de snapshots
+        try {
+          const controller = new AbortController();
+          const timer = window.setTimeout(() => controller.abort(), 3000);
+          const resp = await fetch(`/api/stats/summary?year=${next}`, { cache: 'no-store', signal: controller.signal });
+          window.clearTimeout(timer);
+          if (resp.ok) {
+            const data = await resp.json();
+            // Transformar a formato legacy para fallback inmediato
+            const kpis = data?.kpis;
+            if (kpis && typeof kpis.year === 'number') {
+              setFallbackKPIs({
+                year: kpis.year,
+                studentsCount: kpis.active_students,
+                attendancePct: kpis.attendance_rate,
+                approvedCount: Math.floor((kpis.total_grades || 0) * (kpis.average_grade || 0) / 100),
+                failedCount: (kpis.total_grades || 0) - Math.floor((kpis.total_grades || 0) * (kpis.average_grade || 0) / 100),
+                overallAvgPct: kpis.average_grade
+              });
+            }
+            const attendanceMonthly = Array.isArray(data?.attendanceMonthly) ? data.attendanceMonthly : [];
+            const attendanceSection = Array.isArray(data?.attendanceSection) ? data.attendanceSection : [];
+            const monthlyLegacy = attendanceMonthly.reduce((acc: Record<string,{present:number;total:number}>, item: any) => {
+              const monthKey = `${item.year}-${String(item.month).padStart(2,'0')}`;
+              acc[monthKey] = { present: item.present_count || 0, total: item.total_records || 0 };
+              return acc;
+            }, {});
+            const sectionAggLegacy = attendanceSection.map((it: any) => ({
+              courseId: it.course_id || null,
+              sectionId: it.section_id || null,
+              present: it.present_count || 0,
+              total: it.total_records || 0
+            }));
+            if (Object.keys(monthlyLegacy).length > 0 || sectionAggLegacy.length > 0) {
+              setFallbackStats({ year: next, attendanceMonthly: monthlyLegacy, sectionAgg: sectionAggLegacy });
+            }
+            setYearChangeProgress(p => Math.max(p, 90));
+          } else {
+            setYearChangeProgress(p => Math.max(p, 80));
+          }
+        } catch {
+          // Si falla el warm-up, continuar con snapshots
+          setYearChangeProgress(p => Math.max(p, 80));
+        }
+
+        // 4) Completar transición
+        if (yearChangeIntervalRef.current) { window.clearInterval(yearChangeIntervalRef.current); yearChangeIntervalRef.current = null; }
+        // Pequeña espera para suavidad
+        await new Promise(r => setTimeout(r, 150));
+        setYearChangeProgress(100);
+        // Reset filtros dependientes del catálogo anual
+        setAdminCourse('all');
+        setAdminSection('all');
+        setSelectedYear(next);
+        try { localStorage.setItem('admin-selected-year', String(next)); } catch {}
+      } finally {
+        // Cerrar transición
+        setTimeout(() => {
+          setYearChanging(false);
+          setPendingYear(null);
+          setYearChangeProgress(0);
+        }, 250);
+      }
+    };
+    preload();
   };
   
   const router = useRouter();
@@ -7948,7 +8170,7 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
         <div className="flex items-center gap-2">
             {/* Selector de Año (solo Admin) */}
             {user?.role === 'admin' && (
-              <div className="flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1">
+              <div className="flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1 relative">
                 <button
                   onClick={() => changeYear(-1)}
                   disabled={availableYears.indexOf(selectedYear) <= 0}
@@ -7966,6 +8188,14 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                   title={t('nextYear','Año siguiente')}
                   aria-label={t('nextYear','Año siguiente')}
                 >&gt;</button>
+                {yearChanging && (
+                  <div className="absolute -bottom-6 left-1/2 -translate-x-1/2 text-[10px] text-rose-700 dark:text-rose-300 select-none flex items-center gap-2">
+                    <span>{t('loadingYear','Cargando año')} {pendingYear}</span>
+                    <div className="w-16 h-1 bg-rose-200 dark:bg-rose-800 rounded overflow-hidden">
+                      <div className="h-full bg-rose-600" style={{ width: `${Math.round(yearChangeProgress)}%` }} />
+                    </div>
+                  </div>
+                )}
                 {/* Dropdown rápida para saltar a un año específico */}
                 {/* Dropdown de años eliminado según requerimiento */}
               </div>

@@ -441,6 +441,7 @@ export default function Configuration() {
         titleHint?: string;
       };
       const groups = new Map<string, { baseKey: string; rows: RowInfo[] }>();
+      const rowErrors: string[] = [];
 
       rows.forEach((row: any, index: number) => {
         const rowNumber = index + 2;
@@ -450,7 +451,7 @@ export default function Configuration() {
         const curso = get(row, ['curso', 'course', 'grade', 'nivel', 'grado']);
         const seccion = get(row, ['seccion', 'sección', 'section', 'sala']);
         const asignatura = fixMojibake(get(row, ['asignatura', 'subject', 'materia', 'subject_name']));
-    const fecha = get(row, ['fecha', 'date', 'timestamp']);
+        const fecha = get(row, ['fecha', 'date', 'timestamp']);
         const tipo = get(row, ['tipo', 'type', 'categoria', 'category']);
         const nota = get(row, ['nota', 'score', 'calificacion', 'grade', 'puntos', 'calificación']);
         const titleHintRaw = get(row, ['actividad', 'titulo', 'título', 'detalle', 'descripcion', 'descripción', 'unidad', 'nro', 'numero', 'bloque', 'periodo', 'bloque_horario', 'hora']);
@@ -459,19 +460,43 @@ export default function Configuration() {
           console.log(`📝 Fila ${rowNumber}:`, { nombre, rut, curso, seccion, asignatura, fecha, tipo, nota, titleHintRaw });
         }
 
-        if (!nombre && !rut) throw new Error(`Fila ${rowNumber}: Falta Nombre o RUT`);
-        if (!curso || !asignatura || !nota) throw new Error(`Fila ${rowNumber}: Falta Curso/Asignatura/Nota`);
+        // Validaciones básicas
+        if (!nombre && !rut) { rowErrors.push(`Fila ${rowNumber}: Falta Nombre o RUT`); return; }
+        if (!curso || !asignatura || !nota) { rowErrors.push(`Fila ${rowNumber}: Falta Curso/Asignatura/Nota`); return; }
 
-        // Nota → 0..100
-        const notaLimpia = String(nota).replace(/,/g, '.');
-        const mFrac = notaLimpia.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
-        const mPct = notaLimpia.match(/(\d+(?:\.\d+)?)\s*%/);
+        // Nota → 0..100 (robusto)
+        const notaStrOrig = String(nota).trim();
+        let s = notaStrOrig;
+        // Detectar fracción o porcentaje
+        const mFrac = s.match(/^(\d+(?:[\.,]\d+)?)\s*\/\s*(\d+(?:[\.,]\d+)?)/);
+        const mPct = s.match(/(\d+(?:[\.,]\d+)?)\s*%/);
         let scoreNum: number | null = null;
-        if (mFrac) { const num = parseFloat(mFrac[1]); const den = parseFloat(mFrac[2]); scoreNum = den > 0 ? (num/den)*100 : null; }
-        else if (mPct) { scoreNum = parseFloat(mPct[1]); }
-        else { const raw = parseFloat(notaLimpia.replace(/[^\d.-]/g, '')); scoreNum = isNaN(raw) ? null : raw; }
-        if (scoreNum == null || !isFinite(scoreNum)) throw new Error(`Fila ${rowNumber}: Nota inválida: ${nota}`);
-        if (scoreNum < 0 || scoreNum > 100) throw new Error(`Fila ${rowNumber}: Nota fuera de rango (0-100): ${scoreNum}`);
+        if (mFrac) {
+          const num = parseFloat(mFrac[1].replace(',','.'));
+          const den = parseFloat(mFrac[2].replace(',','.'));
+          scoreNum = den > 0 ? (num/den)*100 : null;
+        } else if (mPct) {
+          scoreNum = parseFloat(mPct[1].replace(',','.'));
+        } else {
+          // Normalizar separadores: si hay . y , elegir el último como decimal
+          const lastDot = s.lastIndexOf('.');
+          const lastComma = s.lastIndexOf(',');
+          if (lastDot !== -1 && lastComma !== -1) {
+            if (lastComma > lastDot) s = s.replace(/\./g, '').replace(',', '.');
+            else s = s.replace(/,/g, '');
+          } else if (lastComma !== -1) {
+            s = s.replace(/,/g, '.');
+          }
+          s = s.replace(/[^0-9.\-]/g, '');
+          const raw = parseFloat(s);
+          if (isFinite(raw)) {
+            const conv = toPercentFromConfigured(raw);
+            scoreNum = conv != null && isFinite(conv) ? conv : raw;
+          }
+        }
+        if (scoreNum == null || !isFinite(scoreNum)) { rowErrors.push(`Fila ${rowNumber}: Nota inválida: ${notaStrOrig}`); return; }
+        if (scoreNum > 1000) { rowErrors.push(`Fila ${rowNumber}: Nota inválida (demasiado alta): ${scoreNum}`); return; }
+        if (scoreNum < 0 || scoreNum > 100) { rowErrors.push(`Fila ${rowNumber}: Nota fuera de rango (0-100): ${scoreNum}`); return; }
 
         // Fecha → ISO (robusto)
         const fechaISO = parseFechaCSV(fecha);
@@ -480,10 +505,10 @@ export default function Configuration() {
 
         // Mapear IDs
         const courseObj = curso ? courseByName.get(norm(curso)) : null;
-        if (!courseObj) throw new Error(`Fila ${rowNumber}: Curso no encontrado: ${curso}`);
+        if (!courseObj) { rowErrors.push(`Fila ${rowNumber}: Curso no encontrado: ${curso}`); return; }
         const secs = sectionsByCourse.get(String(courseObj.id)) || [];
         const secObj = seccion ? secs.find((s: any) => norm(s.name) === norm(seccion)) : null;
-  let subjObj = asignatura ? subjectByName.get(norm(asignatura)) : null;
+        let subjObj = asignatura ? subjectByName.get(norm(asignatura)) : null;
         if (!subjObj && asignatura) {
           subjObj = ensureSubjectForYear(asignatura, courseObj?.id);
         }
@@ -494,7 +519,7 @@ export default function Configuration() {
           }
           return studentByName.get(norm(nombre));
         })();
-        if (!studentObj) throw new Error(`Fila ${rowNumber}: Estudiante no encontrado (${nombre || rut})`);
+        if (!studentObj) { rowErrors.push(`Fila ${rowNumber}: Estudiante no encontrado (${nombre || rut})`); return; }
 
         const sectionId = secObj?.id ? String(secObj.id) : (sectionForStudent(String(studentObj.id)) || null);
         const tipoNorm = ((tipo || 'tarea').toLowerCase().includes('tarea') ? 'tarea' : (String(tipo||'').toLowerCase().includes('prueba') ? 'prueba' : 'evaluacion')) as RowInfo['tipoNorm'];
@@ -582,13 +607,21 @@ export default function Configuration() {
         }
       });
 
+      if (rowErrors.length) {
+        console.warn(`⚠️ Filas con error: ${rowErrors.length}`, rowErrors.slice(0, 10));
+      }
       console.log(`✅ ${grades.length} calificaciones procesadas correctamente`);
       console.log(`🫧 ${activities.length} actividades generadas`);
 
       // 3) Enviar a SQL: primero actividades, luego calificaciones
       if (activities.length) { await uploadActivitiesToSQL(activities as any); }
-      await uploadGradesToSQL(grades as any);
+      if (grades.length) { await uploadGradesToSQL(grades as any); }
       try { window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { year: selectedYear, added: activities.length } })); } catch {}
+      toast({
+        title: rowErrors.length ? 'Carga parcial completada' : 'Carga completada',
+        description: `Calificaciones importadas: ${grades.length}. Errores: ${rowErrors.length}`,
+        variant: rowErrors.length ? 'destructive' : 'default'
+      });
       
     } catch (e: any) {
       console.error('❌ Error en carga SQL:', e);
@@ -1026,6 +1059,7 @@ export default function Configuration() {
     admins: number;
     teachers: number;
     students: number;
+    studentsUpdated?: number;
     errors: number;
     errorMessages?: string[];
     timestamp: string;
@@ -2972,51 +3006,20 @@ export default function Configuration() {
         }
       }
 
-      // Consolidar usuarios
+      // Consolidar usuarios (importación JSON): reparar campos faltantes y guardar
       if (importedData.users) {
-        const consolidatedUsers = [...(importedData.users || [])];
-        if (importedData.students) {
-          importedData.students.forEach((student: any) => {
-            const exists = consolidatedUsers.find((u: any) => u.username === student.username || u.name === student.name);
-            if (!exists) consolidatedUsers.push({ ...student, role: 'student' });
-          });
-        }
-        if (importedData.teachers) {
-          importedData.teachers.forEach((teacher: any) => {
-            const exists = consolidatedUsers.find((u: any) => u.username === teacher.username || u.name === teacher.name);
-            if (!exists) consolidatedUsers.push({ ...teacher, role: 'teacher' });
-          });
-        }
-        if (importedData.administrators) {
-          importedData.administrators.forEach((admin: any) => {
-            const exists = consolidatedUsers.find((u: any) => u.username === admin.username || u.name === admin.name);
-            if (!exists) consolidatedUsers.push({ ...admin, role: 'admin' });
-          });
-        }
-
+        const consolidatedUsers = Array.isArray(importedData.users) ? [...importedData.users] : [];
         const repairedUsers = consolidatedUsers.map((user: any, index: number) => ({
           id: user.id || crypto.randomUUID(),
           username: user.username || user.name || `imported_user_${Date.now()}_${index}`,
           password: user.password || '1234',
           role: user.role || 'student',
           displayName: user.displayName || user.name || `Usuario Importado ${index + 1}`,
-          activeCourses: Array.isArray(user.activeCourses) ? user.activeCourses : (user.role === 'admin' ? [] : ['4to Básico']),
-          email: user.email || `${user.username || user.name || `user${index}`}@example.com`,
-          isActive: user.isActive !== undefined ? user.isActive : true,
-          createdAt: user.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          ...(user.name && { name: user.name }),
-          ...(user.assignedTeachers && { assignedTeachers: user.assignedTeachers }),
-          ...(user.teachingAssignments && { teachingAssignments: user.teachingAssignments }),
-          ...(user.uniqueCode && { uniqueCode: user.uniqueCode }),
-          ...(user.courseId && { courseId: user.courseId }),
-          ...(user.sectionId && { sectionId: user.sectionId }),
-          ...(user.selectedSubjects && { selectedSubjects: user.selectedSubjects }),
-          ...(user.assignedSections && { assignedSections: user.assignedSections }),
+          activeCourses: Array.isArray(user.activeCourses) ? user.activeCourses : ((user.role || 'student') === 'admin' ? [] : ['4to Básico']),
           ...(user.subjects && { subjects: user.subjects }),
           ...(user.section && { section: user.section })
         }));
-  safeSaveSmartStudentUsers(repairedUsers, 'post-import consolidate');
+        safeSaveSmartStudentUsers(repairedUsers, 'post-import consolidate');
       }
 
       // Validación/corrección post-importación
@@ -4504,7 +4507,8 @@ export default function Configuration() {
       const admins: any[] = JSON.parse(localStorage.getItem('smart-student-administrators') || '[]');
       const allUsers: any[] = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
 
-      let createdStudents = 0;
+  let createdStudents = 0;
+  let updatedStudents = 0;
       let createdTeachers = 0;
       let createdAdmins = 0;
       let errors: string[] = [];
@@ -4652,13 +4656,16 @@ export default function Configuration() {
         baseUser.displayName = baseUser.displayName || name;
 
   if (role === 'student') {
-          // Verificación de duplicados específica para estudiantes (no merge automático)
-          const existingStudent = (students.find((s:any)=> String(s.username||'').toLowerCase() === String(username).toLowerCase())
-            || (allUsers.find((u:any)=> String(u.username||'').toLowerCase() === String(username).toLowerCase() && String(u.role||'').toLowerCase()==='student')));
-          if (existingStudent) {
-            errors.push(`Fila ${rowIndex}: Username duplicado "${username}" (estudiante ya existe)`);
+          // Duplicados: solo bloquear si ya existe en el año seleccionado
+          const usernameLower = String(username).toLowerCase();
+          const existsInYear = students.find((s:any)=> String(s.username||'').toLowerCase() === usernameLower);
+          if (existsInYear) {
+            errors.push(`Fila ${rowIndex}: Username duplicado "${username}" (estudiante ya existe en ${selectedYear})`);
             continue;
           }
+          // Si existe globalmente como estudiante, reutilizarlo; si no, crear usuario nuevo
+          const existingGlobal = allUsers.find((u:any)=> String(u.username||'').toLowerCase() === usernameLower && String(u.role||'').toLowerCase()==='student');
+
           const wantedCourseNorm = normalize(courseName);
           const course = courses.find((c: any) => normalize(c.name || '') === wantedCourseNorm);
           if (!course) {
@@ -4674,20 +4681,25 @@ export default function Configuration() {
             continue;
           }
           // Estudiante: si subjects está vacío, habilitar todas las asignaturas; si no, usar las declaradas
-          const allowedSubjects = subjectsStr && subjectsStr.trim()
+          const allowedSubjects = (subjectsStr && subjectsStr.trim())
             ? parseSubjectsToNames(subjectsStr)
             : availableSubjectsAll.map(s => s.name);
-          const newStudent = {
+
+          const idToUse = existingGlobal?.id || baseUser.id;
+          const studentRecord = {
             ...baseUser,
+            id: idToUse,
             uniqueCode: EducationCodeGenerator.generateStudentCode(),
             role: 'student',
             courseId: course.id,
             sectionId: section.id,
             allowedSubjects
           };
-          students.push(newStudent);
-          // Agregar al arreglo principal de usuarios SOLO cuando se crea el usuario
-          allUsers.push({ ...newStudent, role: 'student', password, displayName: name, email: baseUser.email, username: baseUser.username });
+          students.push(studentRecord);
+          // Agregar al arreglo principal de usuarios solo si NO existía globalmente
+          if (!existingGlobal) {
+            allUsers.push({ ...studentRecord, role: 'student', password, displayName: name, email: baseUser.email, username: baseUser.username });
+          }
           createdStudents++;
         } else if (role === 'teacher') {
           // Permitir múltiples filas para el mismo profesor (merge), pero bloquear si el username pertenece a OTRO rol
