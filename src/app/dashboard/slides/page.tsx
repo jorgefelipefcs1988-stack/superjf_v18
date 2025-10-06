@@ -2355,33 +2355,42 @@ export default function SlidesPage() {
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-100 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900">
       {/* Hero Header */}
-      <div className="relative overflow-hidden bg-gradient-to-r from-blue-600 via-purple-600 to-indigo-600 text-white max-w-7xl mx-auto rounded-3xl">
-        <div className="absolute inset-0 bg-black/20"></div>
-        <div className="relative p-8">
-          <div className="flex justify-center">
-            <div className="relative bg-white/20 backdrop-blur-sm rounded-full p-4">
-              <Presentation className="w-12 h-12 text-white" />
-            </div>
+      <div className="relative max-w-7xl mx-auto px-6 pt-6">
+        <div className="relative overflow-hidden rounded-3xl border border-slate-200/60 dark:border-slate-700/60 bg-gradient-to-br from-white via-blue-50 to-indigo-50 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900 shadow-[0_8px_24px_-12px_rgba(2,6,23,0.3)]">
+          {/* Accent layers */}
+          <div aria-hidden className="pointer-events-none absolute inset-0">
+            <div className="absolute -top-24 -left-24 h-72 w-72 rounded-full bg-indigo-400/20 blur-3xl" />
+            <div className="absolute -bottom-24 -right-24 h-72 w-72 rounded-full bg-sky-300/20 blur-3xl" />
+            <div className="absolute inset-0 opacity-40" style={{ backgroundImage: 'radial-gradient(circle at 1px 1px, rgba(2,6,23,0.06) 1px, transparent 1px)', backgroundSize: '22px 22px' }} />
           </div>
-          <h1 className="text-4xl font-bold text-center mb-2 bg-gradient-to-r from-white to-blue-100 bg-clip-text text-transparent">
-            {translate('slidesPageTitle') || 'Presentaciones Inteligentes'}
-          </h1>
-          <p className="text-xl text-center text-blue-100 max-w-2xl mx-auto">
-            {translate('slidesPageSub') || 'Crea presentaciones profesionales con IA en segundos. Elige tu tema, diseño y ¡listo!'}
-          </p>
-          <div className="flex justify-center mt-6">
-            <div className="flex items-center gap-4 text-sm text-blue-200">
-              <div className="flex items-center gap-1">
-                <Brain className="w-4 h-4" />
-                <span>{translate('slidesFeatureAI') || 'Asistencia IA'}</span>
+          <div className="relative px-8 py-10 sm:px-10 sm:py-12">
+            <div className="flex justify-center">
+              <div className="relative rounded-full p-3 bg-white/80 dark:bg-white/10 ring-1 ring-slate-200/70 dark:ring-white/10 shadow-sm">
+                <Presentation className="w-10 h-10 text-indigo-600 dark:text-indigo-300" />
               </div>
-              <div className="flex items-center gap-1">
-                <Download className="w-4 h-4" />
-                <span>{translate('slidesFeatureDownloadPptx') || 'Descarga PPTX'}</span>
-              </div>
-              <div className="flex items-center gap-1">
-                <Palette className="w-4 h-4" />
-                <span>{translate('slidesFeatureDesign') || 'Múltiples diseños'}</span>
+            </div>
+            <h1 className="mt-4 text-center text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
+              {translate('slidesPageTitle') || 'Presentaciones Inteligentes'}
+            </h1>
+            <p className="mt-2 text-center text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-2xl mx-auto">
+              {translate('slidesPageSub') || 'Crea presentaciones profesionales con IA en segundos. Elige tu tema, diseño y ¡listo!'}
+            </p>
+            <div className="mt-5 flex justify-center">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-500 dark:text-slate-300">
+                <div className="flex items-center gap-1">
+                  <Brain className="w-4 h-4" />
+                  <span>{translate('slidesFeatureAI') || 'Asistencia IA'}</span>
+                </div>
+                <span className="hidden sm:inline-block h-1 w-1 rounded-full bg-slate-300 dark:bg-slate-600" />
+                <div className="flex items-center gap-1">
+                  <Download className="w-4 h-4" />
+                  <span>{translate('slidesFeatureDownloadPptx') || 'Descarga PPTX'}</span>
+                </div>
+                <span className="hidden sm:inline-block h-1 w-1 rounded-full bg-slate-300 dark:bg-slate-600" />
+                <div className="flex items-center gap-1">
+                  <Palette className="w-4 h-4" />
+                  <span>{translate('slidesFeatureDesign') || 'Múltiples diseños'}</span>
+                </div>
               </div>
             </div>
           </div>
