@@ -633,6 +633,7 @@ export default function SlidesPage() {
   const [pptxStepReveal] = useState(false);
   const [showDetailedReport, setShowDetailedReport] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmShareId, setConfirmShareId] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -1004,7 +1005,7 @@ export default function SlidesPage() {
     save(items.filter(i => i.id !== id));
   };
 
-  const handleShare = (it: SlideItem) => {
+  const doShare = (it: SlideItem) => {
     try {
       const commKey = 'smart-student-communications';
       const all = JSON.parse(localStorage.getItem(commKey) || '[]');
@@ -1093,14 +1094,25 @@ export default function SlidesPage() {
     }
   };
 
+  const handleShare = (it: SlideItem) => {
+    // Abrir confirmación antes de compartir
+    setConfirmShareId(it.id);
+  };
+
   const handleDownload = async (it: SlideItem, format: 'pptx' | 'pdf' = 'pptx') => {
     try {
       if (format === 'pptx') {
+        // Soporte de plantilla animada eliminado para modo profesor
+
         const mod: any = await import('pptxgenjs');
         const PptxGen = mod.default || mod;
         const pptx = new PptxGen();
         pptx.company = 'Smart Student';
         pptx.author = user?.displayName || user?.username || 'Teacher';
+        
+        // Habilitar animaciones en la presentación
+        pptx.rtlMode = false;
+        (pptx as any).animations = true;
         
         // Detectar si viene de vista previa
         const isFromPreview = String(it?.id || '').startsWith('preview_');
@@ -1390,7 +1402,13 @@ export default function SlidesPage() {
             fontSize: 36, bold: true, color: ((fontVar.pptx.titleColorPrimary || styleVar.pptx.titleColorPrimary) ? (theme.primary?.replace('#','') || titleColor) : titleColor), align,
             fontFace: fontVar.pptx.titleFont || styleVar.pptx.titleFont,
             shadow: { type: 'outer', color: '000000', blur: 3, offset: 2, angle: 45, opacity: 0.6 } as any,
-            animation: { type: 'fadeIn', duration: 1.0, delay: 0.2 } as any
+            animation: {
+              entrance: {
+                type: 'flyIn',
+                direction: 'fromTop',
+                duration: 1500
+              }
+            } as any
           } as any);
       if (courseVal) {
             slide0.addText(courseText, {
@@ -1398,7 +1416,14 @@ export default function SlidesPage() {
               fontSize: 28, bold: true, color: ((fontVar.pptx.titleColorPrimary || styleVar.pptx.titleColorPrimary) ? (theme.primary?.replace('#','') || titleColor) : titleColor), align,
               fontFace: fontVar.pptx.titleFont || styleVar.pptx.titleFont,
               shadow: { type: 'outer', color: '000000', blur: 3, offset: 2, angle: 45, opacity: 0.6 } as any,
-              animation: { type: 'fadeIn', duration: 1.0, delay: 0.4 } as any
+              animation: {
+                entrance: {
+                  type: 'flyIn',
+                  direction: 'fromLeft',
+                  duration: 1000,
+                  delay: 1000
+                }
+              } as any
             } as any);
           }
           if (subjectVal) {
@@ -1407,14 +1432,27 @@ export default function SlidesPage() {
     fontSize: 28, bold: true, color: ((fontVar.pptx.titleColorPrimary || styleVar.pptx.titleColorPrimary) ? (theme.primary?.replace('#','') || titleColor) : titleColor), align,
       fontFace: fontVar.pptx.titleFont || styleVar.pptx.titleFont,
               shadow: { type: 'outer', color: '000000', blur: 3, offset: 2, angle: 45, opacity: 0.6 } as any,
-              animation: { type: 'fadeIn', duration: 1.0, delay: 0.6 } as any
+              animation: {
+                entrance: {
+                  type: 'flyIn',
+                  direction: 'fromRight',
+                  duration: 1000,
+                  delay: 1500
+                }
+              } as any
             } as any);
           }
           slide0.addText(`${teacherPrefix}: ${teacherName}`, {
             x, y: 4.8, w, h: 0.6,
             fontSize: 22, color: contentColor, align,
             fontFace: fontVar.pptx.contentFont || styleVar.pptx.contentFont,
-            animation: { type: 'fadeIn', duration: 1.0, delay: 0.8 } as any
+            animation: {
+              entrance: {
+                type: 'fadeIn',
+                duration: 1200,
+                delay: 2000
+              }
+            } as any
           } as any);
         }
 
@@ -1426,8 +1464,13 @@ export default function SlidesPage() {
         if (it.slides && it.slides.length > 0) {
           for (let idx = 0; idx < it.slides.length; idx++) {
             const slide = it.slides[idx];
+            // Modo "build" para simular animaciones en PowerPoint (revelado progresivo)
+            const simulateBuild = false;
+            // Mantener el mismo fondo para todas las sub-diapos de este índice
+            let contentBgDataUrl: string | null = null;
+
             const s = pptx.addSlide();
-            
+
             // Fondo por diseño o con imagen si no es designOnly
             if (useDesign) {
               s.background = { fill: bgColor } as any;
@@ -1464,6 +1507,7 @@ export default function SlidesPage() {
                   const asData = toPptxData(bgDataUrl);
                   console.log('[DEBUG] Slide', idx + 1, 'background loaded:', !!asData);
                   s.background = asData ? ({ data: asData } as any) : ({ fill: bgColor } as any);
+                  contentBgDataUrl = bgDataUrl; // guardar para sub-diapos
                 } else {
                   console.log('[DEBUG] No background found for slide', idx + 1, 'using color fill');
                   s.background = { fill: bgColor } as any;
@@ -1485,23 +1529,76 @@ export default function SlidesPage() {
               fontSize: 32, bold: (styleKind === 'bold') ? true : true, italic: (styleKind === 'italic') ? true : false, color: ((fontVar.pptx.titleColorPrimary || styleVar.pptx.titleColorPrimary) ? (theme.primary?.replace('#','') || titleColor) : titleColor),
               fontFace: fontVar.pptx.titleFont || styleVar.pptx.titleFont,
               shadow: { type: 'outer', color: '000000', blur: 3, offset: 2, angle: 45, opacity: 0.6 } as any,
-              animation: { type: 'fadeIn', duration: 1, delay: 0.2 } as any
+              animation: {
+                entrance: {
+                  type: 'flyIn',
+                  direction: 'fromLeft',
+                  duration: 1200,
+                  delay: 300
+                }
+              } as any
             } as any);
 
-            // Viñetas reales con indentación y sombra, animadas de forma escalonada
-            slide.content.forEach((point, pointIdx) => {
-              s.addText(point, {
-                x: 0.6, y: 1.9 + (pointIdx * 0.7), w: 8.0, h: 0.6,
-                fontSize: 18, bold: (styleKind === 'bold') ? true : false, italic: (styleKind === 'italic') ? true : false,
-                color: contentColor,
-                bullet: true as any,
-                indentLevel: 1 as any,
-                paraSpaceBefore: 6 as any,
-                fontFace: fontVar.pptx.contentFont || styleVar.pptx.contentFont,
-                shadow: { type: 'outer', color: '000000', blur: 2, offset: 1, angle: 45, opacity: 0.45 } as any,
-                animation: { type: 'slideUp', duration: 0.5, delay: 0.5 + (pointIdx * 0.25) } as any
-              } as any);
-            });
+            // Viñetas reales con indentación y sombra
+            if (!simulateBuild) {
+              slide.content.forEach((point, pointIdx) => {
+                s.addText(point, {
+                  x: 0.6, y: 1.9 + (pointIdx * 0.7), w: 8.0, h: 0.6,
+                  fontSize: 18, bold: (styleKind === 'bold') ? true : false, italic: (styleKind === 'italic') ? true : false,
+                  color: contentColor,
+                  bullet: true as any,
+                  indentLevel: 1 as any,
+                  paraSpaceBefore: 6 as any,
+                  fontFace: fontVar.pptx.contentFont || styleVar.pptx.contentFont,
+                  shadow: { type: 'outer', color: '000000', blur: 2, offset: 1, angle: 45, opacity: 0.45 } as any
+                } as any);
+              });
+            }
+
+            // Si está activo el modo build, crear sub-diapos que van revelando los puntos
+            if (simulateBuild) {
+              for (let step = 1; step <= slide.content.length; step++) {
+                const s2 = pptx.addSlide();
+                // Fondo igual que la primera
+                if (useDesign) {
+                  s2.background = { fill: bgColor } as any;
+                } else {
+                  if (contentBgDataUrl) {
+                    const asData2 = toPptxData(contentBgDataUrl);
+                    s2.background = asData2 ? ({ data: asData2 } as any) : ({ fill: bgColor } as any);
+                  } else {
+                    s2.background = { fill: bgColor } as any;
+                  }
+                }
+                // Overlay para legibilidad
+                s2.addShape(pptx.shapes.RECTANGLE, {
+                  x: 0, y: 0, w: 10, h: 5.625,
+                  fill: { color: 'FFFFFF', transparency: 30 },
+                  line: { color: 'FFFFFF' }
+                } as any);
+                // Título
+                s2.addText(slideTitleStyled, {
+                  x: 0.6, y: 0.6, w: 8.0, h: 1,
+                  fontSize: 32, bold: (styleKind === 'bold') ? true : true, italic: (styleKind === 'italic') ? true : false, color: ((fontVar.pptx.titleColorPrimary || styleVar.pptx.titleColorPrimary) ? (theme.primary?.replace('#','') || titleColor) : titleColor),
+                  fontFace: fontVar.pptx.titleFont || styleVar.pptx.titleFont,
+                  shadow: { type: 'outer', color: '000000', blur: 3, offset: 2, angle: 45, opacity: 0.6 } as any
+                } as any);
+                // Puntos hasta el índice 'step'
+                for (let j = 0; j < step; j++) {
+                  const point = slide.content[j];
+                  s2.addText(point, {
+                    x: 0.6, y: 1.9 + (j * 0.7), w: 8.0, h: 0.6,
+                    fontSize: 18, bold: (styleKind === 'bold') ? true : false, italic: (styleKind === 'italic') ? true : false,
+                    color: contentColor,
+                    bullet: true as any,
+                    indentLevel: 1 as any,
+                    paraSpaceBefore: 6 as any,
+                    fontFace: fontVar.pptx.contentFont || styleVar.pptx.contentFont,
+                    shadow: { type: 'outer', color: '000000', blur: 2, offset: 1, angle: 45, opacity: 0.45 } as any
+                  } as any);
+                }
+              }
+            }
 
             // Mini imagen superpuesta eliminada en contenido (modo profesor)
 
@@ -1552,7 +1649,37 @@ export default function SlidesPage() {
         }
         
   const fileName = `${(title || (language === 'en' ? 'presentation' : 'presentacion')).replace(/[^a-z0-9\-_]+/gi,'_')}.pptx`;
-        await pptx.writeFile({ fileName });
+        // Generar base64 y post-procesar para añadir transiciones genéricas entre diapositivas
+        const base64 = await (pptx as any).write('base64');
+        // Inyectar transiciones <p:transition><p:fade/></p:transition> a cada slide
+        const PizZip = (await import('pizzip')).default as any;
+        const binStr = typeof atob === 'function' ? atob(base64) : Buffer.from(base64, 'base64').toString('binary');
+        const zip = new PizZip(binStr);
+        const files = Object.keys(zip.files || {});
+        const slideXmlPaths = files.filter((p: string) => /^ppt\/slides\/slide\d+\.xml$/.test(p));
+        slideXmlPaths.forEach((path: string) => {
+          try {
+            const xml: string = zip.file(path).asText();
+            if (xml.includes('<p:transition')) return; // ya tiene transición
+            // Insertar transición justo antes de cerrar p:sld
+            const needle = '</p:sld>';
+            const idx = xml.lastIndexOf(needle);
+            if (idx > -1) {
+              const transition = '\n  <p:transition spd="med"><p:fade/></p:transition>\n';
+              const out = xml.slice(0, idx) + transition + xml.slice(idx);
+              zip.file(path, out);
+            }
+          } catch {}
+        });
+        // Generar blob PPTX y descargar
+        const outBlob: Blob = zip.generate({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+        const url = URL.createObjectURL(outBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(url); try { a.remove(); } catch {} }, 0);
         
       } else if (format === 'pdf') {
         // Ruta PDF deshabilitada en UI. Mantener por ahora para futuras necesidades.
@@ -2529,8 +2656,8 @@ export default function SlidesPage() {
                       {/* Capa de degradado por si la imagen falla */}
                       <div className={`absolute inset-0 bg-gradient-to-br ${theme.gradient}`} style={{ opacity: 0.15 }} />
                       {previewImage && (
-                        // Para "Elegante" aumentamos la opacidad de la imagen para que la textura se perciba claramente en el botón
-                        <div className="absolute inset-0" style={{ opacity: key === 'elegant' ? 0.6 : 0.20 }}>
+                        // Unificar opacidad para que todas las opciones (incluida "Elegante") se vean difusas por igual
+                        <div className="absolute inset-0" style={{ opacity: 0.20 }}>
                           <img
                             src={previewImage}
                             alt={theme.name}
@@ -2755,20 +2882,6 @@ export default function SlidesPage() {
                       <FileText className="size-4" />
                     </Button>
                   )}
-                  
-                  
-                  {/* Download PPTX button */}
-                  <div className="flex">
-                    <Button 
-                      variant="outline" 
-                      className="p-2 text-lime-600 focus-visible:ring-2 focus-visible:ring-lime-500 border-lime-300 hover:bg-transparent hover:text-lime-600 hover:border-lime-300" 
-                      onClick={() => handleDownload(it, 'pptx')} 
-                      title="Descargar PPTX" 
-                      aria-label="Descargar PPTX"
-                    >
-                      <Download className="size-4" />
-                    </Button>
-                  </div>
                   
                   <Button variant="outline" className="p-2 text-lime-600 focus-visible:ring-2 focus-visible:ring-lime-500 border-lime-300 hover:bg-transparent hover:text-lime-600 hover:border-lime-300" onClick={() => handleShare(it)} title={translate('slidesBtnShare') || 'Compartir'} aria-label={translate('slidesBtnShare') || 'Compartir'}><Share2 className="size-4" /></Button>
                   <Button variant="outline" className="p-2 text-red-600 focus-visible:ring-2 focus-visible:ring-red-500 border-red-300 hover:bg-transparent hover:text-red-600 hover:border-red-300" onClick={() => setConfirmDeleteId(it.id)} title={translate('slidesBtnDelete') || 'Eliminar'} aria-label={translate('slidesBtnDelete') || 'Eliminar'}><Trash2 className="size-4" /></Button>
@@ -3078,6 +3191,48 @@ export default function SlidesPage() {
           </div>
         </div>
       )}
+
+      {/* Modal de confirmación de compartir */}
+      {confirmShareId && (() => {
+        const it = items.find(i => i.id === confirmShareId);
+        if (!it) return null;
+        // Usar la misma lógica del toast para no duplicar "Curso - Sección"
+        const targetLabel = it.sectionId ? (resolveSectionLabel(it.sectionId) || resolveCourseLabel(it.courseId) || '') : (resolveCourseLabel(it.courseId) || '');
+        const titleMsg = tr('slidesConfirmShareTitle', 'Compartir presentación', 'Share presentation');
+        const msg = tr(
+          'slidesConfirmShareMessage',
+          `¿Desea compartir esta presentación con todos los estudiantes de ${targetLabel}?`,
+          `Do you want to share this presentation with all students of ${targetLabel}?`
+        );
+        return (
+          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
+            <div role="dialog" aria-modal="true" className="bg-background rounded-md p-5 w-full max-w-md shadow-xl border border-gray-200 dark:border-zinc-800">
+              <div className="flex items-start justify-between mb-3">
+                <div>
+                  <div className="text-lg font-semibold">{titleMsg}</div>
+                  <div className="text-sm text-muted-foreground mt-1">{msg}</div>
+                </div>
+                <button onClick={() => setConfirmShareId(null)} className="text-gray-500 hover:text-gray-700" aria-label={tr('close', 'Cerrar', 'Close')}>✖</button>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="outline"
+                  className="p-2 bg-transparent hover:bg-transparent dark:hover:bg-transparent text-gray-700 hover:text-gray-800 focus-visible:ring-2 focus-visible:ring-gray-400 border-gray-300 hover:border-gray-400 dark:text-zinc-200 dark:hover:text-zinc-100 dark:border-zinc-700 dark:hover:border-zinc-500 dark:focus-visible:ring-zinc-600"
+                  onClick={() => setConfirmShareId(null)}
+                >
+                  {tr('cancelButton', 'Cancelar', 'Cancel')}
+                </Button>
+                <Button
+                  className="p-2 bg-lime-600 text-white hover:bg-lime-700 focus-visible:ring-2 focus-visible:ring-lime-500"
+                  onClick={() => { if (it) { doShare(it); setConfirmShareId(null); } }}
+                >
+                  {tr('shareButton', 'Compartir', 'Share')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Preview Modal */}
       {showPreview && previewSlides.length > 0 && (
@@ -3611,6 +3766,7 @@ export default function SlidesPage() {
                   <div className="absolute inset-0 bg-white opacity-20 transform -skew-x-12 -translate-x-full group-hover:translate-x-full transition-transform duration-700"></div>
                   <FileText className="w-4 h-4 relative z-10" />
                 </Button>
+                {/* Subida de plantilla animada: eliminada para modo profesor */}
               </div>
             </div>
           </div>
