@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useLanguage } from '@/contexts/language-context';
 import { useAuth } from '@/contexts/auth-context';
 import { 
@@ -219,6 +219,18 @@ export default function AttendancePage() {
   const [selectedSectionId, setSelectedSectionId] = useState<string>('');
   const [dailyAttendance, setDailyAttendance] = useState<Record<string, 'present' | 'absent' | 'late' | 'excused'>>({});
   const [nonWorkingReason, setNonWorkingReason] = useState<null | 'holiday' | 'summer' | 'winter' | 'weekend'>(null);
+  // Flag de estudiantes cargados para la sección seleccionada (para cerrar overlay en profesor)
+  const [studentsReady, setStudentsReady] = useState<boolean>(false);
+
+  // Overlay inicial: espera primera carga SQL + catálogos por rol
+  const [showInitialOverlay, setShowInitialOverlay] = useState<boolean>(true);
+  const [overlayProgress, setOverlayProgress] = useState<number>(0);
+  const [sqlFetchDone, setSqlFetchDone] = useState<boolean>(false);
+  const [teacherDataReady, setTeacherDataReady] = useState<boolean>(false);
+  const [adminDataReady, setAdminDataReady] = useState<boolean>(false);
+  const overlayStartedAtRef = useRef<number | null>(null);
+  const [dayAttendanceReady, setDayAttendanceReady] = useState<boolean>(false);
+  const [postReadyPainted, setPostReadyPainted] = useState<boolean>(false);
 
   // Derivados del selectedCourse: priorizar combos ya calculados
   const selectedCourseIds = useMemo(() => {
@@ -265,6 +277,7 @@ export default function AttendancePage() {
 
   const loadAdminData = () => {
     try {
+      setAdminDataReady(false);
       // Años disponibles
       const years = LocalStorageManager.listYears();
       setAvailableYears(years);
@@ -319,13 +332,16 @@ export default function AttendancePage() {
         setSelectedSectionId('');
         setStudents([]);
       }
+      setAdminDataReady(true);
     } catch (e) {
       console.error('Error loading admin data:', e);
+      setAdminDataReady(true);
     }
   };
 
   const loadTeacherData = () => {
     try {
+      setTeacherDataReady(false);
       const users = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
   // Datos bases
   const courses = JSON.parse(localStorage.getItem('smart-student-courses') || '[]');
@@ -441,14 +457,17 @@ export default function AttendancePage() {
         const initial: { id: string; courseId: string; sectionId: string; label: string } = unique[0];
         loadStudentsForSection(initial.sectionId, users);
       }
+      setTeacherDataReady(true);
     } catch (error) {
       console.error('Error loading teacher data:', error);
+      setTeacherDataReady(true);
     }
   };
 
   // Cargar estudiantes de una sección específica usando smart-student-student-assignments
   const loadStudentsForSection = (sectionId: string, usersCache?: any[]) => {
     try {
+      setStudentsReady(false);
       // Preferir colecciones por año
       const studentsYear = LocalStorageManager.getStudentsForYear(selectedYear) || [];
       const users = usersCache || studentsYear;
@@ -492,13 +511,29 @@ export default function AttendancePage() {
         activeCourses: Array.isArray(s.activeCourses) ? s.activeCourses : [],
         id: s.id
       })));
+      // Calcular marcas del día al tener estudiantes y sección lista
+      try {
+        const day = selectedDate;
+        const dayAttendance: Record<string, 'present' | 'absent' | 'late' | 'excused'> = {};
+        attendanceRecords.forEach((r) => {
+          if (r.date !== day) return;
+          if (isRecordInSelectedCourse(r)) {
+            dayAttendance[r.studentUsername] = r.status as any;
+          }
+        });
+        setDailyAttendance(dayAttendance);
+        setDayAttendanceReady(true);
+      } catch {}
+      setStudentsReady(true);
     } catch (e) {
       console.error('Error loading students for section:', e);
+      setStudentsReady(true);
     }
   };
 
   const loadAttendanceRecords = async () => {
     try {
+      setSqlFetchDone(false);
       const yearRows = await getAttendanceByYearSQL(selectedYear);
       const studentsYear: any[] = LocalStorageManager.getStudentsForYear(selectedYear) || [];
       const byId = new Map<string, any>();
@@ -523,9 +558,40 @@ export default function AttendancePage() {
         };
       });
       setAttendanceRecords(mapped);
+      // Sincronizar marcas del día inmediatamente si ya hay selección lista
+      try {
+        if (selectedCourse) {
+          const dayAttendance: Record<string, 'present' | 'absent' | 'late' | 'excused'> = {};
+          mapped.forEach((r) => {
+            if (r.date === selectedDate) {
+              // Usar el mismo criterio de emparejamiento por curso/sección
+              const match = (() => {
+                const { courseId, sectionId } = selectedCourseIds;
+                if (r.course === selectedCourse) return true;
+                if (sectionId) {
+                  if (r.course && r.course.endsWith(`-${sectionId}`)) return true;
+                  if (r.rawSectionId && String(r.rawSectionId) === String(sectionId)) return true;
+                }
+                if (courseId && sectionId) {
+                  const expected = `${courseId}-${sectionId}`;
+                  if (r.course === expected) return true;
+                }
+                return false;
+              })();
+              if (match) {
+                dayAttendance[r.studentUsername] = r.status as any;
+              }
+            }
+          });
+          setDailyAttendance(dayAttendance);
+          setDayAttendanceReady(true);
+        }
+      } catch {}
+      setSqlFetchDone(true);
     } catch (error) {
       console.error('Error loading attendance records (SQL):', error);
       setAttendanceRecords([]);
+      setSqlFetchDone(true);
     }
   };
 
@@ -709,18 +775,36 @@ export default function AttendancePage() {
     }
   }, [deleteDaySQL, selectedYear, selectedDate, selectedCourseIds.courseId, selectedCourseIds.sectionId]);
 
+  const isRecordInSelectedCourse = (record: AttendanceRecord) => {
+    if (!selectedCourse) return false;
+    const { courseId, sectionId } = selectedCourseIds;
+    // Coincidencia exacta por composite actual
+    if (record.course === selectedCourse) return true;
+    // Fallback: si el courseId es desconocido/varía, empatar por sección
+    if (sectionId) {
+      if (record.course && record.course.endsWith(`-${sectionId}`)) return true;
+      if (record.rawSectionId && String(record.rawSectionId) === String(sectionId)) return true;
+    }
+    // Fallback adicional: si tenemos courseId válido, probar composite estándar
+    if (courseId && sectionId) {
+      const expected = `${courseId}-${sectionId}`;
+      if (record.course === expected) return true;
+    }
+    return false;
+  };
+
   const getAttendanceForDate = (date: string) => {
-    // ✅ Asistencia compartida: considerar solo fecha y curso (ignorar asignatura y profesor)
+    // ✅ Asistencia compartida: considerar solo fecha y sección/curso seleccionado (ignoramos asignatura)
     return attendanceRecords.filter(record => 
       record.date === date &&
-      record.course === selectedCourse
+      isRecordInSelectedCourse(record)
     );
   };
 
   const getStudentAttendanceStats = (studentUsername: string): AttendanceStats => {
     const studentRecords = attendanceRecords.filter(record => 
       record.studentUsername === studentUsername &&
-      record.course === selectedCourse
+      isRecordInSelectedCourse(record)
     );
 
     const stats = {
@@ -738,7 +822,7 @@ export default function AttendancePage() {
   const getWorkingAttendanceRate = (studentUsername: string): number => {
     const studentRecords = attendanceRecords.filter(record => 
       record.studentUsername === studentUsername &&
-      record.course === selectedCourse
+      isRecordInSelectedCourse(record)
     );
     let present = 0;
     let absent = 0;
@@ -893,7 +977,7 @@ export default function AttendancePage() {
     }
   }, [isAdmin, adminScope, selectedYear, selectedDate, attendanceRecords]);
 
-  // Cargar asistencia del día seleccionado
+  // Cargar asistencia del día seleccionado y marcar listo
   useEffect(() => {
   const dayRecords = getAttendanceForDate(selectedDate);
     const dayAttendance: Record<string, 'present' | 'absent' | 'late' | 'excused'> = {};
@@ -903,7 +987,22 @@ export default function AttendancePage() {
     });
     
     setDailyAttendance(dayAttendance);
+    setDayAttendanceReady(true);
   }, [selectedDate, selectedCourse, selectedSubject, attendanceRecords]);
+
+  // Reiniciar ready de asistencia del día al cambiar fecha o curso
+  useEffect(() => {
+    setDayAttendanceReady(false);
+  }, [selectedDate, selectedCourse]);
+
+  // Asegurar un frame de pintura tras ready antes de cerrar overlay
+  useEffect(() => {
+    if (studentsReady && dayAttendanceReady) {
+      const id = requestAnimationFrame(() => setPostReadyPainted(true));
+      return () => cancelAnimationFrame(id);
+    }
+    setPostReadyPainted(false);
+  }, [studentsReady, dayAttendanceReady]);
 
   // Detectar día no laborable según Calendario Admin
   useEffect(() => {
@@ -966,7 +1065,10 @@ export default function AttendancePage() {
   useEffect(() => {
     if (!selectedCourse) return;
     const { sectionId } = selectedCourseIds;
-    if (sectionId) loadStudentsForSection(sectionId);
+    if (sectionId) {
+      setStudentsReady(false);
+      loadStudentsForSection(sectionId);
+    }
   }, [selectedCourse]);
 
   // Listeners según rol para refrescar catálogos
@@ -1007,8 +1109,58 @@ export default function AttendancePage() {
     );
   }
 
+  // Animación del overlay inicial y condiciones de cierre
+  useEffect(() => {
+    if (!showInitialOverlay) return;
+    if (overlayStartedAtRef.current == null) overlayStartedAtRef.current = Date.now();
+    const tickMs = 120;
+    let pct = 0;
+    setOverlayProgress(10);
+    const timer = setInterval(() => {
+      // Avance lento hasta ~90% si aún no está listo
+      pct = Math.min(90, pct + Math.random() * 4 + 1);
+      setOverlayProgress(prev => (prev < pct ? pct : prev));
+      const teacherReady = user?.role === 'teacher'
+        ? (
+            teacherDataReady &&
+            sqlFetchDone &&
+            // Si hay combos disponibles, requerir selección y estudiantes cargados; si no hay combos, permitir pasar
+            (
+              teacherCourseSections.length === 0 ||
+              (!!selectedCourse && studentsReady && dayAttendanceReady && postReadyPainted)
+            )
+          )
+        : false;
+      const adminReady = user?.role === 'admin' ? (adminDataReady && sqlFetchDone) : false;
+      const ready = teacherReady || adminReady;
+      if (ready) {
+        setOverlayProgress(100);
+        clearInterval(timer);
+        setTimeout(() => setShowInitialOverlay(false), 300);
+      }
+    }, tickMs);
+    return () => clearInterval(timer);
+  }, [showInitialOverlay, user?.role, teacherDataReady, adminDataReady, sqlFetchDone, selectedCourse, teacherCourseSections.length, studentsReady, dayAttendanceReady, postReadyPainted]);
+
   return (
     <div className="container mx-auto p-6 space-y-6">
+      {showInitialOverlay && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-white/80 dark:bg-black/70 backdrop-blur-sm">
+          <div className="w-11/12 max-w-md rounded-xl border bg-white/95 dark:bg-gray-900/95 p-6 shadow-lg">
+            <div className="flex items-center gap-3 mb-3">
+              <UserCheck className="h-6 w-6 text-indigo-600" />
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{t('preparingAttendance', language === 'es' ? 'Preparando Asistencia' : 'Preparing Attendance')}</h2>
+            </div>
+            <p className="text-sm text-gray-600 dark:text-gray-300 mb-4">
+              {t('loadingInitialData', language === 'es' ? 'Cargando datos iniciales y sincronizando registros...' : 'Loading initial data and syncing records...')}
+            </p>
+            <div className="w-full h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+              <div className="h-full bg-indigo-600 transition-all duration-150" style={{ width: `${overlayProgress}%` }} />
+            </div>
+            <div className="mt-2 text-xs text-gray-500 dark:text-gray-400 text-right">{Math.round(overlayProgress)}%</div>
+          </div>
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div className="p-4 rounded-xl bg-gradient-to-r from-indigo-50 via-indigo-100 to-blue-50 dark:from-indigo-900/20 dark:via-indigo-800/20 dark:to-blue-900/20 border border-indigo-200 dark:border-indigo-800 w-full">
@@ -1582,6 +1734,7 @@ export default function AttendancePage() {
     </div>
   );
 }
+
 
 // Selector de fecha con popover y calendario (localizado) que emite YYYY-MM-DD y muestra dd-MM-yyyy
 function DateInput({ value, onChange, locale }: { value: string; onChange: (v: string) => void; locale: Locale }) {

@@ -218,6 +218,8 @@
     "slidesThemeNatureDesc": "Inspired by nature",
     "slidesThemeElegantName": "Elegant",
     "slidesThemeElegantDesc": "Sophisticated and refined",
+    "slidesThemeDefaultName": "Default",
+    "slidesThemeDefaultDesc": "Institutional style",
     "slidesSlidesCountLabel": "Number of slides",
     "slidesGenerateBtn": "Generate",
     "slidesHistoryTitle": "Presentations History",
