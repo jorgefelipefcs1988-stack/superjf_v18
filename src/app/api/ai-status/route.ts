@@ -2,12 +2,14 @@ import { NextResponse } from 'next/server';
 
 export async function GET() {
   try {
-    // Aceptar ambas variables: preferir privada, luego la pública
-    const apiKey = process.env.GOOGLE_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
-    const hasApiKey = !!(apiKey &&
-      apiKey !== 'your_google_api_key_here' &&
-      apiKey.length > 0 &&
-      /^AIza[\w-]{10,}$/.test(apiKey)); // Validación simple formato clave Google
+    // Aceptar varias variables: preferir privadas de servidor
+    const apiKey = process.env.GOOGLE_AI_API_KEY
+      || process.env.GOOGLE_API_KEY
+      || process.env.GEMINI_API_KEY
+      || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+
+    // Validación resiliente: muchas claves de Google comienzan con 'AIza', pero no forzamos esa regla
+    const hasApiKey = !!(apiKey && apiKey !== 'your_google_api_key_here' && apiKey.length >= 30);
 
     console.log('🔍 Checking AI status...');
     console.log('📊 API Key configured:', hasApiKey ? 'Yes' : 'No');
@@ -16,18 +18,18 @@ export async function GET() {
 
     if (!hasApiKey) {
       const reason = !apiKey
-        ? 'Variables GOOGLE_API_KEY / NEXT_PUBLIC_GOOGLE_API_KEY no encontradas'
+        ? 'Variables GOOGLE_AI_API_KEY / GOOGLE_API_KEY / GEMINI_API_KEY (o NEXT_PUBLIC_GOOGLE_API_KEY) no encontradas'
         : apiKey === 'your_google_api_key_here'
           ? 'API key no configurada (valor por defecto)'
-          : !apiKey.startsWith('AIza')
-            ? 'Formato de API key inválido'
+          : apiKey.length < 30
+            ? 'Formato de API key posiblemente inválido'
             : 'API key vacía';
 
       console.log('❌ AI inactive:', reason);
       return NextResponse.json({
         isActive: false,
         reason,
-        instructions: 'Configura GOOGLE_API_KEY (recomendado) o NEXT_PUBLIC_GOOGLE_API_KEY en .env.local y reinicia. Ej: GOOGLE_API_KEY=AIza... ',
+        instructions: 'Configura GOOGLE_AI_API_KEY (recomendado) o GOOGLE_API_KEY/GEMINI_API_KEY en Vercel (Production/Preview) y redeploy. En local usa .env.local. Ej: GOOGLE_API_KEY=AIza... ',
         timestamp: new Date().toISOString()
       });
     }
@@ -51,7 +53,7 @@ export async function GET() {
   } catch (error) {
     console.error('💥 Error checking AI status:', error);
     // Modo resiliente: considerar activo si existe alguna de las dos claves
-    const anyKey = process.env.GOOGLE_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
+  const anyKey = process.env.GOOGLE_AI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || process.env.NEXT_PUBLIC_GOOGLE_API_KEY;
     const hasApiKey = !!(anyKey && anyKey !== 'your_google_api_key_here' && anyKey.length > 0);
     
     return NextResponse.json({

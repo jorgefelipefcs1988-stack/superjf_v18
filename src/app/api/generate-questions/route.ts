@@ -4,7 +4,9 @@ import { NextResponse } from "next/server";
 
 // Inicializa el cliente de Gemini con tu API Key desde las variables de entorno
 // ¡IMPORTANTE! Nunca escribas la API Key directamente en el código.
-const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY || "");
+const genAI = new GoogleGenerativeAI(
+  process.env.GOOGLE_AI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY || ""
+);
 
 // Fallback local cuando no hay API Key o la IA falla
 function buildFallbackQuestions(topic: string, numQuestions: number, language: 'es' | 'en' = 'es') {
@@ -71,8 +73,8 @@ export async function POST(request: Request) {
     const { topic, numQuestions, language = 'es' } = await request.json();
 
     // Verificar que la API Key esté configurada; si no, usar fallback local con 200 OK
-    if (!process.env.GOOGLE_API_KEY) {
-      console.warn("[API Route] ⚠️ GOOGLE_API_KEY no configurada, usando fallback local");
+    if (!process.env.GOOGLE_AI_API_KEY && !process.env.GOOGLE_API_KEY && !process.env.GEMINI_API_KEY) {
+      console.warn("[API Route] ⚠️ GOOGLE_AI_API_KEY/GOOGLE_API_KEY/GEMINI_API_KEY no configuradas, usando fallback local");
       const questions = buildFallbackQuestions(topic, Number(numQuestions) || 5, language);
       return NextResponse.json(questions);
     }
