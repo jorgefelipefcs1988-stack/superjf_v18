@@ -485,6 +485,26 @@ const themeDefaultImages: Record<string, { cover: string; slide: string }> = {
   },
 };
 
+// Helpers: overrides de imágenes por tema guardados en localStorage
+const CUSTOM_THEME_IMG_KEY = 'custom-theme-images-v1';
+const loadCustomThemeImages = (): Record<string, { cover?: string; slide?: string }> => {
+  try {
+    if (typeof window === 'undefined') return {};
+    const raw = localStorage.getItem(CUSTOM_THEME_IMG_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+};
+const saveCustomThemeImages = (data: Record<string, { cover?: string; slide?: string }>) => {
+  try { if (typeof window !== 'undefined') localStorage.setItem(CUSTOM_THEME_IMG_KEY, JSON.stringify(data)); } catch {}
+};
+const getCustomThemeImage = (themeKey?: string, kind: 'cover'|'slide' = 'cover'): string | undefined => {
+  try {
+    const key = String(themeKey||'').toLowerCase();
+    const map = loadCustomThemeImages();
+    return map[key]?.[kind];
+  } catch { return undefined; }
+};
+
 // Fallbacks inline específicos para el tema "Elegante" cuando las imágenes remotas fallan.
 // Mantienen la identidad visual (negro + dorado) y aseguran que portada y contenido sean distintos.
 const elegantInlineFallback = {
@@ -497,6 +517,10 @@ const elegantInlineFallback = {
 const resolveThemeDefaultUrl = (themeKey?: string, kind: 'cover' | 'slide' = 'slide'): string | '' => {
   if (!themeKey) return '';
   const key = String(themeKey).toLowerCase();
+  // 1) Intentar override personalizado desde localStorage
+  const custom = getCustomThemeImage(key, kind as any);
+  if (custom) return custom;
+  // 2) Usar catálogo por defecto
   const found = (themeDefaultImages as any)[key];
   if (found) return found[kind] || '';
   return '';
@@ -634,6 +658,10 @@ export default function SlidesPage() {
   const [showDetailedReport, setShowDetailedReport] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmShareId, setConfirmShareId] = useState<string | null>(null);
+  // Personalización de imágenes del tema por defecto
+  const [showThemeCustomize, setShowThemeCustomize] = useState<null | { themeKey: string }>(null);
+  const [themeCoverFile, setThemeCoverFile] = useState<File | null>(null);
+  const [themeSlideFile, setThemeSlideFile] = useState<File | null>(null);
 
   useEffect(() => {
     try {
@@ -1146,6 +1174,9 @@ export default function SlidesPage() {
         const cache = new Map<string, string>();
     const toDataUrl = async (url: string): Promise<string | null> => {
           try {
+            if (!url) return null;
+            // Aceptar data URLs directamente
+            if (/^data:image\//i.test(url)) return url;
             if (cache.has(url)) return cache.get(url)!;
       // 1) Intentar URL directa primero (evita bloqueos del proxy y preserva calidad)
       const direct = toDirectUrl(url) || url;
@@ -2638,12 +2669,14 @@ export default function SlidesPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
               {Object.entries(designThemes).map(([key, theme]) => {
                 const isSelected = draft.designTheme === key;
-                const previewImage = themeDefaultImages[key]?.cover || '';
+                // Priorizar imagen personalizada guardada
+                const previewImage = resolveThemeDefaultUrl(key, 'cover') || '';
                 return (
                   <button
                     key={key}
                     type="button"
                     onClick={() => setDraft((d:any) => ({ ...d, designTheme: key }))}
+                    onDoubleClick={() => { if (key === 'default') setShowThemeCustomize({ themeKey: key }); }}
                     className={`relative p-3 rounded-xl border-2 text-left transition-all transform hover:scale-105 overflow-hidden ${
                       isSelected 
                         ? 'border-blue-500 bg-gradient-to-r from-blue-50 to-indigo-50 shadow-lg dark:from-zinc-800 dark:to-zinc-800 dark:text-zinc-100' 
@@ -3191,6 +3224,112 @@ export default function SlidesPage() {
           </div>
         </div>
       )}
+
+      {/* Modal: Personalizar imágenes del tema Predeterminada */}
+      {showThemeCustomize && (() => {
+        const key = showThemeCustomize.themeKey;
+        const titleMsg = tr('slidesCustomizeDefaultTitle', 'Personalizar tema Predeterminada', 'Customize Default theme');
+        const currentCover = getCustomThemeImage(key, 'cover') || themeDefaultImages[key]?.cover;
+        const currentSlide = getCustomThemeImage(key, 'slide') || themeDefaultImages[key]?.slide;
+        // Convertir a DataURL forzando 16:9 (1600x900) con recorte tipo cover centrado
+        const toDataUrlLocal = (file?: File|null) => new Promise<string|null>((resolve) => {
+          if (!file) return resolve(null);
+          if (!file.type.startsWith('image/')) return resolve(null);
+          const img = new Image();
+          const url = URL.createObjectURL(file);
+          img.onload = () => {
+            try {
+              const CANVAS_W = 1600;
+              const CANVAS_H = 900;
+              const srcW = (img as HTMLImageElement).naturalWidth || (img as any).width || 0;
+              const srcH = (img as HTMLImageElement).naturalHeight || (img as any).height || 0;
+              if (!srcW || !srcH) { URL.revokeObjectURL(url); return resolve(null); }
+              const scale = Math.max(CANVAS_W / srcW, CANVAS_H / srcH);
+              const drawW = Math.max(1, Math.round(srcW * scale));
+              const drawH = Math.max(1, Math.round(srcH * scale));
+              const dx = Math.round((CANVAS_W - drawW) / 2);
+              const dy = Math.round((CANVAS_H - drawH) / 2);
+              const canvas = document.createElement('canvas');
+              canvas.width = CANVAS_W; canvas.height = CANVAS_H;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) { URL.revokeObjectURL(url); return resolve(null); }
+              ctx.fillStyle = '#000';
+              ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+              ctx.drawImage(img, dx, dy, drawW, drawH);
+              const data = canvas.toDataURL('image/jpeg', 0.85);
+              URL.revokeObjectURL(url);
+              resolve(data);
+            } catch {
+              URL.revokeObjectURL(url);
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result || ''));
+              reader.onerror = () => resolve(null);
+              reader.readAsDataURL(file);
+            }
+          };
+          img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+          img.src = url;
+        });
+        const doSave = async () => {
+          const map = loadCustomThemeImages();
+          const next = { ...(map[key]||{}) } as any;
+          const coverData = await toDataUrlLocal(themeCoverFile);
+          const slideData = await toDataUrlLocal(themeSlideFile);
+          if (coverData) next.cover = coverData;
+          if (slideData) next.slide = slideData;
+          const out = { ...map, [key]: next };
+          saveCustomThemeImages(out);
+          setShowThemeCustomize(null);
+        };
+        const doReset = () => {
+          const map = loadCustomThemeImages();
+          if (map[key]) { delete map[key]; saveCustomThemeImages(map); }
+          setThemeCoverFile(null); setThemeSlideFile(null);
+          setShowThemeCustomize(null);
+        };
+        return (
+          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
+            <div role="dialog" aria-modal="true" className="bg-background rounded-md p-6 w-full max-w-3xl max-h-[85vh] mx-4 shadow-xl border border-gray-200 dark:border-zinc-800 flex flex-col">
+              <div className="flex items-start justify-between mb-4">
+                <div>
+                  <div className="text-lg font-semibold">{titleMsg}</div>
+                  <div className="text-xs text-muted-foreground mt-1">{tr('slidesCustomizeDefaultHint', 'Suba una imagen para la portada (cover) y otra para las diapositivas (slide).', 'Upload cover and slide images.')}</div>
+                </div>
+                <button onClick={() => setShowThemeCustomize(null)} className="text-gray-500 hover:text-gray-700" aria-label={tr('close','Cerrar','Close')}>✖</button>
+              </div>
+
+              {/* Contenido desplazable */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4 flex-1 overflow-y-auto pr-1">
+                <div>
+                  <div className="text-sm font-medium mb-1">Cover</div>
+                  <div className="border rounded-md p-2">
+                    <img src={themeCoverFile ? URL.createObjectURL(themeCoverFile) : currentCover} alt="cover" className="w-full h-56 object-cover rounded" />
+                    <input type="file" accept="image/*" className="mt-2 text-xs" onChange={e=> setThemeCoverFile(e.target.files?.[0]||null)} />
+                  </div>
+                </div>
+                <div>
+                  <div className="text-sm font-medium mb-1">Slide</div>
+                  <div className="border rounded-md p-2">
+                    <img src={themeSlideFile ? URL.createObjectURL(themeSlideFile) : currentSlide} alt="slide" className="w-full h-56 object-cover rounded" />
+                    <input type="file" accept="image/*" className="mt-2 text-xs" onChange={e=> setThemeSlideFile(e.target.files?.[0]||null)} />
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-between gap-2 pt-2 border-t dark:border-zinc-800">
+                <Button
+                  variant="outline"
+                  className="p-2 text-gray-700 hover:text-gray-800 focus-visible:ring-2 focus-visible:ring-gray-400 border-gray-300 hover:border-gray-400 dark:text-zinc-200 dark:hover:text-zinc-100 dark:border-zinc-700 dark:hover:border-zinc-500"
+                  onClick={doReset}
+                >{tr('resetButton','Restablecer','Reset')}</Button>
+                <div className="flex gap-2">
+                  <Button variant="outline" className="p-2" onClick={()=> setShowThemeCustomize(null)}>{tr('cancelButton','Cancelar','Cancel')}</Button>
+                  <Button className="p-2 bg-lime-600 text-white hover:bg-lime-700 focus-visible:ring-2 focus-visible:ring-lime-500" onClick={doSave}>{tr('saveButton','Guardar','Save')}</Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Modal de confirmación de compartir */}
       {confirmShareId && (() => {
