@@ -84,6 +84,37 @@ export default function PerfilClient() {
   // 🔄 Estado para forzar actualización cuando cambien los datos de gestión
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
+  // Fallback: si en producción no existen datos de gestión en localStorage, intentar poblar desde la API mock
+  useEffect(() => {
+    if (!user) return;
+    try {
+      const storedUsersRaw = localStorage.getItem('smart-student-users');
+      let users: any[] = [];
+      try { users = storedUsersRaw ? JSON.parse(storedUsersRaw) : []; } catch {}
+      const exists = Array.isArray(users) && users.some(u => u?.username === user.username);
+      const needsSubjects = (() => {
+        if (!exists) return true;
+        const u = users.find(u => u.username === user.username);
+        return !(u?.teachingSubjects?.length || u?.courseSubjectAssignments?.length || u?.teachingAssignments?.length);
+      })();
+      if (!exists || needsSubjects) {
+        // Obtener del backend mock para enriquecer (solo lectura)
+        fetch(`/api/users/${encodeURIComponent(user.username)}/profile`, { cache: 'no-store' })
+          .then(r => r.ok ? r.json() : null)
+          .then((apiUser) => {
+            if (!apiUser) return;
+            const merged = { ...apiUser };
+            const next = exists
+              ? users.map(u => u.username === user.username ? { ...u, ...merged } : u)
+              : [...users, merged];
+            try { localStorage.setItem('smart-student-users', JSON.stringify(next)); } catch {}
+            setRefreshTrigger(t => t + 1);
+          })
+          .catch(() => { /* noop */ });
+      }
+    } catch { /* noop */ }
+  }, [user?.username]);
+
   // Función para renderizar el badge del rol (idéntico al UserRoleBadge)
   const renderRoleBadge = () => {
     if (!user) return null;
@@ -249,7 +280,7 @@ export default function PerfilClient() {
         const subjectsFromAssignments = new Set<string>();
         teacherAssigns.forEach((a: any) => { if (a?.subjectName) subjectsFromAssignments.add(String(a.subjectName)); });
 
-        // 2) Fallback: teachingSubjects o courseSubjectAssignments
+        // 2) Fallback: teachingSubjects, courseSubjectAssignments o teachingAssignments
         if (subjectsFromAssignments.size === 0 && fullUserData) {
           if (Array.isArray(fullUserData.teachingSubjects)) {
             fullUserData.teachingSubjects.forEach((s: string) => subjectsFromAssignments.add(String(s)));
@@ -257,6 +288,11 @@ export default function PerfilClient() {
           if (Array.isArray(fullUserData.courseSubjectAssignments)) {
             fullUserData.courseSubjectAssignments.forEach((csa: any) => {
               (csa?.subjects || []).forEach((s: string) => subjectsFromAssignments.add(String(s)));
+            });
+          }
+          if (Array.isArray(fullUserData.teachingAssignments)) {
+            fullUserData.teachingAssignments.forEach((ta: any) => {
+              if (ta?.subject) subjectsFromAssignments.add(String(ta.subject));
             });
           }
         }
