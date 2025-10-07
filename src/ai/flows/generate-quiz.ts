@@ -19,16 +19,15 @@ import { bookPDFs } from '@/lib/books-data';
 // Using pdfjs-dist in Node/Edge can be tricky; we defensively import and cap sizes.
 async function extractTextFromPdfBuffer(buf: ArrayBuffer): Promise<string[]> {
   try {
-    // Dynamic imports to avoid SSR bundling issues
+    // Dynamic import using eval to avoid static bundling
+    const dynamicImport = new Function('m', 'return import(m)') as (m: string) => Promise<any>;
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore
-    const pdfjsLib = await import('pdfjs-dist/build/pdf.mjs');
+    const pdfjsLib = await dynamicImport('pdfjs-dist/build/pdf.mjs');
+    // Nota: en entorno Node, el worker no es necesario
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore
-    const pdfjsWorker = await import('pdfjs-dist/build/pdf.worker.min.mjs');
-  // Nota: pdfjs-dist en Node puede requerir configuración específica del worker; en Edge Runtime se ignora.
-  // @ts-ignore
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
+    pdfjsLib.GlobalWorkerOptions.workerSrc = undefined;
     const loadingTask = pdfjsLib.getDocument({ data: buf });
     const pdf = await loadingTask.promise;
     const pages: string[] = [];

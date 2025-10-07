@@ -3,10 +3,12 @@ import { sqlDatabase } from '@/lib/sql-database';
 import { isSupabaseEnabled } from '@/lib/sql-config';
 
 export const revalidate = 300; // ISR: 5 min (ajustable)
+export const dynamic = 'force-dynamic'; // Evita prerender estático por uso de request URL
 
 export async function GET(req: NextRequest) {
   try {
-    const { searchParams } = new URL(req.url);
+    // Usar nextUrl para evitar error de Dynamic Server Usage
+    const { searchParams } = req.nextUrl;
     const year = Number(searchParams.get('year') || new Date().getFullYear());
 
     if (!isSupabaseEnabled()) {
@@ -37,7 +39,7 @@ export async function GET(req: NextRequest) {
   } catch (error) {
     console.error('Error in stats summary:', error);
     return NextResponse.json({
-      year: Number(new URL(req.url).searchParams.get('year') || new Date().getFullYear()),
+      year: Number(req.nextUrl.searchParams.get('year') || new Date().getFullYear()),
       error: 'Failed to fetch stats',
       kpis: {},
       attendanceMonthly: [],
@@ -49,20 +51,7 @@ export async function GET(req: NextRequest) {
 // Helper functions para obtener datos precomputados
 async function getKPIsByYear(year: number) {
   try {
-    const { data } = await sqlDatabase.query(`
-      SELECT 
-        year,
-        students_count,
-        approved_count,
-        failed_count,
-        overall_avg_pct,
-        attendance_pct,
-        updated_at
-      FROM stats_kpis_year 
-      WHERE year = $1
-    `, [year]);
-    
-    return data?.[0] || null;
+    return await sqlDatabase.getKPIsByYear(year as any);
   } catch (e) {
     console.warn('KPIs table not found, using fallback calculation');
     return null;
@@ -71,45 +60,18 @@ async function getKPIsByYear(year: number) {
 
 async function getAttendanceMonthly(year: number) {
   try {
-    const { data } = await sqlDatabase.query(`
-      SELECT 
-        year,
-        month,
-        course_id,
-        section_id,
-        present,
-        total,
-        updated_at
-      FROM stats_attendance_monthly 
-      WHERE year = $1
-      ORDER BY month, course_id, section_id
-    `, [year]);
-    
-    return data || [];
+    return await sqlDatabase.getAttendanceMonthly(year as any);
   } catch (e) {
     console.warn('Monthly stats table not found, using fallback calculation');
-    return [];
+    return [] as any;
   }
 }
 
 async function getAttendanceSectionAgg(year: number) {
   try {
-    const { data } = await sqlDatabase.query(`
-      SELECT 
-        year,
-        course_id,
-        section_id,
-        present,
-        total,
-        updated_at
-      FROM stats_attendance_section 
-      WHERE year = $1
-      ORDER BY course_id, section_id
-    `, [year]);
-    
-    return data || [];
+    return await sqlDatabase.getAttendanceSectionAgg(year as any);
   } catch (e) {
     console.warn('Section stats table not found, using fallback calculation');
-    return [];
+    return [] as any;
   }
 }

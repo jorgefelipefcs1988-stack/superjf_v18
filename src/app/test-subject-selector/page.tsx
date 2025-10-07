@@ -1,3 +1,5 @@
+"use client";
+
 import React from 'react';
 import { BookCourseSelector } from '@/components/common/book-course-selector';
 
