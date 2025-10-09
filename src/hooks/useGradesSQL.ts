@@ -5,6 +5,7 @@ import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { getGradingConfig } from '@/lib/grading';
+import { initializeSQL, onSQLStatusChange, isSQLConnected } from '@/lib/sql-init';
 
 export type UploadPhase = 'conectando' | 'procesando' | 'finalizando' | 'completado' | 'error';
 
@@ -74,7 +75,7 @@ const sqlDatabase = {
 
 export function useGradesSQL() {
   const { toast } = useToast();
-  const [isConnected, setIsConnected] = useState(false);
+  const [isConnected, setIsConnected] = useState(() => isSQLConnected());
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [deleteProgress, setDeleteProgress] = useState<UploadProgress | null>(null);
@@ -83,53 +84,38 @@ export function useGradesSQL() {
   const [totalGrades, setTotalGrades] = useState<number>(0);
   const startTimeRef = useRef<number>(0);
 
-  // Inicializar al montar el componente
+  // Suscribirse a cambios de estado SQL global
   useEffect(() => {
-    const initializeSQL = async () => {
-      try {
-        const result = await sqlDatabase.testConnection();
-        if (!result?.success) {
-          // Fallback a IndexedDB si Supabase falla por tablas/RLS
-          setForceIDB(true);
-        }
-        setIsConnected(Boolean(result?.success));
-        if (result?.success) {
-          let { total } = await sqlDatabase.countAllGrades();
-          // Migración automática desde LocalStorage si existía la simulación anterior
+    const unsubscribe = onSQLStatusChange((status) => {
+      const connected = status === 'connected';
+      setIsConnected(connected);
+      
+      if (connected) {
+        // Cargar contadores cuando se conecta
+        const loadCounters = async () => {
           try {
-            if (total === 0) {
-              const raw = localStorage.getItem('smart-student-sql-grades');
-              if (raw) {
-                try {
-                  const arr = JSON.parse(raw);
-                  if (Array.isArray(arr) && arr.length) {
-                    await sqlDatabase.insertGrades(arr);
-                    localStorage.removeItem('smart-student-sql-grades');
-                    const c = await sqlDatabase.countAllGrades();
-                    total = c.total;
-                    console.log(`📦 Migradas ${arr.length} calificaciones desde LocalStorage a IndexedDB`);
-                  }
-                } catch {/* ignore parse */}
-              }
+            const { total } = await sqlDatabase.countAllGrades();
+            setTotalGrades(total);
+            
+            if (total > 0) {
+              const currentYear = new Date().getFullYear();
+              const { count } = await sqlDatabase.countGradesByYear(currentYear);
+              setGradesCount({ year: currentYear, count });
             }
-          } catch {/* ignore migration errors */}
-          setTotalGrades(total);
-          if (total > 0) {
-            const currentYear = new Date().getFullYear();
-            const { count } = await sqlDatabase.countGradesByYear(currentYear);
-            setGradesCount({ year: currentYear, count });
-            console.log(`🔗 SQL disponible. Registros: ${total}, año ${currentYear}: ${count}`);
-          } else {
-            console.log('🔗 SQL disponible. Sin registros aún.');
+          } catch (e) {
+            console.warn('Error loading SQL counters:', e);
           }
-        } else {
-          console.warn('❌ No se pudo establecer conexión SQL; usando IndexedDB como respaldo. Detalle:', (result as any)?.error);
-        }
-      } catch (e) {
-        console.error('Error initializing SQL:', e);
+        };
+        loadCounters();
       }
-    };
+    });
+
+    // Trigger initialization if not already done
     initializeSQL();
+
+    return () => {
+      unsubscribe();
+    };
   }, []);
 
   const checkConnection = useCallback(async () => {
@@ -137,11 +123,15 @@ export function useGradesSQL() {
       const result = await sqlDatabase.testConnection();
       if (!result.success) {
         setForceIDB(true);
+      } else {
+        setForceIDB(false);
       }
       setIsConnected(result.success);
       return result.success;
     } catch (e: any) {
       setIsConnected(false);
+      // Re-trigger global initialization on failure
+      initializeSQL(true);
       throw new Error('No se pudo conectar a la base de datos SQL');
     }
   }, []);
@@ -422,6 +412,8 @@ export function useGradesSQL() {
         logs: [...prev.logs, '🧹 Eliminando calificaciones...']
       }));
       let currentDeleted = 0;
+      
+      console.log(`🗑️ [HOOK] Llamando a sqlDatabase.deleteGradesByYear(${year})...`);
       const res = await (sqlDatabase as any).deleteGradesByYear(year, (d: number) => {
         currentDeleted = d;
         setDeleteProgress(prev => prev && ({
@@ -432,6 +424,8 @@ export function useGradesSQL() {
           logs: prev.logs.length % 20 === 0 ? [...prev.logs, `… ${d} calificaciones eliminadas`] : prev.logs
         }));
       });
+      
+      console.log(`✅ [HOOK] Resultado de deleteGradesByYear:`, res);
 
       setDeleteProgress(prev => prev && ({
         ...prev,
@@ -443,12 +437,16 @@ export function useGradesSQL() {
       }));
 
       // Actualizar contadores
-      await countGradesByYear(year);
-      await countAllGrades();
+      console.log(`🔄 [HOOK] Actualizando contadores después del borrado...`);
+      const countAfterYear = await countGradesByYear(year);
+      console.log(`📊 [HOOK] Conteo por año después del borrado:`, countAfterYear);
+      
+      const countAfterAll = await countAllGrades();
+      console.log(`📊 [HOOK] Conteo total después del borrado:`, countAfterAll);
 
       // Eventos
       window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
-        detail: { year, gradesDeleted: res.deleted, totalGrades: 0 }
+        detail: { year, gradesDeleted: res.deleted, totalGrades: countAfterAll.total || 0 }
       }));
 
       setDeleteProgress(prev => prev && ({

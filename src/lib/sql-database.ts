@@ -42,26 +42,24 @@ export class SQLDatabaseService {
     try {
       const client = this.connect();
       if (!client) return { success: false, error: 'Supabase no configurado' };
-      // Verificar existencia/permiso de las tablas críticas
-      const tables = ['grades', 'attendance', 'activities'];
+      // Verificar existencia/permiso de las tablas críticas (en paralelo)
+      const tables: Array<'grades'|'attendance'|'activities'> = ['grades', 'attendance', 'activities'];
+      const tableChecks = await Promise.all(tables.map(async (t) => {
+        const { error } = await client.from(t).select('id', { head: true, count: 'exact' }).limit(1);
+        return { t, error };
+      }));
       const missing: string[] = [];
       const rlsBlocked: string[] = [];
-
-      for (const t of tables) {
-        const { error } = await client.from(t).select('id', { head: true, count: 'exact' }).limit(1);
-        if (error) {
-          const code = (error as any)?.code || '';
-          const msg = error.message || String(error);
-          // PGRST116 = relation not found (tabla no existe)
-          if (code === 'PGRST116' || /relation .* not found/i.test(msg)) {
-            missing.push(t);
-          // PGRST301/401 = RLS/No autorizado
-          } else if (code === 'PGRST301' || code === '401' || /not authorized|rls/i.test(msg)) {
-            rlsBlocked.push(t);
-          } else {
-            // Otro error: reportarlo directamente y detener
-            return { success: false, error: `${t}: ${code || 'ERR'}: ${msg}` };
-          }
+      for (const { t, error } of tableChecks) {
+        if (!error) continue;
+        const code = (error as any)?.code || '';
+        const msg = (error as any)?.message || String(error);
+        if (code === 'PGRST116' || /relation .* not found/i.test(msg)) {
+          missing.push(t);
+        } else if (code === 'PGRST301' || code === '401' || /not authorized|rls/i.test(msg)) {
+          rlsBlocked.push(t);
+        } else {
+          return { success: false, error: `${t}: ${code || 'ERR'}: ${msg}` };
         }
       }
 
@@ -72,90 +70,42 @@ export class SQLDatabaseService {
         return { success: false, error: `RLS bloquea acceso en: ${rlsBlocked.join(', ')}. Ajusta políticas para SELECT/UPSERT con la clave ANON.` };
       }
 
-  // Verificación adicional: columnas requeridas en 'activities' (snake_case)
-      // Esto evita errores en tiempo de carga como "Could not find the 'assignedById' column..."
+      // Verificación rápida de columnas requeridas: 1 consulta por tabla con todas las columnas
       const requiredActivityCols = [
         'task_type', 'title', 'subject_id', 'subject_name', 'course_id', 'section_id',
         'created_at', 'start_at', 'open_at', 'due_date', 'status', 'assigned_by_id',
         'assigned_by_name', 'year'
       ];
-      const missingCols: string[] = [];
-      for (const col of requiredActivityCols) {
-        const { error } = await client
-          .from('activities')
-          .select(`id, ${col}`, { head: true, count: 'exact' })
-          .limit(1);
-        if (error) {
-          const msg = error.message || '';
-          // PostgREST típicamente devuelve 400 si la columna no existe
-          if (/column .* not found|Could not find the '.*' column|does not exist/i.test(msg)) {
-            missingCols.push(col);
-          } else if (!/(PGRST301|401)/.test((error as any)?.code || '')) {
-            // Si es otro error no relacionado con permisos, devolverlo para visibilidad
-            return { success: false, error: `activities.${col}: ${(error as any)?.code || 'ERR'}: ${msg}` };
-          }
-        }
-      }
-      if (missingCols.length > 0) {
-        return {
-          success: false,
-          error: `La tabla 'activities' no tiene columnas requeridas: ${missingCols.join(', ')}. ` +
-                 `Asegúrate de usar snake_case (p. ej., assigned_by_id) y recarga el caché de esquema.`
-        };
-      }
-
-      // Verificación adicional: columnas requeridas en 'grades' (snake_case)
       const requiredGradesCols = [
         'test_id', 'student_id', 'student_name', 'score', 'course_id', 'section_id',
         'subject_id', 'title', 'graded_at', 'year', 'type', 'created_at', 'updated_at'
       ];
-      const missingGradeCols: string[] = [];
-      for (const col of requiredGradesCols) {
-        const { error } = await client
-          .from('grades')
-          .select(`id, ${col}`, { head: true, count: 'exact' })
-          .limit(1);
-        if (error) {
-          const msg = error.message || '';
-          if (/column .* not found|Could not find the '.*' column|does not exist/i.test(msg)) {
-            missingGradeCols.push(col);
-          } else if (!/(PGRST301|401)/.test((error as any)?.code || '')) {
-            return { success: false, error: `grades.${col}: ${(error as any)?.code || 'ERR'}: ${msg}` };
-          }
-        }
-      }
-      if (missingGradeCols.length > 0) {
-        return {
-          success: false,
-          error: `La tabla 'grades' no tiene columnas requeridas: ${missingGradeCols.join(', ')}. ` +
-                 `Asegúrate de usar snake_case (course_id, section_id, ...) y recarga el caché de esquema.`
-        };
-      }
-
-      // Verificación adicional: columnas requeridas en 'attendance' (snake_case)
       const requiredAttendanceCols = [
         'date','course_id','section_id','student_id','status','present','comment','created_at','updated_at','year'
       ];
-      const missingAttCols: string[] = [];
-      for (const col of requiredAttendanceCols) {
-        const { error } = await client
-          .from('attendance')
-          .select(`id, ${col}`, { head: true, count: 'exact' })
-          .limit(1);
-        if (error) {
-          const msg = error.message || '';
-          if (/column .* not found|Could not find the '.*' column|does not exist/i.test(msg)) {
-            missingAttCols.push(col);
-          } else if (!/(PGRST301|401)/.test((error as any)?.code || '')) {
-            return { success: false, error: `attendance.${col}: ${(error as any)?.code || 'ERR'}: ${msg}` };
-          }
-        }
-      }
-      if (missingAttCols.length > 0) {
+      const colsChecks = await Promise.all([
+        client.from('activities').select(`id, ${requiredActivityCols.join(', ')}`, { head: true, count: 'exact' }).limit(1),
+        client.from('grades').select(`id, ${requiredGradesCols.join(', ')}`, { head: true, count: 'exact' }).limit(1),
+        client.from('attendance').select(`id, ${requiredAttendanceCols.join(', ')}`, { head: true, count: 'exact' }).limit(1)
+      ]);
+      const [actErr, gradesErr, attErr] = colsChecks.map(r => (r as any).error || null);
+      const explainMissing = (tbl: string, err: any) => {
+        if (!err) return null;
+        const code = err?.code || '';
+        const msg = err?.message || String(err);
+        if (/(PGRST301|401)/.test(code)) return `${tbl}: RLS o permisos insuficientes`;
+        if (/column .* not found|Could not find the '.*' column|does not exist/i.test(msg)) return `${tbl}: ${msg}`;
+        return `${tbl}: ${code || 'ERR'}: ${msg}`;
+      };
+      const issues = [
+        explainMissing('activities', actErr),
+        explainMissing('grades', gradesErr),
+        explainMissing('attendance', attErr)
+      ].filter(Boolean) as string[];
+      if (issues.length > 0) {
         return {
           success: false,
-          error: `La tabla 'attendance' no tiene columnas requeridas: ${missingAttCols.join(', ')}. ` +
-                 `Usa snake_case (course_id, section_id, student_id, created_at, updated_at) y recarga el caché.`
+          error: `Esquema SQL incompleto o sin permisos: ${issues.join(' | ')}. Usa snake_case en columnas y verifica RLS.`
         };
       }
 
@@ -172,6 +122,9 @@ export class SQLDatabaseService {
   async insertGrades(grades: GradeRecord[]) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
+    
+    console.log(`📤 [SQL DATABASE] insertGrades iniciado con ${grades.length} registros`);
+    
     // Adaptar a snake_case para el esquema SQL
     const mapGrade = (g: GradeRecord) => ({
       id: g.id,
@@ -196,25 +149,40 @@ export class SQLDatabaseService {
     ]);
     const sanitize = (obj: any) => Object.fromEntries(Object.entries(obj).filter(([k]) => allowedKeys.has(k)));
 
+    let totalInserted = 0;
     // Upsert por lotes de 1000
     const batchSize = 1000;
     for (let i = 0; i < grades.length; i += batchSize) {
       const raw = grades.slice(i, i + batchSize).map(mapGrade);
       const batch = raw.map(sanitize);
+      
+      console.log(`📦 [SQL DATABASE] Procesando lote ${Math.floor(i/batchSize) + 1}: ${batch.length} registros`);
+      
       if (i === 0 && batch.length > 0) {
         try {
           // Log de diagnóstico: confirma claves snake_case que se envían a Supabase
           console.log('[SQL] Upsert grades payload sample keys:', Object.keys(batch[0]));
+          console.log('[SQL] Upsert grades payload sample data:', JSON.stringify(batch[0], null, 2));
           const hasCamel = Object.keys(batch[0]).some(k => /[A-Z]/.test(k));
           if (hasCamel) {
             console.warn('[SQL] Advertencia: payload de grades contenía claves camelCase; se depuraron a snake_case');
           }
         } catch {}
       }
-      const { error } = await client.from('grades').upsert(batch, { onConflict: 'id' });
-      if (error) throw error;
+      
+      const { error, count } = await client.from('grades').upsert(batch, { onConflict: 'id', count: 'exact' });
+      if (error) {
+        console.error(`❌ [SQL DATABASE] Error en lote ${Math.floor(i/batchSize) + 1}:`, error);
+        throw error;
+      }
+      
+      const batchInserted = count || batch.length;
+      totalInserted += batchInserted;
+      console.log(`✅ [SQL DATABASE] Lote ${Math.floor(i/batchSize) + 1} completado: ${batchInserted} registros insertados`);
     }
-    return { success: true, logs: [`📤 Insertados ${grades.length} registros en Supabase`] };
+    
+    console.log(`✅ [SQL DATABASE] insertGrades completado: ${totalInserted} registros insertados total`);
+    return { success: true, logs: [`📤 Insertados ${totalInserted} registros en Supabase`] };
   }
 
   async getGradesByYear(year: number) {
@@ -247,12 +215,75 @@ export class SQLDatabaseService {
   async deleteGradesByYear(year: number) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
-    const { count, error } = await client
+    
+    console.log(`🗑️ [SQL DATABASE] Iniciando deleteGradesByYear(${year})`);
+    console.log(`🗑️ [SQL DATABASE] Cliente Supabase conectado:`, !!client);
+    
+    // Primero contar cuántos registros hay para este año
+    const { count: beforeCount, error: countError } = await client
+      .from('grades')
+      .select('id', { count: 'exact', head: true })
+      .eq('year', year);
+    
+    if (countError) {
+      console.error(`❌ [SQL DATABASE] Error contando registros antes del borrado:`, countError);
+      throw countError;
+    }
+    
+    console.log(`📊 [SQL DATABASE] Registros encontrados para el año ${year}:`, beforeCount || 0);
+    
+    if ((beforeCount || 0) === 0) {
+      console.log(`ℹ️ [SQL DATABASE] No hay registros para borrar en el año ${year}`);
+      return { success: true, deleted: 0 };
+    }
+    
+    // Ejecutar el borrado
+    console.log(`🗑️ [SQL DATABASE] Ejecutando DELETE en Supabase...`);
+    const { count, error, data } = await client
       .from('grades')
       .delete({ count: 'exact' })
       .eq('year', year);
-    if (error) throw error;
-    return { success: true, deleted: count || 0 };
+      
+    if (error) {
+      console.error(`❌ [SQL DATABASE] Error en DELETE:`, error);
+      throw error;
+    }
+    
+    console.log(`✅ [SQL DATABASE] DELETE ejecutado exitosamente`);
+    console.log(`📊 [SQL DATABASE] Registros eliminados:`, count || 0);
+    console.log(`📋 [SQL DATABASE] Data response:`, data);
+    
+    // Verificar que realmente se eliminaron
+    console.log(`🔍 [SQL DATABASE] Verificando borrado...`);
+    const { count: afterCount, error: afterError } = await client
+      .from('grades')
+      .select('id', { count: 'exact', head: true })
+      .eq('year', year);
+    
+    if (afterError) {
+      console.error(`❌ [SQL DATABASE] Error verificando después del borrado:`, afterError);
+    } else {
+      console.log(`📊 [SQL DATABASE] Registros restantes después del borrado:`, afterCount || 0);
+      
+      if ((afterCount || 0) > 0) {
+        console.warn(`⚠️ [SQL DATABASE] PROBLEMA: Aún quedan ${afterCount} registros después del borrado`);
+        
+        // Obtener algunos registros que no se borraron
+        const { data: remainingData, error: remainingError } = await client
+          .from('grades')
+          .select('id, student_name, year, score')
+          .eq('year', year)
+          .limit(3);
+        
+        if (!remainingError && remainingData) {
+          console.log(`📋 [SQL DATABASE] Registros que no se borraron:`, remainingData);
+        }
+      } else {
+        console.log(`✅ [SQL DATABASE] Verificación exitosa: No quedan registros para el año ${year}`);
+      }
+    }
+    
+    return { success: true, deleted: count || 0, remaining: afterCount || 0 };
   }
 
   async clearAllData() {
@@ -283,16 +314,30 @@ export class SQLDatabaseService {
   async countGradesByYear(year: number) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
+    
+    console.log(`📊 [SQL DATABASE] countGradesByYear(${year}) iniciado`);
     const { count, error } = await client.from('grades').select('id', { count: 'exact', head: true }).eq('year', year);
-    if (error) throw error;
+    if (error) {
+      console.error(`❌ [SQL DATABASE] Error en countGradesByYear:`, error);
+      throw error;
+    }
+    
+    console.log(`📊 [SQL DATABASE] countGradesByYear(${year}) resultado: ${count || 0} registros`);
     return { count: count || 0, year };
   }
 
   async countAllGrades() {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
+    
+    console.log(`📊 [SQL DATABASE] countAllGrades() iniciado`);
     const { count, error } = await client.from('grades').select('id', { count: 'exact', head: true });
-    if (error) throw error;
+    if (error) {
+      console.error(`❌ [SQL DATABASE] Error en countAllGrades:`, error);
+      throw error;
+    }
+    
+    console.log(`📊 [SQL DATABASE] countAllGrades() resultado: ${count || 0} registros`);
     return { total: count || 0 };
   }
 }

@@ -1,8 +1,8 @@
 "use client";
 
-import type React from 'react';
-import { createContext, useContext, useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { initializeSQL } from '@/lib/sql-init';
 
 export type UserRole = 'admin' | 'student' | 'teacher' | 'estudiante';
 
@@ -522,6 +522,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       console.warn('Failed to migrate evaluation history:', error);
     }
+
+    // 🚀 INICIALIZAR SQL INMEDIATAMENTE DESPUÉS DEL LOGIN
+    console.log('🔌 Iniciando conexión SQL post-login...');
+    initializeSQL().then(success => {
+      if (success) {
+        console.log('✅ SQL conectado inmediatamente post-login');
+      } else {
+        console.warn('⚠️ SQL no pudo conectarse post-login, usará fallback');
+      }
+    }).catch(e => {
+      console.warn('❌ Error en inicialización SQL post-login:', e);
+    });
     
   // Preservar el perfil en la navegación
   router.push(`/dashboard?profile=${encodeURIComponent(profile)}`);

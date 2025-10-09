@@ -7,6 +7,7 @@ import { sqlDB } from '@/lib/idb-sql';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { writeStatsSnapshot, mergeMonthly, mergeSections } from '@/lib/stats-snapshot';
+import { onSQLStatusChange, isSQLConnected, initializeSQL } from '@/lib/sql-init';
 
 export type UploadPhase = 'conectando' | 'procesando' | 'finalizando' | 'completado' | 'error';
 
@@ -49,7 +50,7 @@ const attendanceAPI = {
 
 export function useAttendanceSQL() {
   const { toast } = useToast();
-  const [isConnected, setIsConnected] = useState(false);
+  const [isConnected, setIsConnected] = useState(() => isSQLConnected());
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [deleteProgress, setDeleteProgress] = useState<UploadProgress | null>(null);
@@ -59,27 +60,36 @@ export function useAttendanceSQL() {
   // Throttle para evitar re-renders excesivos durante cargas masivas
   const lastUploadUpdateRef = useRef<number>(0);
 
+  // Suscribirse a cambios de estado SQL global
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await attendanceAPI.testConnection();
-        if (!res?.success) {
-          setForceIDB(true);
-        }
-        setIsConnected(Boolean(res?.success));
-        if (res?.success) {
-          const { total } = await attendanceAPI.countAllAttendance();
-          setTotalAttendance(total || 0);
-          const y = new Date().getFullYear();
+    const unsubscribe = onSQLStatusChange((status) => {
+      const connected = status === 'connected';
+      setIsConnected(connected);
+      
+      if (connected) {
+        // Cargar contadores cuando se conecta
+        const loadCounters = async () => {
           try {
-            const c = await attendanceAPI.countAttendanceByYear(y);
-            setAttendanceCount({ year: c.year, count: c.count });
-          } catch {}
-        }
-      } catch (e) {
-        console.warn('Attendance SQL no disponible aún', e);
+            const { total } = await attendanceAPI.countAllAttendance();
+            setTotalAttendance(total || 0);
+            
+            const currentYear = new Date().getFullYear();
+            const { count, year } = await attendanceAPI.countAttendanceByYear(currentYear);
+            setAttendanceCount({ year, count });
+          } catch (e) {
+            console.warn('Error loading attendance SQL counters:', e);
+          }
+        };
+        loadCounters();
       }
-    })();
+    });
+
+    // Trigger initialization if not already done
+    initializeSQL();
+
+    return () => {
+      unsubscribe();
+    };
   }, []);
 
   const checkConnection = useCallback(async () => {
@@ -87,11 +97,15 @@ export function useAttendanceSQL() {
       const r = await attendanceAPI.testConnection();
       if (!r?.success) {
         setForceIDB(true);
+      } else {
+        setForceIDB(false);
       }
       setIsConnected(Boolean(r?.success));
       return Boolean(r?.success);
     } catch {
       setIsConnected(false);
+      // Re-trigger global initialization on failure
+      initializeSQL(true);
       return false;
     }
   }, []);

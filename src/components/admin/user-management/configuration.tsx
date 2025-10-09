@@ -79,6 +79,7 @@ export default function Configuration() {
     uploadProgress: sqlProgress,
     isUploading: isSQLUploading,
     deleteProgress: sqlDeleteProgress,
+    checkConnection,
     gradesCount,
     totalGrades,
     uploadGradesToSQL,
@@ -6911,7 +6912,7 @@ export default function Configuration() {
                 <Button
                   onClick={() => setShowConfirmDeleteSQL(true)}
                   variant="outline"
-                  disabled={isSQLUploading}
+                  disabled={isSQLUploading || !isSQLConnected}
                   className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
                   title={t('deleteSQLGrades','Borrar Calificaciones SQL (Año)')}
                 >
@@ -6934,7 +6935,77 @@ export default function Configuration() {
       </Card>
 
   {/* Sección: Carga masiva Asistencia */}
-  {AttendanceSQLCard}
+  <Card className="h-full">
+        <CardHeader>
+          <CardTitle className="flex items-center w-full">
+            <Database className="w-5 h-5 mr-2" />
+            {t('configBulkAttendanceTitle', 'Carga masiva: Asistencia (SQL)')}
+            <span 
+              className={`ml-auto text-[10px] font-semibold px-2 py-1 rounded border ${isAttendanceSQLConnected ? 'bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 border-emerald-400/40' : 'bg-red-600/20 text-red-700 dark:text-red-300 border-red-400/40'}`}
+              title={isAttendanceSQLConnected ? t('sqlConnected','SQL Conectado') : t('sqlDisconnected','SQL Desconectado')}
+            >
+              {isAttendanceSQLConnected ? '✅ SQL' : '❌ SQL'}
+            </span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="p-4 border rounded-lg flex flex-col h-full">
+            <p className="text-sm text-muted-foreground mb-3">
+              {t('configBulkAttendanceDesc', '🗄️ Administra registros de asistencia en la base de datos SQL. Incluye confirmación y progreso al borrar por año.')}
+            </p>
+
+            {/* Contador de asistencia cargada */}
+            <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <CheckCircle className="w-4 h-4 text-emerald-600" />
+                  <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    {t('attendanceCounter', 'Asistencia en SQL')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-xs">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    <strong>{selectedYear}:</strong> {attYearCount?.year === selectedYear ? (attYearCount.count || 0).toLocaleString() : '0'} registros
+                  </span>
+                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
+                    <strong>Total:</strong> {(attTotal || 0).toLocaleString()} registros
+                  </span>
+                </div>
+              </div>
+              {(attYearCount?.count || 0) === 0 && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1 ml-6">
+                  {t('noAttendanceFound', 'No hay asistencia cargada para este año')}
+                </p>
+              )}
+            </div>
+
+            {/* Acciones básicas */}
+            <div className="mt-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
+                <Button
+                  onClick={() => setShowConfirmDeleteAttendanceSQL(true)}
+                  variant="outline"
+                  disabled={isAttSQLUploading}
+                  className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
+                  title={t('deleteSQLAttendance','Borrar Asistencia SQL (Año)')}
+                >
+                  <Trash2 className="w-4 h-4 mr-2" /> {t('deleteSQL','Borrar SQL')}
+                </Button>
+              </div>
+
+              {/* Estado de conexión SQL */}
+              <div className="text-xs text-muted-foreground mt-3 flex items-center gap-2">
+                <Database className="w-3 h-3" />
+                <span>{t('sqlStatus','Estado SQL')}: </span>
+                <span className={isAttendanceSQLConnected ? 'text-green-600' : 'text-red-600'}>
+                  {isAttendanceSQLConnected ? t('connected','Conectado') : t('disconnected','Desconectado')}
+                </span>
+                <span>• {t('year','Año')}: {selectedYear}</span>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
   {/* Dialogo de confirmación: Borrar Calificaciones (antes Actividades) */}
   <Dialog open={showConfirmDeleteActivities} onOpenChange={setShowConfirmDeleteActivities}>
@@ -6993,15 +7064,41 @@ export default function Configuration() {
           variant="destructive"
           onClick={async () => {
             try {
+              console.log(`🗑️ [UI] Botón "Borrar SQL" clickeado para año ${selectedYear}`);
+              
+              // Verificar conexión real a Supabase antes de borrar
+              console.log(`🔌 [UI] Verificando conexión SQL...`);
+              const connected = await checkConnection().catch((e) => {
+                console.error(`❌ [UI] Error verificando conexión:`, e);
+                return false;
+              });
+              
+              console.log(`🔌 [UI] Estado conexión SQL:`, connected);
+              
+              if (!connected) {
+                console.warn(`⚠️ [UI] SQL desconectado, abortando borrado`);
+                toast({ title: t('sqlDisconnected','SQL Desconectado'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
+                return;
+              }
+              
               setShowConfirmDeleteSQL(false);
               setShowDeleteSQLProgress(true);
+              
+              console.log(`🗑️ [UI] Llamando a deleteSQLByYear(${selectedYear})...`);
               const result = await deleteSQLByYear(selectedYear);
+              console.log(`✅ [UI] Resultado de deleteSQLByYear:`, result);
+              
               if (result) {
+                console.log(`🔄 [UI] Actualizando contadores...`);
                 await countGradesByYear(selectedYear);
                 await countAllGrades();
+                console.log(`✅ [UI] Borrado completado exitosamente`);
                 toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
+              } else {
+                console.warn(`⚠️ [UI] deleteSQLByYear retornó false`);
               }
             } catch (e) {
+              console.error(`❌ [UI] Error en proceso de borrado:`, e);
               toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
             } finally {
               setTimeout(() => setShowDeleteSQLProgress(false), 1200);
