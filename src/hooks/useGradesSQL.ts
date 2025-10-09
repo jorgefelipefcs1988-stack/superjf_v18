@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { sqlDB } from '@/lib/idb-sql';
-import { isSupabaseEnabled } from '@/lib/sql-config';
+import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { getGradingConfig } from '@/lib/grading';
@@ -88,6 +88,10 @@ export function useGradesSQL() {
     const initializeSQL = async () => {
       try {
         const result = await sqlDatabase.testConnection();
+        if (!result?.success) {
+          // Fallback a IndexedDB si Supabase falla por tablas/RLS
+          setForceIDB(true);
+        }
         setIsConnected(Boolean(result?.success));
         if (result?.success) {
           let { total } = await sqlDatabase.countAllGrades();
@@ -119,7 +123,7 @@ export function useGradesSQL() {
             console.log('🔗 SQL disponible. Sin registros aún.');
           }
         } else {
-          console.warn('❌ No se pudo establecer conexión con IndexedDB');
+          console.warn('❌ No se pudo establecer conexión SQL; usando IndexedDB como respaldo. Detalle:', (result as any)?.error);
         }
       } catch (e) {
         console.error('Error initializing SQL:', e);
@@ -131,6 +135,9 @@ export function useGradesSQL() {
   const checkConnection = useCallback(async () => {
     try {
       const result = await sqlDatabase.testConnection();
+      if (!result.success) {
+        setForceIDB(true);
+      }
       setIsConnected(result.success);
       return result.success;
     } catch (e: any) {

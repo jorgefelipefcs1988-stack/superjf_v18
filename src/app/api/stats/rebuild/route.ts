@@ -1,54 +1,38 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { isSupabaseEnabled } from '@/lib/sql-config';
+export const dynamic = 'force-dynamic';
 
+import { NextRequest, NextResponse } from 'next/server';
+
+// Sencilla ruta para solicitar un rebuild de estadísticas.
+// En producción, opcionalmente reenvía a una Edge Function si STATS_REBUILD_URL está configurada.
 export async function POST(req: NextRequest) {
   try {
-    const { year, what } = await req.json().catch(() => ({}));
-    
-    if (!year || !Array.isArray(what)) {
-      return NextResponse.json({ error: 'Invalid parameters' }, { status: 400 });
-    }
+    const body = await req.json().catch(() => ({}));
+    const year = Number(body?.year || body?.targetYear || new Date().getFullYear());
+    const what: string[] = Array.isArray(body?.what) ? body.what : ['attendance', 'grades'];
 
-    // Si tienes un wrapper, llama RPC/SQL directo aquí.
-    // O usa variables de entorno para llamar a una Edge Function / RPC.
-    const url = process.env.STATS_REBUILD_URL;   // opcional: URL de edge function
-    const key = process.env.SUPABASE_ANON_KEY || process.env.STATS_REBUILD_KEY;   // opcional
+    const url = process.env.STATS_REBUILD_URL;
+    const key = process.env.SUPABASE_ANON_KEY || process.env.STATS_REBUILD_KEY;
 
-    if (url && isSupabaseEnabled()) {
-      // Llamar a edge function o RPC externo
-      await fetch(url, {
-        method: 'POST',
-        headers: { 
-          'content-type': 'application/json',
-          'apikey': key || '',
-          'authorization': `Bearer ${key || ''}`
-        },
-        body: JSON.stringify({ year, what })
-      }).catch((e) => {
-        console.warn('Stats rebuild failed:', e);
-      });
+    if (url) {
+      try {
+        await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'apikey': key || '',
+            'authorization': key ? `Bearer ${key}` : ''
+          },
+          body: JSON.stringify({ year, what })
+        });
+      } catch (e) {
+        console.warn('Stats rebuild proxy failed:', e);
+      }
     } else {
-      // Fallback: log para desarrollo local
-      console.log(`[DEV] Stats rebuild requested for year ${year}, components: ${what.join(', ')}`);
-      
-      // En desarrollo, podrías llamar directamente a las funciones SQL si tienes acceso:
-      // await refreshAttendanceStatsForYear(year);
-      // await refreshGradesKPIsForYear(year);
+      console.log(`[stats/rebuild] requested for year=${year} parts=${what.join(',')}`);
     }
 
-    return NextResponse.json({ 
-      ok: true, 
-      year, 
-      what, 
-      message: 'Stats rebuild requested',
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('Error in stats rebuild:', error);
-    return NextResponse.json({ 
-      error: 'Failed to rebuild stats',
-      message: (error as Error)?.message || 'Unknown error'
-    }, { status: 500 });
+    return NextResponse.json({ success: true, year, what, proxied: Boolean(url) });
+  } catch (e: any) {
+    return NextResponse.json({ success: false, error: e?.message || 'unknown error' }, { status: 500 });
   }
 }

@@ -117,6 +117,91 @@ export default function Configuration() {
     total: 13,
   });
 
+  // Interceptor defensivo: normaliza a snake_case cualquier request REST a Supabase
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const g = window as any;
+    if (g.__SB_FETCH_PATCHED__) return; // evitar duplicados
+    try {
+      const originalFetch = window.fetch.bind(window);
+      const toSnake = (k: string) => k
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .replace(/__/g, '_')
+        .toLowerCase();
+      const normalizeObject = (obj: any, allowed?: Set<string>) => {
+        if (!obj || typeof obj !== 'object') return obj;
+        const out: any = {};
+        for (const [k, v] of Object.entries(obj)) {
+          const sk = toSnake(k);
+          if (!allowed || allowed.has(sk)) out[sk] = v;
+        }
+        return out;
+      };
+      const allowedByTable: Record<string, Set<string>> = {
+        grades: new Set(['id','test_id','student_id','student_name','score','course_id','section_id','subject_id','title','graded_at','year','type','created_at','updated_at']),
+        activities: new Set(['id','task_type','title','subject_id','subject_name','course_id','section_id','created_at','start_at','open_at','due_date','status','assigned_by_id','assigned_by_name','year']),
+        attendance: new Set(['id','date','course_id','section_id','student_id','status','present','comment','created_at','updated_at','year'])
+      };
+      const fixColumnsParam = (url: URL, table: keyof typeof allowedByTable) => {
+        const raw = url.searchParams.get('columns');
+        if (!raw) return;
+        let txt = raw;
+        try { txt = decodeURIComponent(raw); } catch { /* si ya viene decodificado */ }
+        // Extraer columnas entre comillas o por coma
+        let cols: string[] = [];
+        const quoted = Array.from(txt.matchAll(/"([^"]+)"/g)).map(m => m[1]);
+        if (quoted.length > 0) cols = quoted; else cols = txt.split(',').map(s => s.replace(/^["']|["']$/g,'').trim()).filter(Boolean);
+        const snaked = cols.map(toSnake);
+        const allowed = allowedByTable[table];
+        const filtered = snaked.filter(c => allowed.has(c));
+        const rebuilt = filtered.map(c => `"${c}"`).join(',');
+        const before = txt;
+        url.searchParams.set('columns', rebuilt);
+        if (filtered.some(c => /[A-Z]/.test(c)) || /[A-Z]/.test(before)) {
+          console.info(`[SQL-Guard] columns normalizado (${table}):`, before, '→', rebuilt);
+        }
+      };
+      (window as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        try {
+          const url = new URL(typeof input === 'string' ? input : (input as any).url, window.location.href);
+          const isSB = /\.supabase\.co\/rest\/v1\//.test(url.href);
+          if (isSB) {
+            const m = url.pathname.match(/\/rest\/v1\/(grades|activities|attendance)/);
+            const table = (m?.[1] || '') as keyof typeof allowedByTable;
+            if (table && init && init.method && /POST|PATCH|PUT/i.test(init.method)) {
+              // Normalizar body si es JSON array/objeto
+              const ctype = (init.headers as any)?.['Content-Type'] || (init.headers as any)?.['content-type'] || '';
+              if (ctype.includes('application/json') && init.body) {
+                try {
+                  const text = typeof init.body === 'string' ? init.body : (init.body as any);
+                  const data = typeof text === 'string' ? JSON.parse(text) : text;
+                  if (Array.isArray(data)) {
+                    const allowed = allowedByTable[table];
+                    const fixed = data.map(o => normalizeObject(o, allowed));
+                    init = { ...init, body: JSON.stringify(fixed) };
+                  } else if (data && typeof data === 'object') {
+                    const allowed = allowedByTable[table];
+                    const fixed = normalizeObject(data, allowed);
+                    init = { ...init, body: JSON.stringify(fixed) };
+                  }
+                } catch {}
+              }
+              // Arreglar columns= en la URL si viniera en camelCase
+              if (table) fixColumnsParam(url, table);
+              const res = await originalFetch(url.toString(), init);
+              return res;
+            }
+          }
+        } catch {}
+        return originalFetch(input as any, init);
+      };
+      g.__SB_FETCH_PATCHED__ = true;
+      console.info('[SQL-Guard] fetch interceptor activo: normalización snake_case para grades/activities/attendance');
+    } catch (e) {
+      console.warn('[SQL-Guard] No se pudo activar interceptor fetch', e);
+    }
+  }, []);
+
   // Cargar contadores de calificaciones SQL al inicio y cuando cambie el año
   useEffect(() => {
     if (isSQLConnected) {
@@ -439,6 +524,7 @@ export default function Configuration() {
         dayKey: string;
         score: number;
         titleHint?: string;
+        professorName?: string;
       };
       const groups = new Map<string, { baseKey: string; rows: RowInfo[] }>();
       const rowErrors: string[] = [];
@@ -454,10 +540,11 @@ export default function Configuration() {
         const fecha = get(row, ['fecha', 'date', 'timestamp']);
         const tipo = get(row, ['tipo', 'type', 'categoria', 'category']);
         const nota = get(row, ['nota', 'score', 'calificacion', 'grade', 'puntos', 'calificación']);
+        const profesor = fixMojibake(get(row, ['profesor', 'teacher', 'docente', 'prof']));
         const titleHintRaw = get(row, ['actividad', 'titulo', 'título', 'detalle', 'descripcion', 'descripción', 'unidad', 'nro', 'numero', 'bloque', 'periodo', 'bloque_horario', 'hora']);
 
         if (index < 3) {
-          console.log(`📝 Fila ${rowNumber}:`, { nombre, rut, curso, seccion, asignatura, fecha, tipo, nota, titleHintRaw });
+          console.log(`📝 Fila ${rowNumber}:`, { nombre, rut, curso, seccion, asignatura, fecha, tipo, nota, profesor, titleHintRaw });
         }
 
         // Validaciones básicas
@@ -538,6 +625,7 @@ export default function Configuration() {
           dayKey,
           score: Math.round(scoreNum * 100) / 100,
           titleHint: titleHint || undefined,
+          professorName: profesor || undefined,
         };
 
         if (!groups.has(baseKey)) groups.set(baseKey, { baseKey, rows: [] });
@@ -598,7 +686,7 @@ export default function Configuration() {
                 dueDate: r.fechaISO,
                 status: r.tipoNorm === 'evaluacion' ? 'completed' : 'finished',
                 assignedById: 'system',
-                assignedByName: 'System',
+                assignedByName: r.professorName || 'System',
                 year: selectedYear,
               });
               activityCreated = true;
@@ -952,7 +1040,11 @@ export default function Configuration() {
           key = taskKey({ tipo: tipoNorm, subj: asignatura, courseId: String(course.id), sectionId: section ? String(section.id) : null, fecha: activityDateIso.slice(0,10), seq: seqForBase > 1 ? seqForBase : undefined });
         }
         if (!taskBaseMap.has(key)) {
-          const baseCommon = { id: testId, title: `${tipoNorm} ${asignatura}`.trim(), description: `Generado por importación masiva (${asignatura})`, subject: asignatura, subjectName: asignatura, subjectId: subject?.id || null, course: course.name, courseId: course.id, sectionId: section ? String(section.id) : null, assignedById: 'system', assignedByName: 'System', assignedTo: 'course', createdAt: activityDateIso, openAt: activityDateIso, startAt: activityDateIso, dueDate: activityDateIso, status: tipoNorm === 'evaluacion' ? 'completed' : 'finished', priority: 'medium' };
+          // Intentar recuperar un nombre de profesor de la fila original si existe en headers
+          const headersLower = headers.map(h => String(h).toLowerCase());
+          const profIdx = headersLower.findIndex(h => h.includes('profesor') || h.includes('teacher') || h.includes('docente'));
+          const profName = profIdx >= 0 ? String((rows as any)[i-2]?.[headers[profIdx]] || '').trim() : '';
+          const baseCommon = { id: testId, title: `${tipoNorm} ${asignatura}`.trim(), description: `Generado por importación masiva (${asignatura})`, subject: asignatura, subjectName: asignatura, subjectId: subject?.id || null, course: course.name, courseId: course.id, sectionId: section ? String(section.id) : null, assignedById: 'system', assignedByName: profName || 'System', assignedTo: 'course', createdAt: activityDateIso, openAt: activityDateIso, startAt: activityDateIso, dueDate: activityDateIso, status: tipoNorm === 'evaluacion' ? 'completed' : 'finished', priority: 'medium' };
           if (tipoNorm === 'evaluacion') { const evalTask = { ...baseCommon, taskType: 'evaluacion', evaluationResults: {} }; taskBaseMap.set(key, evalTask); generatedEvaluations.push(evalTask); }
           else if (tipoNorm === 'prueba') { const pruebaTask = { ...baseCommon, taskType: 'prueba', topic: asignatura }; taskBaseMap.set(key, pruebaTask); generatedTests.push(pruebaTask); }
           else { const tareaTask = { ...baseCommon, taskType: 'tarea' }; taskBaseMap.set(key, tareaTask); generatedTasks.push(tareaTask); }

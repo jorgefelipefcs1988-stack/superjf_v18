@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
-import { isSupabaseEnabled } from '@/lib/sql-config';
+import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
 import { sqlDB } from '@/lib/idb-sql';
 import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
@@ -63,6 +63,9 @@ export function useAttendanceSQL() {
     (async () => {
       try {
         const res = await attendanceAPI.testConnection();
+        if (!res?.success) {
+          setForceIDB(true);
+        }
         setIsConnected(Boolean(res?.success));
         if (res?.success) {
           const { total } = await attendanceAPI.countAllAttendance();
@@ -82,6 +85,9 @@ export function useAttendanceSQL() {
   const checkConnection = useCallback(async () => {
     try {
       const r = await attendanceAPI.testConnection();
+      if (!r?.success) {
+        setForceIDB(true);
+      }
       setIsConnected(Boolean(r?.success));
       return Boolean(r?.success);
     } catch {
