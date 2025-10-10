@@ -406,35 +406,89 @@ export function useGradesSQL() {
         }));
       }
 
-      // 2) Borrar calificaciones del año
+      // 2) Borrar calificaciones del año usando endpoint API (y fallback seguro)
       setDeleteProgress(prev => prev && ({
         ...prev,
-        logs: [...prev.logs, '🧹 Eliminando calificaciones...']
+        logs: [...prev.logs, '🧹 Eliminando calificaciones vía API...']
       }));
-      let currentDeleted = 0;
-      
-      console.log(`🗑️ [HOOK] Llamando a sqlDatabase.deleteGradesByYear(${year})...`);
-      const res = await (sqlDatabase as any).deleteGradesByYear(year, (d: number) => {
-        currentDeleted = d;
-        setDeleteProgress(prev => prev && ({
-          ...prev,
-          current: d,
-          success: d,
-          elapsedTime: Date.now() - startTime,
-          logs: prev.logs.length % 20 === 0 ? [...prev.logs, `… ${d} calificaciones eliminadas`] : prev.logs
-        }));
-      });
-      
-      console.log(`✅ [HOOK] Resultado de deleteGradesByYear:`, res);
+
+      console.log(`🗑️ [HOOK] Llamando a endpoint API para borrar año ${year}...`);
+
+      let res: any = null;
+      let apiEndpointError: Error | null = null;
+
+      try {
+        const response = await fetch('/api/admin/delete-grades', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ year }),
+        });
+
+        if (response.ok) {
+          const apiResult = await response.json();
+          console.log(`✅ [HOOK] Resultado del endpoint API:`, apiResult);
+          res = {
+            success: apiResult.success,
+            deleted: apiResult.deleted,
+            beforeCount: apiResult.beforeCount,
+            afterCount: apiResult.afterCount
+          };
+        } else {
+          let errorMessage = 'Error en el endpoint API';
+          try {
+            const errorData = await response.json();
+            if (errorData?.error) errorMessage = String(errorData.error);
+          } catch (parseErr) {
+            console.warn('⚠️ [HOOK] No se pudo parsear respuesta de error del endpoint delete-grades:', parseErr);
+          }
+          apiEndpointError = new Error(errorMessage);
+          throw apiEndpointError;
+        }
+      } catch (apiError: any) {
+        apiEndpointError = apiEndpointError || (apiError instanceof Error ? apiError : new Error(String(apiError)));
+        console.error(`❌ [HOOK] Error en endpoint API, fallback a método directo:`, apiEndpointError);
+      }
+
+      if (!res) {
+        try {
+          res = await sqlDatabase.deleteGradesByYear(year);
+          if (apiEndpointError) {
+            setDeleteProgress(prev => prev && ({
+              ...prev,
+              logs: [...prev.logs, '⚠️ Endpoint admin falló, se utilizó fallback directo']
+            }));
+          }
+        } catch (fallbackError: any) {
+          console.error('❌ [HOOK] Fallback directo también falló:', fallbackError);
+          throw (fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError)));
+        }
+      }
+
+      if (!res || res.success === false) {
+        const message = apiEndpointError?.message || 'No se pudieron eliminar las calificaciones';
+        throw new Error(message);
+      }
+
+      console.log(`✅ [HOOK] Resultado final de borrado:`, res);
 
       setDeleteProgress(prev => prev && ({
         ...prev,
         phase: 'finalizando',
-        current: total || res.deleted || currentDeleted || 0,
-        success: (total || res.deleted || currentDeleted || 0),
-        logs: [...prev.logs, `📉 Borradas: ${res.deleted} calificaciones`],
+        current: res.deleted || 0,
+        success: res.deleted || 0,
+        logs: [...prev.logs, `📉 Borradas: ${res.deleted || 0} calificaciones`, `🔍 Verificación: ${(res as any).actuallyDeleted || res.deleted || 0} realmente eliminadas`],
         elapsedTime: Date.now() - startTime
       }));
+
+      // Verificar si hubo discrepancia entre borrado reportado y real
+      if ((res as any).remaining && (res as any).remaining > 0) {
+        setDeleteProgress(prev => prev && ({
+          ...prev,
+          logs: [...prev.logs, `⚠️ ADVERTENCIA: ${(res as any).remaining} registros no se pudieron eliminar`]
+        }));
+      }
 
       // Actualizar contadores
       console.log(`🔄 [HOOK] Actualizando contadores después del borrado...`);
@@ -452,7 +506,7 @@ export function useGradesSQL() {
       setDeleteProgress(prev => prev && ({
         ...prev,
         phase: 'completado',
-        current: total || res.deleted || 0,
+        current: res.deleted || 0,
         elapsedTime: Date.now() - startTime,
         logs: [...prev.logs, '✅ Borrado completado']
       }));

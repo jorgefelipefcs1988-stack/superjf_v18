@@ -329,8 +329,12 @@ export function useAttendanceSQL() {
       await countByYear(year);
       await countAll();
       try { window.dispatchEvent(new CustomEvent('sqlAttendanceUpdated', { detail: { year, deleted: res.deleted } })); } catch {}
-      setDeleteProgress(prev => prev && ({ ...prev, phase: 'completado', logs: [...(prev?.logs||[]), '✅ Borrado completado'] }));
-      toast({ title: 'Asistencia SQL eliminada', description: `${res.deleted} registros`, variant: 'default' });
+      const remaining = (res as any)?.remaining ?? 0;
+      const msg = remaining > 0
+        ? `Eliminados ${res.deleted}. Aún quedan ${remaining} registros (revisar RLS/filtros).`
+        : `${res.deleted} registros`;
+      setDeleteProgress(prev => prev && ({ ...prev, phase: 'completado', logs: [...(prev?.logs||[]), remaining > 0 ? `⚠️ Quedan ${remaining} registros` : '✅ Borrado completado'] }));
+      toast({ title: remaining > 0 ? 'Borrado parcial' : 'Asistencia SQL eliminada', description: msg, variant: remaining > 0 ? 'destructive' : 'default' });
       return true;
     } catch (e: any) {
       setDeleteProgress(prev => prev && ({ ...prev, phase: 'error', logs: [...(prev?.logs||[]), `❌ ${e?.message||'Error'}`] }));

@@ -1,7 +1,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { getSQLConfig, isSupabaseEnabled, setForceIDB } from './sql-config';
+import { getSQLConfig, isSupabaseEnabled } from './sql-config';
 
-export type GradeRecord = {
+export interface GradeRecord {
   id: string;
   testId: string;
   studentId: string;
@@ -16,7 +16,7 @@ export type GradeRecord = {
   type: 'tarea' | 'prueba' | 'evaluacion';
   createdAt: string;
   updatedAt: string;
-};
+}
 
 export class SQLDatabaseService {
   private static _instance: SQLDatabaseService | null = null;
@@ -119,6 +119,7 @@ export class SQLDatabaseService {
     return { success: true };
   }
 
+
   async insertGrades(grades: GradeRecord[]) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
@@ -212,14 +213,37 @@ export class SQLDatabaseService {
     return { grades: rows };
   }
 
-  async deleteGradesByYear(year: number) {
+  // Borrado de calificaciones por año con preferencia a endpoint de servidor (Service Role)
+  async deleteGradesByYear(year: number, onProgress?: (deleted: number) => void) {
+    // Intento 1: endpoint de servidor
+    try {
+      const res = await fetch('/api/sql/grades/delete-year', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ year })
+      });
+      if (res.ok) {
+        const json: any = await res.json();
+        if (json?.success) {
+          const deleted = Number(json?.deleted || json?.details?.reportedCount || 0) || 0;
+          if (onProgress) { try { onProgress(deleted); } catch {} }
+          return { success: true, deleted, remaining: Math.max((json?.details?.afterCount ?? 0), 0) };
+        }
+      }
+    } catch (e) {
+      console.warn('[SQL DATABASE] Fallback a cliente ANON para deleteGradesByYear:', e);
+    }
+
+    // Intento 2: cliente ANON (puede fallar por RLS)
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
     
     console.log(`🗑️ [SQL DATABASE] Iniciando deleteGradesByYear(${year})`);
     console.log(`🗑️ [SQL DATABASE] Cliente Supabase conectado:`, !!client);
+  try { console.log(`🗑️ [SQL DATABASE] Cliente Supabase listo`); } catch {}
     
     // Primero contar cuántos registros hay para este año
+    console.log(`📊 [SQL DATABASE] Contando registros antes del borrado...`);
     const { count: beforeCount, error: countError } = await client
       .from('grades')
       .select('id', { count: 'exact', head: true })
@@ -234,27 +258,35 @@ export class SQLDatabaseService {
     
     if ((beforeCount || 0) === 0) {
       console.log(`ℹ️ [SQL DATABASE] No hay registros para borrar en el año ${year}`);
-      return { success: true, deleted: 0 };
+      return { success: true, deleted: 0, remaining: 0 };
     }
     
     // Ejecutar el borrado
-    console.log(`🗑️ [SQL DATABASE] Ejecutando DELETE en Supabase...`);
-    const { count, error, data } = await client
+    console.log(`🗑️ [SQL DATABASE] Ejecutando DELETE en Supabase para año ${year}...`);
+    console.log(`🗑️ [SQL DATABASE] Query: DELETE FROM grades WHERE year = ${year}`);
+    
+    const deleteResult = await client
       .from('grades')
       .delete({ count: 'exact' })
       .eq('year', year);
       
+    console.log(`🗑️ [SQL DATABASE] Resultado completo del DELETE:`, deleteResult);
+    const { count, error, data } = deleteResult;
+      
     if (error) {
       console.error(`❌ [SQL DATABASE] Error en DELETE:`, error);
+      console.error(`❌ [SQL DATABASE] Error code:`, error.code);
+      console.error(`❌ [SQL DATABASE] Error message:`, error.message);
+      console.error(`❌ [SQL DATABASE] Error details:`, error.details);
       throw error;
     }
     
     console.log(`✅ [SQL DATABASE] DELETE ejecutado exitosamente`);
-    console.log(`📊 [SQL DATABASE] Registros eliminados:`, count || 0);
+    console.log(`📊 [SQL DATABASE] Registros eliminados según respuesta:`, count || 0);
     console.log(`📋 [SQL DATABASE] Data response:`, data);
     
     // Verificar que realmente se eliminaron
-    console.log(`🔍 [SQL DATABASE] Verificando borrado...`);
+    console.log(`🔍 [SQL DATABASE] Verificando borrado real en la base de datos...`);
     const { count: afterCount, error: afterError } = await client
       .from('grades')
       .select('id', { count: 'exact', head: true })
@@ -266,24 +298,36 @@ export class SQLDatabaseService {
       console.log(`📊 [SQL DATABASE] Registros restantes después del borrado:`, afterCount || 0);
       
       if ((afterCount || 0) > 0) {
-        console.warn(`⚠️ [SQL DATABASE] PROBLEMA: Aún quedan ${afterCount} registros después del borrado`);
+        console.warn(`⚠️ [SQL DATABASE] PROBLEMA CRÍTICO: Aún quedan ${afterCount} registros después del borrado`);
+        console.warn(`⚠️ [SQL DATABASE] Se reportó borrado de ${count} pero quedan ${afterCount}`);
         
-        // Obtener algunos registros que no se borraron
+        // Obtener algunos registros que no se borraron para diagnóstico
         const { data: remainingData, error: remainingError } = await client
           .from('grades')
-          .select('id, student_name, year, score')
+          .select('id, student_name, year, score, created_at')
           .eq('year', year)
-          .limit(3);
+          .limit(5);
         
         if (!remainingError && remainingData) {
-          console.log(`📋 [SQL DATABASE] Registros que no se borraron:`, remainingData);
+          console.log(`📋 [SQL DATABASE] Registros que NO se borraron:`, remainingData);
         }
+        
+        // Intentar un segundo borrado si el primero falló
+        console.log(`🔄 [SQL DATABASE] Intentando segundo borrado...`);
+        const secondDelete = await client
+          .from('grades')
+          .delete({ count: 'exact' })
+          .eq('year', year);
+          
+        console.log(`🔄 [SQL DATABASE] Resultado segundo DELETE:`, secondDelete);
       } else {
         console.log(`✅ [SQL DATABASE] Verificación exitosa: No quedan registros para el año ${year}`);
       }
     }
     
-    return { success: true, deleted: count || 0, remaining: afterCount || 0 };
+    const actuallyDeleted = Math.max((beforeCount || 0) - (afterCount || 0), 0);
+    if (onProgress) { try { onProgress(actuallyDeleted); } catch {} }
+    return { success: true, deleted: actuallyDeleted, remaining: afterCount || 0 };
   }
 
   async clearAllData() {
@@ -548,13 +592,56 @@ SQLDatabaseService.prototype.getAttendanceByYear = async function(year: number) 
 SQLDatabaseService.prototype.deleteAttendanceByYear = async function(year: number) {
   const client = this.connect();
   if (!client) throw new Error('Supabase no configurado');
-  // Borrado directo y contabilizado en una sola operación
+  // Diagnóstico detallado: contar antes, borrar y verificar después
+  console.log(`🗑️ [SQL DATABASE] Iniciando deleteAttendanceByYear(${year})`);
+  // Conteo previo
+  const { count: beforeCount, error: beforeErr } = await client
+    .from('attendance')
+    .select('id', { head: true, count: 'exact' })
+    .eq('year', year);
+  if (beforeErr) {
+    console.error('❌ [SQL DATABASE] Error contando asistencia antes del borrado:', beforeErr);
+    throw beforeErr;
+  }
+  console.log(`📊 [SQL DATABASE] Registros de asistencia ${year} antes del borrado:`, beforeCount || 0);
+
+  // Borrado
   const { count, error } = await client
     .from('attendance')
     .delete({ count: 'exact' })
     .eq('year', year);
-  if (error) throw error;
-  return { success: true, deleted: count || 0 };
+  if (error) {
+    console.error('❌ [SQL DATABASE] Error en DELETE asistencia:', error);
+    throw error;
+  }
+  const deleted = count || 0;
+  console.log(`✅ [SQL DATABASE] DELETE asistencia ejecutado. Eliminados: ${deleted}`);
+
+  // Verificación posterior
+  const { count: afterCount, error: afterErr } = await client
+    .from('attendance')
+    .select('id', { head: true, count: 'exact' })
+    .eq('year', year);
+  if (afterErr) {
+    console.error('❌ [SQL DATABASE] Error verificando asistencia después del borrado:', afterErr);
+  } else {
+    console.log(`📊 [SQL DATABASE] Registros de asistencia restantes en ${year}:`, afterCount || 0);
+    if ((afterCount || 0) > 0) {
+      console.warn(`⚠️ [SQL DATABASE] Aún quedan ${(afterCount || 0)} registros tras el borrado de asistencia`);
+      try {
+        const { data: remaining } = await client
+          .from('attendance')
+          .select('id, student_id, date, year')
+          .eq('year', year)
+          .limit(3);
+        if (remaining && remaining.length) {
+          console.log('📋 [SQL DATABASE] Ejemplos de registros restantes:', remaining);
+        }
+      } catch {}
+    }
+  }
+
+  return { success: true, deleted, remaining: afterCount || 0 } as any;
 };
 
 SQLDatabaseService.prototype.countAttendanceByYear = async function(year: number) {

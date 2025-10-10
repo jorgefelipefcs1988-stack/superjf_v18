@@ -79,7 +79,6 @@ export default function Configuration() {
     uploadProgress: sqlProgress,
     isUploading: isSQLUploading,
     deleteProgress: sqlDeleteProgress,
-    checkConnection,
     gradesCount,
     totalGrades,
     uploadGradesToSQL,
@@ -3742,6 +3741,176 @@ export default function Configuration() {
     }
   };
 
+  // ==========================
+  // 📤 CARGA MASIVA ASISTENCIA A SQL
+  // ==========================
+  const handleUploadAttendanceSQL = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target?.files?.[0];
+    if (!file) return;
+
+    try {
+      setShowAttendanceSQLModal(true);
+
+      // Leer archivo con codificación UTF-8
+      const text = await file.text();
+      console.log(`📁 Archivo de asistencia cargado: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
+
+      const { headers, rows } = parseCSVforSQL(text);
+
+      // Construir catálogos por año seleccionado
+      const norm = (s: any) => String(s || '')
+        .normalize('NFD').replace(/\p{Diacritic}/gu, '')
+        .toLowerCase()
+        .replace(/\bsecci[oó]n\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const year = selectedYear;
+      const courses = LocalStorageManager.getCoursesForYear(year) || [];
+      const sections = LocalStorageManager.getSectionsForYear(year) || [];
+      const students = LocalStorageManager.getStudentsForYear(year) || [];
+
+      const courseByName = new Map<string, any>(courses.map((c: any) => [norm(c.name), c] as const));
+      const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => String(s.courseId) === String(c.id))]));
+
+      const cleanRUT = (rut: string) => {
+        try { return cleanRut(rut) || String(rut).replace(/\./g, '').toLowerCase(); } catch { return String(rut).replace(/\./g, '').toLowerCase(); }
+      };
+      const studentByRut = new Map<string, any>(students.map((s: any) => [cleanRUT(String(s.rut || '')), s] as const));
+      const studentByName = new Map<string, any>(students.map((s: any) => [norm(s.displayName || s.name || s.username), s] as const));
+
+      // Función helper para obtener valores de columnas
+      const get = (obj: any, keys: string[]): string => {
+        const key = Object.keys(obj).find(k =>
+          keys.some(searchKey =>
+            String(k).toLowerCase().trim().includes(searchKey.toLowerCase())
+          )
+        );
+        const value = key ? String(obj[key]).trim() : '';
+        return value;
+      };
+
+      console.log(`🔍 Procesando ${rows.length} filas de asistencia...`);
+
+      const attendanceRecords: any[] = [];
+      const rowErrors: string[] = [];
+
+      // Mapeo de estados
+      const statusMap: Record<string, 'present' | 'absent' | 'late' | 'excused'> = {
+        'presente': 'present',
+        'present': 'present',
+        'p': 'present',
+        'ausente': 'absent',
+        'absent': 'absent',
+        'a': 'absent',
+        'atraso': 'late',
+        'late': 'late',
+        'tarde': 'late',
+        'l': 'late',
+        'justificado': 'excused',
+        'excused': 'excused',
+        'j': 'excused',
+      };
+
+      rows.forEach((row: any, index: number) => {
+        const rowNumber = index + 2;
+
+        // Campos base
+        const fecha = get(row, ['fecha', 'date', 'timestamp']);
+        const nombre = get(row, ['nombre', 'name', 'estudiante', 'student', 'alumno']);
+        const rut = get(row, ['rut', 'id', 'cedula', 'identificacion']);
+        const curso = get(row, ['curso', 'course', 'grade', 'nivel', 'grado']);
+        const seccion = get(row, ['seccion', 'sección', 'section', 'sala']);
+        const estado = get(row, ['estado', 'status', 'asistencia']);
+        const comentario = get(row, ['comentario', 'comment', 'observacion', 'observación']);
+
+        if (index < 3) {
+          console.log(`📝 Fila ${rowNumber}:`, { fecha, nombre, rut, curso, seccion, estado });
+        }
+
+        // Validaciones básicas
+        if (!nombre && !rut) {
+          rowErrors.push(`Fila ${rowNumber}: Falta Nombre o RUT`);
+          return;
+        }
+        if (!fecha || !estado) {
+          rowErrors.push(`Fila ${rowNumber}: Falta Fecha o Estado`);
+          return;
+        }
+
+        // Fecha → ISO
+        const fechaISO = parseFechaCSV(fecha);
+
+        // Mapear IDs
+        const courseObj = curso ? courseByName.get(norm(curso)) : null;
+        const secs = courseObj ? (sectionsByCourse.get(String(courseObj.id)) || []) : [];
+        const secObj = seccion ? secs.find((s: any) => norm(s.name) === norm(seccion)) : null;
+
+        // Buscar estudiante
+        const studentObj = (function() {
+          if (rut) {
+            const byRut = studentByRut.get(cleanRUT(rut));
+            if (byRut) return byRut;
+          }
+          return studentByName.get(norm(nombre));
+        })();
+
+        if (!studentObj) {
+          rowErrors.push(`Fila ${rowNumber}: Estudiante no encontrado (${nombre || rut})`);
+          return;
+        }
+
+        // Normalizar estado
+        const estadoNorm = norm(estado);
+        const status = statusMap[estadoNorm] || 'present';
+
+        // Crear registro de asistencia
+        const record = {
+          id: `att-${crypto.randomUUID()}`,
+          date: fechaISO,
+          courseId: courseObj?.id ? String(courseObj.id) : null,
+          sectionId: secObj?.id ? String(secObj.id) : (studentObj.sectionId || null),
+          studentId: String(studentObj.id),
+          status,
+          present: status === 'present',
+          comment: comentario || undefined,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          year: selectedYear,
+        };
+
+        attendanceRecords.push(record);
+      });
+
+      if (rowErrors.length) {
+        console.warn(`⚠️ Filas con error: ${rowErrors.length}`, rowErrors.slice(0, 10));
+      }
+      console.log(`✅ ${attendanceRecords.length} registros de asistencia procesados correctamente`);
+
+      // Enviar a SQL
+      if (attendanceRecords.length > 0) {
+        await uploadAttendanceToSQL(attendanceRecords as any);
+      }
+
+      toast({
+        title: rowErrors.length ? 'Carga parcial completada' : 'Carga completada',
+        description: `Registros de asistencia importados: ${attendanceRecords.length}. Errores: ${rowErrors.length}`,
+        variant: rowErrors.length ? 'destructive' : 'default'
+      });
+
+    } catch (e: any) {
+      console.error('❌ Error en carga SQL de asistencia:', e);
+      toast({
+        title: 'Error en carga SQL',
+        description: e?.message || 'Revisa el formato del archivo CSV',
+        variant: 'destructive'
+      });
+      setShowAttendanceSQLModal(false);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleBulkAttendanceUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -6912,7 +7081,7 @@ export default function Configuration() {
                 <Button
                   onClick={() => setShowConfirmDeleteSQL(true)}
                   variant="outline"
-                  disabled={isSQLUploading || !isSQLConnected}
+                  disabled={isSQLUploading}
                   className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
                   title={t('deleteSQLGrades','Borrar Calificaciones SQL (Año)')}
                 >
@@ -6954,6 +7123,21 @@ export default function Configuration() {
               {t('configBulkAttendanceDesc', '🗄️ Administra registros de asistencia en la base de datos SQL. Incluye confirmación y progreso al borrar por año.')}
             </p>
 
+            {/* Aviso de migración SQL */}
+            <div className="bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 rounded-md p-3 mb-3">
+              <div className="flex items-start gap-2">
+                <Database className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs font-medium text-blue-700 dark:text-blue-300 mb-1">
+                    {t('sqlMigrationTitle', 'Migración SQL Completada')}
+                  </p>
+                  <p className="text-xs text-blue-600 dark:text-blue-400">
+                    {t('sqlAttendanceMigrationDesc', 'La asistencia ahora se guarda en base de datos SQL para evitar límites de almacenamiento LocalStorage y mejorar el rendimiento.')}
+                  </p>
+                </div>
+              </div>
+            </div>
+
             {/* Contador de asistencia cargada */}
             <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
               <div className="flex items-center justify-between">
@@ -6979,9 +7163,29 @@ export default function Configuration() {
               )}
             </div>
 
+            <input type="file" accept=".csv" onChange={handleUploadAttendanceSQL} className="hidden" id="sql-attendance-file" />
+
             {/* Acciones básicas */}
             <div className="mt-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
+                <Button onClick={downloadAttendanceTemplate} variant="outline" className="h-11 border-amber-300 text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-500 dark:text-amber-300 dark:hover:bg-amber-900/40 dark:hover:text-amber-200" title={t('downloadTemplate','Descargar Plantilla CSV')}>
+                  <Download className="w-4 h-4 mr-2" /> {t('downloadTemplate','Plantilla CSV')}
+                </Button>
+                <Button 
+                  onClick={() => document.getElementById('sql-attendance-file')?.click()} 
+                  variant="outline" 
+                  disabled={isAttSQLUploading || !isAttendanceSQLConnected}
+                  className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200" 
+                  title={t('uploadToSQL','Subir Asistencia a SQL')}
+                >
+                  <Upload className="w-4 h-4 mr-2" /> 
+                  {isAttSQLUploading ? t('processing','Procesando...') : t('uploadToSQL','Subir a SQL')}
+                </Button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
+                <Button onClick={downloadAttendanceStudentsTemplate} variant="outline" className="h-11 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200" title={t('downloadAttendanceStudents','Descargar Plantilla Estudiantes')}>
+                  <Download className="w-4 h-4 mr-2" /> {t('downloadAttendanceStudents','Descargar')}
+                </Button>
                 <Button
                   onClick={() => setShowConfirmDeleteAttendanceSQL(true)}
                   variant="outline"
@@ -7064,41 +7268,15 @@ export default function Configuration() {
           variant="destructive"
           onClick={async () => {
             try {
-              console.log(`🗑️ [UI] Botón "Borrar SQL" clickeado para año ${selectedYear}`);
-              
-              // Verificar conexión real a Supabase antes de borrar
-              console.log(`🔌 [UI] Verificando conexión SQL...`);
-              const connected = await checkConnection().catch((e) => {
-                console.error(`❌ [UI] Error verificando conexión:`, e);
-                return false;
-              });
-              
-              console.log(`🔌 [UI] Estado conexión SQL:`, connected);
-              
-              if (!connected) {
-                console.warn(`⚠️ [UI] SQL desconectado, abortando borrado`);
-                toast({ title: t('sqlDisconnected','SQL Desconectado'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
-                return;
-              }
-              
               setShowConfirmDeleteSQL(false);
               setShowDeleteSQLProgress(true);
-              
-              console.log(`🗑️ [UI] Llamando a deleteSQLByYear(${selectedYear})...`);
               const result = await deleteSQLByYear(selectedYear);
-              console.log(`✅ [UI] Resultado de deleteSQLByYear:`, result);
-              
               if (result) {
-                console.log(`🔄 [UI] Actualizando contadores...`);
                 await countGradesByYear(selectedYear);
                 await countAllGrades();
-                console.log(`✅ [UI] Borrado completado exitosamente`);
                 toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
-              } else {
-                console.warn(`⚠️ [UI] deleteSQLByYear retornó false`);
               }
             } catch (e) {
-              console.error(`❌ [UI] Error en proceso de borrado:`, e);
               toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
             } finally {
               setTimeout(() => setShowDeleteSQLProgress(false), 1200);
