@@ -61,14 +61,14 @@ export interface ActivityRecord {
 const backend = () => (isSupabaseEnabled() ? supabaseSQL : sqlDB);
 const sqlDatabase = {
   testConnection: () => backend().testConnection(),
-  insertGrades: (grades: GradeRecord[]) => backend().insertGrades(grades as any),
+  insertGrades: (grades: GradeRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) => backend().insertGrades(grades as any, onProgress),
   deleteGradesByYear: (year: number) => backend().deleteGradesByYear(year),
   clearAllData: () => backend().clearAllData(),
   countGradesByYear: (year: number) => backend().countGradesByYear(year),
   countAllGrades: () => backend().countAllGrades(),
   getGradesByYear: (year: number) => backend().getGradesByYear(year),
   // actividades
-  insertActivities: (activities: ActivityRecord[]) => (backend() as any).insertActivities(activities),
+  insertActivities: (activities: ActivityRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) => (backend() as any).insertActivities(activities, onProgress),
   getActivitiesByYear: (year: number) => (backend() as any).getActivitiesByYear(year),
   deleteActivitiesByYear: (year: number) => (backend() as any).deleteActivitiesByYear(year)
 };
@@ -83,6 +83,7 @@ export function useGradesSQL() {
   const [gradesCount, setGradesCount] = useState<{ year: number; count: number } | null>(null);
   const [totalGrades, setTotalGrades] = useState<number>(0);
   const startTimeRef = useRef<number>(0);
+  const lastUploadUpdateRef = useRef<number>(0); // Para throttling de UI updates
 
   // Suscribirse a cambios de estado SQL global
   useEffect(() => {
@@ -181,8 +182,12 @@ export function useGradesSQL() {
   }, []);
 
   const uploadGradesToSQL = useCallback(async (grades: GradeRecord[]) => {
+    // Versión ultra-rápida: lotes grandes adaptativos, concurrencia controlada (igual que asistencia)
+    if (!grades || grades.length === 0) return true;
     if (isUploading) return false;
     setIsUploading(true);
+    
+    const startTime = Date.now();
     
     try {
       // Conectar si no está conectado
@@ -190,9 +195,21 @@ export function useGradesSQL() {
         await checkConnection();
       }
       
-      const batchSize = 100;
-      let success = 0, errors = 0;
-      const startTime = Date.now();
+      let success = 0, errors = 0, processed = 0;
+      
+      // Parámetros adaptativos (igual que asistencia)
+      const useSupabase = isSupabaseEnabled();
+      const BATCH = useSupabase ? 20000 : 5000; // lotes grandes para minimizar llamadas
+      const CONCURRENCY = useSupabase ? 4 : 1; // supabase tolera más concurrencia
+      const LOG_EVERY_MS = 600; // reducir spam de logs
+      const MAX_LOGS = 120; // mantener liviano el modal
+      
+      const pushLog = (prev: UploadProgress | null, msg: string): string[] => {
+        if (!prev) return [msg];
+        const next = [...prev.logs, msg];
+        if (next.length > MAX_LOGS) next.splice(0, next.length - MAX_LOGS);
+        return next;
+      };
       
       setUploadProgress({
         current: 0,
@@ -205,68 +222,82 @@ export function useGradesSQL() {
         elapsedTime: 0
       });
 
-      await new Promise(resolve => setTimeout(resolve, 500));
+      // Breve respiro para render inicial
+      await new Promise(resolve => setTimeout(resolve, 150));
 
       setUploadProgress(prev => prev && {
         ...prev,
         phase: 'procesando',
-        logs: [...prev.logs, '📤 Iniciando carga de calificaciones...']
+        logs: pushLog(prev, `⚡ Carga de calificaciones iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY} (${useSupabase ? 'Supabase' : 'IndexedDB'})`)
       });
 
-      // Procesar en lotes
-      for (let i = 0; i < grades.length; i += batchSize) {
-        const batch = grades.slice(i, i + batchSize);
-        
-        try {
-          await sqlDatabase.insertGrades(batch);
-          success += batch.length;
-          
-          setUploadProgress(prev => prev && {
-            ...prev,
-            current: i + batch.length,
-            success,
-            logs: [...prev.logs, `✅ Lote ${Math.floor(i/batchSize) + 1}: ${batch.length} calificaciones`],
-            elapsedTime: Date.now() - startTime
-          });
-        } catch (e: any) {
-          errors += batch.length;
-          setUploadProgress(prev => prev && {
-            ...prev,
-            current: i + batch.length,
-            errors,
-            logs: [...prev.logs, `❌ Error en lote ${Math.floor(i/batchSize) + 1}: ${e.message}`],
-            elapsedTime: Date.now() - startTime
-          });
+      // Helpers de chunking y pool de concurrencia
+      const chunks: GradeRecord[][] = [];
+      for (let i = 0; i < grades.length; i += BATCH) chunks.push(grades.slice(i, i + BATCH));
+
+      let nextChunkIdx = 0;
+      const runOne = async (workerId: number) => {
+        while (true) {
+          const idx = nextChunkIdx++;
+          if (idx >= chunks.length) return;
+          const batch = chunks[idx];
+          try {
+            await sqlDatabase.insertGrades(batch, (progress) => {
+              // Capturar progreso interno pero no actualizar UI aquí (demasiado frecuente)
+            });
+            success += batch.length;
+          } catch (e: any) {
+            console.error(`Worker ${workerId} error en lote ${idx}:`, e);
+            errors += batch.length;
+          } finally {
+            processed += batch.length;
+            const now = Date.now();
+            // Throttle UI updates
+            if (now - (lastUploadUpdateRef.current || 0) > LOG_EVERY_MS || processed === grades.length) {
+              lastUploadUpdateRef.current = now;
+              const loteMsg = `✔️ Lote ${idx + 1}/${chunks.length}: ${batch.length} regs (ok: ${success}, err: ${errors})`;
+              setUploadProgress(prev => prev && ({
+                ...prev,
+                current: processed,
+                success,
+                errors,
+                elapsedTime: now - startTime,
+                logs: pushLog(prev, loteMsg)
+              }));
+              // Ceder un micro-respiro al event loop
+              await new Promise(r => setTimeout(r, 0));
+            }
+          }
         }
+      };
 
-        // Simular progreso
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
+      // Ejecutar el pool de workers concurrentes
+      const workers: Promise<void>[] = [];
+      for (let w = 0; w < CONCURRENCY; w++) workers.push(runOne(w));
+      await Promise.all(workers);
 
-      // Finalizar
-      setUploadProgress(prev => prev && {
+      setUploadProgress(prev => prev && ({
         ...prev,
         phase: 'completado',
         current: grades.length,
         elapsedTime: Date.now() - startTime,
-        logs: [...prev.logs, `✅ Carga completada: ${success} ok, ${errors} errores`]
-      });
+        logs: pushLog(prev, `✅ Carga completada: ${success} ok, ${errors} errores`)
+      }));
 
       // Actualizar contadores y conectar
       const currentYear = new Date().getFullYear();
       await updateCountersAfterUpload(currentYear);
       setIsConnected(true);
 
-      // Guardar snapshot enriquecido para precarga de Estadísticas: aprobados, reprobados, promedio global
+      // Guardar snapshot enriquecido para precarga de Estadísticas
       try {
-        // Obtener calificaciones del año para computar KPIs inmediatamente
-        const { grades } = await sqlDatabase.getGradesByYear(currentYear);
+        const { grades: yearGrades } = await sqlDatabase.getGradesByYear(currentYear);
         let approvedCount = 0;
         let failedCount = 0;
         let sumPct = 0;
         let n = 0;
         const pass = getGradingConfig().passPercent ?? 60;
-        for (const g of grades as any[]) {
+        for (const g of yearGrades as any[]) {
           const raw = typeof g.score === 'number' ? g.score : (typeof g.grade === 'number' ? g.grade : undefined);
           if (raw == null) continue;
           const pct = raw <= 1 ? raw * 100 : Number(raw);
@@ -277,42 +308,43 @@ export function useGradesSQL() {
         const overallAvgPct = n > 0 ? (sumPct / n) : undefined;
         writeKPIsSnapshot(currentYear, {
           year: currentYear,
-          approvedCount,
-          failedCount,
+          lastUpdated: Date.now(),
           overallAvgPct,
+          approvedCount,
+          failedCount
         });
       } catch {}
 
-      // Disparar evento para otras pestañas
-      window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
-        detail: { 
-          year: currentYear, 
-          gradesAdded: success,
-          totalGrades: success 
-        }
-      }));
+      // Avisar al componente padre
+      try {
+        window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
+          detail: {
+            year: currentYear,
+            gradesAdded: success,
+            totalGrades: success
+          }
+        }));
+      } catch {}
 
       toast({
-        title: 'Carga SQL completada',
-        description: `${success} calificaciones subidas`,
-        variant: 'default'
+        title: 'Calificaciones guardadas',
+        description: `${success} calificaciones subidas exitosamente${errors > 0 ? `, ${errors} errores` : ''}`,
+        variant: errors > 0 ? 'destructive' : 'default'
       });
-
       return true;
     } catch (e: any) {
       setUploadProgress(prev => prev && {
         ...prev,
         phase: 'error',
-        logs: [...prev.logs, `❌ ${e?.message || 'Error en carga'}`],
-        elapsedTime: Date.now() - startTimeRef.current
+        logs: [...(prev?.logs || []), `❌ Error: ${e?.message || 'Error desconocido'}`],
+        elapsedTime: Date.now() - startTime
       });
-
+      
       toast({
-        title: 'Error en carga SQL',
-        description: e?.message || 'Revisa la conexión y el archivo',
+        title: 'Error al subir calificaciones',
+        description: e?.message || 'Error desconocido',
         variant: 'destructive'
       });
-
       return false;
     } finally {
       setIsUploading(false);
@@ -415,8 +447,9 @@ export function useGradesSQL() {
       console.log(`🗑️ [HOOK] Llamando a endpoint API para borrar año ${year}...`);
 
       let res: any = null;
-      let apiEndpointError: Error | null = null;
+      let usedFallback = false;
 
+      // Intentar primero el endpoint API (si existe)
       try {
         const response = await fetch('/api/admin/delete-grades', {
           method: 'POST',
@@ -436,39 +469,37 @@ export function useGradesSQL() {
             afterCount: apiResult.afterCount
           };
         } else {
-          let errorMessage = 'Error en el endpoint API';
-          try {
-            const errorData = await response.json();
-            if (errorData?.error) errorMessage = String(errorData.error);
-          } catch (parseErr) {
-            console.warn('⚠️ [HOOK] No se pudo parsear respuesta de error del endpoint delete-grades:', parseErr);
-          }
-          apiEndpointError = new Error(errorMessage);
-          throw apiEndpointError;
+          // Endpoint existe pero falló - usar fallback
+          console.warn(`⚠️ [HOOK] Endpoint API respondió con error, usando fallback directo...`);
+          usedFallback = true;
         }
       } catch (apiError: any) {
-        apiEndpointError = apiEndpointError || (apiError instanceof Error ? apiError : new Error(String(apiError)));
-        console.error(`❌ [HOOK] Error en endpoint API, fallback a método directo:`, apiEndpointError);
+        // Endpoint no existe o error de red - usar fallback silenciosamente
+        console.log(`ℹ️ [HOOK] Endpoint API no disponible, usando método directo...`);
+        usedFallback = true;
       }
 
-      if (!res) {
+      // Si el endpoint API no funcionó, usar método directo
+      if (!res || usedFallback) {
         try {
+          console.log(`🔄 [HOOK] Usando método directo deleteGradesByYear...`);
           res = await sqlDatabase.deleteGradesByYear(year);
-          if (apiEndpointError) {
+          
+          if (usedFallback) {
             setDeleteProgress(prev => prev && ({
               ...prev,
-              logs: [...prev.logs, '⚠️ Endpoint admin falló, se utilizó fallback directo']
+              logs: [...prev.logs, 'ℹ️ Usando método directo de borrado']
             }));
           }
         } catch (fallbackError: any) {
-          console.error('❌ [HOOK] Fallback directo también falló:', fallbackError);
-          throw (fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError)));
+          console.error('❌ [HOOK] Error en método directo:', fallbackError);
+          throw new Error(`Error al eliminar calificaciones: ${fallbackError?.message || 'Error desconocido'}`);
         }
       }
 
+      // Verificar resultado
       if (!res || res.success === false) {
-        const message = apiEndpointError?.message || 'No se pudieron eliminar las calificaciones';
-        throw new Error(message);
+        throw new Error('No se pudieron eliminar las calificaciones correctamente');
       }
 
       console.log(`✅ [HOOK] Resultado final de borrado:`, res);

@@ -344,6 +344,27 @@ export default function Configuration() {
 
     const lines = cleanText.split('\n').filter(l => l.trim());
     
+    // 🔧 DETECTAR DELIMITADOR AUTOMÁTICAMENTE
+    const detectDelimiter = (line: string): string => {
+      const delimiters = [';', ',', '\t', '|'];
+      let maxCount = 0;
+      let bestDelimiter = ',';
+      
+      for (const delim of delimiters) {
+        const count = line.split(delim).length - 1;
+        if (count > maxCount) {
+          maxCount = count;
+          bestDelimiter = delim;
+        }
+      }
+      
+      return bestDelimiter;
+    };
+    
+    // Detectar delimitador de la primera línea
+    const delimiter = lines.length > 0 ? detectDelimiter(lines[0]) : ',';
+    console.log(`🔧 Delimitador CSV detectado: "${delimiter}" (${delimiter === ';' ? 'punto y coma' : delimiter === ',' ? 'coma' : delimiter === '\t' ? 'tabulador' : 'otro'})`);
+    
     // Parser CSV mejorado que maneja comillas y caracteres especiales
     const parseCSVLine = (line: string): string[] => {
       const result: string[] = [];
@@ -365,8 +386,8 @@ export default function Configuration() {
             inQuotes = !inQuotes;
             i++;
           }
-        } else if (char === ',' && !inQuotes) {
-          // Separador de columna
+        } else if (char === delimiter && !inQuotes) {
+          // Separador de columna (usa el delimitador detectado)
           result.push(current.trim());
           current = '';
           i++;
@@ -500,6 +521,17 @@ export default function Configuration() {
       
       // Función helper mejorada para obtener valores
       const get = (obj: any, keys: string[]): string => {
+        // Primero intentar coincidencia exacta (case-insensitive)
+        for (const searchKey of keys) {
+          const exactKey = Object.keys(obj).find(k => 
+            String(k).toLowerCase().trim() === searchKey.toLowerCase()
+          );
+          if (exactKey && obj[exactKey]) {
+            return String(obj[exactKey]).trim();
+          }
+        }
+        
+        // Si no hay coincidencia exacta, intentar con includes()
         const key = Object.keys(obj).find(k => 
           keys.some(searchKey => 
             String(k).toLowerCase().trim().includes(searchKey.toLowerCase())
@@ -510,6 +542,53 @@ export default function Configuration() {
       };
       
       console.log(`🔍 Procesando ${rows.length} filas...`);
+      console.log(`📚 Contexto del sistema:`);
+      console.log(`  - Año seleccionado: ${year}`);
+      console.log(`  - ${courses.length} cursos disponibles`);
+      console.log(`  - ${students.length} estudiantes disponibles`);
+      console.log(`  - ${subjects.length} asignaturas disponibles`);
+      
+      // 🚨 DIAGNÓSTICO: Ver headers reales del CSV
+      if (rows.length > 0) {
+        console.log(`🔬 HEADERS DEL CSV (primera fila):`, Object.keys(rows[0]));
+        console.log(`🔬 VALORES DE LA PRIMERA FILA:`, rows[0]);
+        console.log(`🔬 VALORES DE LA SEGUNDA FILA:`, rows[1]);
+      }
+      
+      if (courses.length === 0) {
+        console.error('❌ ERROR CRÍTICO: No hay cursos registrados para el año', year);
+        toast({
+          title: 'Error: Sin cursos',
+          description: `No hay cursos registrados para el año ${year}. Crea cursos primero.`,
+          variant: 'destructive'
+        });
+        setShowSQLModal(false);
+        return;
+      }
+      
+      if (students.length === 0) {
+        console.error('❌ ERROR CRÍTICO: No hay estudiantes registrados para el año', year);
+        toast({
+          title: 'Error: Sin estudiantes',
+          description: `No hay estudiantes registrados para el año ${year}. Importa estudiantes primero.`,
+          variant: 'destructive'
+        });
+        setShowSQLModal(false);
+        return;
+      }
+      
+      console.log(`📋 Primeros 3 cursos:`, courses.slice(0, 3).map((c: any) => c.name));
+      console.log(`👨‍🎓 Primeros 3 estudiantes:`, students.slice(0, 3).map((s: any) => s.name));
+      
+      // Para cargas masivas +100K, mostrar progreso y permitir que el navegador respire
+      if (rows.length > 100000) {
+        console.log(`⚡ [CARGA MASIVA] Detectadas ${rows.length} filas. Activando modo optimizado...`);
+        toast({
+          title: 'Carga masiva detectada',
+          description: `Procesando ${rows.length.toLocaleString()} registros. Esto puede tomar varios minutos...`,
+          duration: 5000
+        });
+      }
 
       // 1) Preproceso: normalizar filas y agrupar por actividad base (día/tipo/asignatura/curso/sección + hint opcional)
       type RowInfo = {
@@ -529,8 +608,17 @@ export default function Configuration() {
       const groups = new Map<string, { baseKey: string; rows: RowInfo[] }>();
       const rowErrors: string[] = [];
 
-      rows.forEach((row: any, index: number) => {
-        const rowNumber = index + 2;
+      // Procesar filas con liberación de event loop para evitar congelamiento del navegador
+      const BATCH_PROCESS_SIZE = 1000; // Procesar 1000 filas antes de liberar el event loop
+      
+      for (let batchStart = 0; batchStart < rows.length; batchStart += BATCH_PROCESS_SIZE) {
+        const batchEnd = Math.min(batchStart + BATCH_PROCESS_SIZE, rows.length);
+        const batchRows = rows.slice(batchStart, batchEnd);
+        
+        // Procesar el batch
+        batchRows.forEach((row: any, batchIndex: number) => {
+          const index = batchStart + batchIndex;
+          const rowNumber = index + 2;
         // Campos base
         const nombre = get(row, ['nombre', 'name', 'estudiante', 'student', 'alumno']);
         const rut = get(row, ['rut', 'id', 'cedula', 'identificacion']);
@@ -545,11 +633,21 @@ export default function Configuration() {
 
         if (index < 3) {
           console.log(`📝 Fila ${rowNumber}:`, { nombre, rut, curso, seccion, asignatura, fecha, tipo, nota, profesor, titleHintRaw });
+          console.log(`📋 Headers del CSV:`, Object.keys(row));
+          console.log(`📋 Valores completos de la fila:`, row);
         }
 
         // Validaciones básicas
-        if (!nombre && !rut) { rowErrors.push(`Fila ${rowNumber}: Falta Nombre o RUT`); return; }
-        if (!curso || !asignatura || !nota) { rowErrors.push(`Fila ${rowNumber}: Falta Curso/Asignatura/Nota`); return; }
+        if (!nombre && !rut) { 
+          if (index < 5) console.log(`❌ Fila ${rowNumber}: Falta Nombre o RUT`); 
+          rowErrors.push(`Fila ${rowNumber}: Falta Nombre o RUT`); 
+          return; 
+        }
+        if (!curso || !asignatura || !nota) { 
+          if (index < 5) console.log(`❌ Fila ${rowNumber}: Falta Curso=${curso}, Asignatura=${asignatura}, Nota=${nota}`); 
+          rowErrors.push(`Fila ${rowNumber}: Falta Curso/Asignatura/Nota`); 
+          return; 
+        }
 
         // Nota → 0..100 (robusto)
         const notaStrOrig = String(nota).trim();
@@ -630,7 +728,20 @@ export default function Configuration() {
 
         if (!groups.has(baseKey)) groups.set(baseKey, { baseKey, rows: [] });
         groups.get(baseKey)!.rows.push(info);
-      });
+        });
+        
+        // Liberar el event loop cada BATCH_PROCESS_SIZE filas para evitar congelamiento
+        if (batchEnd < rows.length) {
+          // Mostrar progreso
+          if (batchEnd % 10000 === 0 || batchEnd === rows.length) {
+            console.log(`📊 Procesadas ${batchEnd}/${rows.length} filas (${((batchEnd/rows.length)*100).toFixed(1)}%)`);
+          }
+          // Pequeña pausa para liberar el navegador
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+      
+      console.log(`✅ Todas las ${rows.length} filas procesadas`);
 
       // 2) Para cada grupo base, crear instancias secuenciales por ocurrencia (i1, i2, ...)
       const grades: any[] = [];
@@ -696,14 +807,34 @@ export default function Configuration() {
       });
 
       if (rowErrors.length) {
-        console.warn(`⚠️ Filas con error: ${rowErrors.length}`, rowErrors.slice(0, 10));
+        console.warn(`⚠️ Filas con error: ${rowErrors.length}`);
+        console.warn(`📋 Primeros 10 errores:`, rowErrors.slice(0, 10));
       }
       console.log(`✅ ${grades.length} calificaciones procesadas correctamente`);
       console.log(`🫧 ${activities.length} actividades generadas`);
+      
+      if (grades.length === 0) {
+        toast({
+          title: 'No se procesaron calificaciones',
+          description: `No se pudieron procesar las calificaciones. Errores: ${rowErrors.length}. Revisa la consola para más detalles.`,
+          variant: 'destructive'
+        });
+        setShowSQLModal(false);
+        return;
+      }
 
       // 3) Enviar a SQL: primero actividades, luego calificaciones
-      if (activities.length) { await uploadActivitiesToSQL(activities as any); }
-      if (grades.length) { await uploadGradesToSQL(grades as any); }
+      console.log(`📤 Enviando ${activities.length} actividades y ${grades.length} calificaciones a SQL...`);
+      
+      // Enviar directamente sin chunking en el componente - el hook maneja la optimización
+      if (activities.length > 0) {
+        await uploadActivitiesToSQL(activities as any);
+      }
+      
+      if (grades.length > 0) {
+        await uploadGradesToSQL(grades as any);
+      }
+      
       try { window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { year: selectedYear, added: activities.length } })); } catch {}
       toast({
         title: rowErrors.length ? 'Carga parcial completada' : 'Carga completada',

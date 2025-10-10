@@ -120,7 +120,7 @@ export class SQLDatabaseService {
   }
 
 
-  async insertGrades(grades: GradeRecord[]) {
+  async insertGrades(grades: GradeRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) {
     const client = this.connect();
     if (!client) throw new Error('Supabase no configurado');
     
@@ -143,6 +143,7 @@ export class SQLDatabaseService {
       created_at: g.createdAt,
       updated_at: g.updatedAt,
     });
+    
     // Filtro de seguridad: mantener solo claves válidas snake_case
     const allowedKeys = new Set([
       'id', 'test_id', 'student_id', 'student_name', 'score', 'course_id', 'section_id',
@@ -151,19 +152,30 @@ export class SQLDatabaseService {
     const sanitize = (obj: any) => Object.fromEntries(Object.entries(obj).filter(([k]) => allowedKeys.has(k)));
 
     let totalInserted = 0;
-    // Upsert por lotes de 1000
-    const batchSize = 1000;
+    let totalErrors = 0;
+    
+    // ⚡ OPTIMIZACIÓN PARA CARGAS MASIVAS +100K:
+    // Lotes más pequeños para evitar timeouts de Vercel (10s límite en plan gratuito)
+    const batchSize = grades.length > 100000 ? 250 : grades.length > 50000 ? 400 : grades.length > 10000 ? 600 : 1000;
+    const delayBetweenBatches = grades.length > 100000 ? 150 : grades.length > 50000 ? 100 : grades.length > 10000 ? 50 : 0; // ms
+    const maxRetries = 3;
+    
+    const totalBatches = Math.ceil(grades.length / batchSize);
+    console.log(`🎯 [SQL DATABASE] Configuración optimizada para ${grades.length} registros:`);
+    console.log(`📦 ${totalBatches} lotes de ${batchSize} registros cada uno`);
+    console.log(`⏱️ Delay entre lotes: ${delayBetweenBatches}ms`);
+    console.log(`🔄 Reintentos máximos por lote: ${maxRetries}`);
+    
     for (let i = 0; i < grades.length; i += batchSize) {
+      const currentBatch = Math.floor(i / batchSize) + 1;
       const raw = grades.slice(i, i + batchSize).map(mapGrade);
       const batch = raw.map(sanitize);
       
-      console.log(`📦 [SQL DATABASE] Procesando lote ${Math.floor(i/batchSize) + 1}: ${batch.length} registros`);
+      console.log(`📦 [SQL DATABASE] Procesando lote ${currentBatch}/${totalBatches}: ${batch.length} registros`);
       
       if (i === 0 && batch.length > 0) {
         try {
-          // Log de diagnóstico: confirma claves snake_case que se envían a Supabase
           console.log('[SQL] Upsert grades payload sample keys:', Object.keys(batch[0]));
-          console.log('[SQL] Upsert grades payload sample data:', JSON.stringify(batch[0], null, 2));
           const hasCamel = Object.keys(batch[0]).some(k => /[A-Z]/.test(k));
           if (hasCamel) {
             console.warn('[SQL] Advertencia: payload de grades contenía claves camelCase; se depuraron a snake_case');
@@ -171,19 +183,105 @@ export class SQLDatabaseService {
         } catch {}
       }
       
-      const { error, count } = await client.from('grades').upsert(batch, { onConflict: 'id', count: 'exact' });
-      if (error) {
-        console.error(`❌ [SQL DATABASE] Error en lote ${Math.floor(i/batchSize) + 1}:`, error);
-        throw error;
+      // Procesar lote con reintentos
+      let retryCount = 0;
+      let batchSuccess = false;
+      let batchInserted = 0;
+      
+      while (retryCount <= maxRetries && !batchSuccess) {
+        try {
+          const { error, count } = await client.from('grades').upsert(batch, { onConflict: 'id', count: 'exact' });
+          
+          if (error) {
+            retryCount++;
+            console.warn(`⚠️ [SQL DATABASE] Error en lote ${currentBatch}, intento ${retryCount}/${maxRetries + 1}:`, error.message);
+            
+            if (retryCount > maxRetries) {
+              console.error(`❌ [SQL DATABASE] Lote ${currentBatch} falló después de ${maxRetries} reintentos`);
+              totalErrors += batch.length;
+              
+              // Intentar procesar en sub-lotes más pequeños como último recurso
+              if (batch.length > 50) {
+                console.log(`🔄 [SQL DATABASE] Intentando dividir lote ${currentBatch} en sub-lotes de 50 registros...`);
+                const subBatchSize = 50;
+                for (let j = 0; j < batch.length; j += subBatchSize) {
+                  const subBatch = batch.slice(j, j + subBatchSize);
+                  try {
+                    const { error: subError, count: subCount } = await client.from('grades').upsert(subBatch, { onConflict: 'id', count: 'exact' });
+                    if (!subError) {
+                      const subInserted = subCount || subBatch.length;
+                      batchInserted += subInserted;
+                      totalErrors -= subBatch.length; // Recuperar del error
+                      console.log(`✅ [SQL DATABASE] Sub-lote ${Math.floor(j/subBatchSize) + 1} exitoso: ${subInserted} registros`);
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 25)); // Pausa entre sub-lotes
+                  } catch (subErr) {
+                    console.error(`❌ [SQL DATABASE] Sub-lote falló:`, subErr);
+                  }
+                }
+              }
+              break;
+            } else {
+              // Esperar antes del reintento con backoff exponencial
+              const backoffDelay = Math.min(1000 * Math.pow(2, retryCount - 1), 5000);
+              console.log(`⏳ [SQL DATABASE] Esperando ${backoffDelay}ms antes del reintento...`);
+              await new Promise(resolve => setTimeout(resolve, backoffDelay));
+            }
+          } else {
+            batchInserted = count || batch.length;
+            totalInserted += batchInserted;
+            batchSuccess = true;
+            console.log(`✅ [SQL DATABASE] Lote ${currentBatch}/${totalBatches} completado: ${batchInserted} registros insertados`);
+          }
+        } catch (batchError: any) {
+          retryCount++;
+          console.error(`💥 [SQL DATABASE] Error crítico en lote ${currentBatch}, intento ${retryCount}:`, batchError.message);
+          
+          if (retryCount > maxRetries) {
+            totalErrors += batch.length;
+            console.error(`❌ [SQL DATABASE] Lote ${currentBatch} abandonado después de ${maxRetries} reintentos`);
+            break;
+          }
+          
+          // Backoff exponencial para errores críticos
+          const backoffDelay = Math.min(2000 * Math.pow(2, retryCount - 1), 8000);
+          await new Promise(resolve => setTimeout(resolve, backoffDelay));
+        }
       }
       
-      const batchInserted = count || batch.length;
-      totalInserted += batchInserted;
-      console.log(`✅ [SQL DATABASE] Lote ${Math.floor(i/batchSize) + 1} completado: ${batchInserted} registros insertados`);
+      // Callback de progreso con métricas detalladas
+      if (onProgress) {
+        const processed = Math.min(i + batchSize, grades.length);
+        const successRate = processed > 0 ? ((processed - totalErrors) / processed) * 100 : 0;
+        
+        onProgress({
+          processed,
+          total: grades.length,
+          currentBatch,
+          totalBatches,
+          errors: totalErrors,
+          successRate
+        });
+      }
+      
+      // Delay entre lotes para evitar rate limiting y timeouts
+      if (delayBetweenBatches > 0 && currentBatch < totalBatches) {
+        await new Promise(resolve => setTimeout(resolve, delayBetweenBatches));
+      }
     }
     
-    console.log(`✅ [SQL DATABASE] insertGrades completado: ${totalInserted} registros insertados total`);
-    return { success: true, logs: [`📤 Insertados ${totalInserted} registros en Supabase`] };
+    const successRate = grades.length > 0 ? ((totalInserted / grades.length) * 100) : 0;
+    console.log(`✅ [SQL DATABASE] insertGrades completado:`);
+    console.log(`📊 Total insertados: ${totalInserted}/${grades.length} (${successRate.toFixed(1)}%)`);
+    console.log(`❌ Total errores: ${totalErrors}`);
+    
+    return { 
+      success: totalErrors === 0, 
+      logs: [
+        `📤 Insertados ${totalInserted}/${grades.length} registros (${successRate.toFixed(1)}% éxito)`,
+        totalErrors > 0 ? `❌ ${totalErrors} errores encontrados` : `✅ Procesamiento completamente exitoso`
+      ] 
+    };
   }
 
   async getGradesByYear(year: number) {
@@ -416,11 +514,28 @@ declare module './sql-database' {
   }
 }
 
-SQLDatabaseService.prototype.insertActivities = async function(activities: ActivityRecord[]) {
+SQLDatabaseService.prototype.insertActivities = async function(activities: ActivityRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) {
   const client = this.connect();
   if (!client) throw new Error('Supabase no configurado');
-  const batchSize = 1000;
+  
+  console.log(`📤 [SQL DATABASE] insertActivities iniciado con ${activities.length} registros`);
+  
+  let totalInserted = 0;
+  let totalErrors = 0;
+  
+  // ⚡ OPTIMIZACIÓN PARA CARGAS MASIVAS DE ACTIVIDADES:
+  const batchSize = activities.length > 100000 ? 250 : activities.length > 50000 ? 400 : activities.length > 10000 ? 600 : 1000;
+  const delayBetweenBatches = activities.length > 100000 ? 150 : activities.length > 50000 ? 100 : activities.length > 10000 ? 50 : 0;
+  const maxRetries = 3;
+  
+  const totalBatches = Math.ceil(activities.length / batchSize);
+  console.log(`🎯 [SQL DATABASE] Configuración optimizada para ${activities.length} actividades:`);
+  console.log(`📦 ${totalBatches} lotes de ${batchSize} registros cada uno`);
+  console.log(`⏱️ Delay entre lotes: ${delayBetweenBatches}ms`);
+  
   for (let i = 0; i < activities.length; i += batchSize) {
+    const currentBatch = Math.floor(i / batchSize) + 1;
+    
     // Mapear a snake_case y sanitizar claves permitidas para evitar fugas camelCase
     const raw = activities.slice(i, i + batchSize).map(a => ({
       id: a.id,
@@ -439,12 +554,16 @@ SQLDatabaseService.prototype.insertActivities = async function(activities: Activ
       assigned_by_name: a.assignedByName ?? null,
       year: a.year,
     }));
+    
     const allowedKeys = new Set([
       'id','task_type','title','subject_id','subject_name','course_id','section_id',
       'created_at','start_at','open_at','due_date','status','assigned_by_id','assigned_by_name','year'
     ]);
     const sanitize = (obj: any) => Object.fromEntries(Object.entries(obj).filter(([k]) => allowedKeys.has(k)));
     const batch = raw.map(sanitize);
+    
+    console.log(`📦 [SQL DATABASE] Procesando lote de actividades ${currentBatch}/${totalBatches}: ${batch.length} registros`);
+    
     if (i === 0 && batch.length > 0) {
       try {
         console.log('[SQL] Upsert activities payload sample keys:', Object.keys(batch[0]));
@@ -452,10 +571,103 @@ SQLDatabaseService.prototype.insertActivities = async function(activities: Activ
         if (hasCamel) console.warn('[SQL] Advertencia: payload de activities contenía claves camelCase; se depuraron a snake_case');
       } catch {}
     }
-    const { error } = await client.from('activities').upsert(batch, { onConflict: 'id' });
-    if (error) throw error;
+    
+    // Procesar lote con reintentos
+    let retryCount = 0;
+    let batchSuccess = false;
+    let batchInserted = 0;
+    
+    while (retryCount <= maxRetries && !batchSuccess) {
+      try {
+        const { error, count } = await client.from('activities').upsert(batch, { onConflict: 'id', count: 'exact' });
+        
+        if (error) {
+          retryCount++;
+          console.warn(`⚠️ [SQL DATABASE] Error en lote de actividades ${currentBatch}, intento ${retryCount}/${maxRetries + 1}:`, error.message);
+          
+          if (retryCount > maxRetries) {
+            console.error(`❌ [SQL DATABASE] Lote de actividades ${currentBatch} falló después de ${maxRetries} reintentos`);
+            totalErrors += batch.length;
+            
+            // Sub-lotes como último recurso
+            if (batch.length > 50) {
+              console.log(`🔄 [SQL DATABASE] Dividiendo lote ${currentBatch} en sub-lotes...`);
+              const subBatchSize = 50;
+              for (let j = 0; j < batch.length; j += subBatchSize) {
+                const subBatch = batch.slice(j, j + subBatchSize);
+                try {
+                  const { error: subError, count: subCount } = await client.from('activities').upsert(subBatch, { onConflict: 'id', count: 'exact' });
+                  if (!subError) {
+                    const subInserted = subCount || subBatch.length;
+                    batchInserted += subInserted;
+                    totalErrors -= subBatch.length;
+                    console.log(`✅ [SQL DATABASE] Sub-lote de actividades ${Math.floor(j/subBatchSize) + 1} exitoso: ${subInserted} registros`);
+                  }
+                  await new Promise(resolve => setTimeout(resolve, 25));
+                } catch (subErr) {
+                  console.error(`❌ [SQL DATABASE] Sub-lote de actividades falló:`, subErr);
+                }
+              }
+            }
+            break;
+          } else {
+            const backoffDelay = Math.min(1000 * Math.pow(2, retryCount - 1), 5000);
+            console.log(`⏳ [SQL DATABASE] Esperando ${backoffDelay}ms antes del reintento...`);
+            await new Promise(resolve => setTimeout(resolve, backoffDelay));
+          }
+        } else {
+          batchInserted = count || batch.length;
+          totalInserted += batchInserted;
+          batchSuccess = true;
+          console.log(`✅ [SQL DATABASE] Lote de actividades ${currentBatch}/${totalBatches} completado: ${batchInserted} registros insertados`);
+        }
+      } catch (batchError: any) {
+        retryCount++;
+        console.error(`💥 [SQL DATABASE] Error crítico en lote de actividades ${currentBatch}, intento ${retryCount}:`, batchError.message);
+        
+        if (retryCount > maxRetries) {
+          totalErrors += batch.length;
+          break;
+        }
+        
+        const backoffDelay = Math.min(2000 * Math.pow(2, retryCount - 1), 8000);
+        await new Promise(resolve => setTimeout(resolve, backoffDelay));
+      }
+    }
+    
+    // Callback de progreso
+    if (onProgress) {
+      const processed = Math.min(i + batchSize, activities.length);
+      const successRate = processed > 0 ? ((processed - totalErrors) / processed) * 100 : 0;
+      
+      onProgress({
+        processed,
+        total: activities.length,
+        currentBatch,
+        totalBatches,
+        errors: totalErrors,
+        successRate
+      });
+    }
+    
+    // Delay entre lotes
+    if (delayBetweenBatches > 0 && currentBatch < totalBatches) {
+      await new Promise(resolve => setTimeout(resolve, delayBetweenBatches));
+    }
   }
-  return { success: true, logs: [`📤 Insertadas ${activities.length} actividades en Supabase`] };
+  
+  const successRate = activities.length > 0 ? ((totalInserted / activities.length) * 100) : 0;
+  console.log(`✅ [SQL DATABASE] insertActivities completado:`);
+  console.log(`📊 Total insertadas: ${totalInserted}/${activities.length} (${successRate.toFixed(1)}%)`);
+  console.log(`❌ Total errores: ${totalErrors}`);
+  
+  return { 
+    success: totalErrors === 0, 
+    logs: [
+      `📤 Insertadas ${totalInserted}/${activities.length} actividades (${successRate.toFixed(1)}% éxito)`,
+      totalErrors > 0 ? `❌ ${totalErrors} errores encontrados` : `✅ Procesamiento completamente exitoso`
+    ] 
+  };
 };
 
 SQLDatabaseService.prototype.getActivitiesByYear = async function(year: number) {
@@ -528,13 +740,28 @@ declare module './sql-database' {
   }
 }
 
-SQLDatabaseService.prototype.insertAttendance = async function(records: AttendanceRecord[]) {
+SQLDatabaseService.prototype.insertAttendance = async function(records: AttendanceRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) {
   const client = this.connect();
   if (!client) throw new Error('Supabase no configurado');
-  // Lotes optimizados para máximo rendimiento.
-  // Nota: Supabase maneja bien 8k-20k en upsert dependiendo del tamaño del registro; usar 10k como valor seguro.
-  const batchSize = 10000;
+  
+  console.log(`📤 [SQL DATABASE] insertAttendance iniciado con ${records.length} registros`);
+  
+  let totalInserted = 0;
+  let totalErrors = 0;
+  
+  // ⚡ OPTIMIZACIÓN PARA CARGAS MASIVAS DE ASISTENCIA:
+  const batchSize = records.length > 100000 ? 250 : records.length > 50000 ? 400 : records.length > 10000 ? 600 : 1000;
+  const delayBetweenBatches = records.length > 100000 ? 150 : records.length > 50000 ? 100 : records.length > 10000 ? 50 : 0;
+  const maxRetries = 3;
+  
+  const totalBatches = Math.ceil(records.length / batchSize);
+  console.log(`🎯 [SQL DATABASE] Configuración optimizada para ${records.length} registros de asistencia:`);
+  console.log(`📦 ${totalBatches} lotes de ${batchSize} registros cada uno`);
+  console.log(`⏱️ Delay entre lotes: ${delayBetweenBatches}ms`);
+  
   for (let i = 0; i < records.length; i += batchSize) {
+    const currentBatch = Math.floor(i / batchSize) + 1;
+    
     const raw = records.slice(i, i + batchSize).map(r => ({
       id: r.id,
       date: r.date,
@@ -548,10 +775,14 @@ SQLDatabaseService.prototype.insertAttendance = async function(records: Attendan
       updated_at: r.updatedAt,
       year: r.year,
     }));
+    
     // Sanitizar: solo columnas snake_case válidas
     const allowed = new Set(['id','date','course_id','section_id','student_id','status','present','comment','created_at','updated_at','year']);
     const sanitize = (o: any) => Object.fromEntries(Object.entries(o).filter(([k]) => allowed.has(k)));
     const batch = raw.map(sanitize);
+    
+    console.log(`📦 [SQL DATABASE] Procesando lote de asistencia ${currentBatch}/${totalBatches}: ${batch.length} registros`);
+    
     if (i === 0 && batch.length > 0) {
       try {
         console.log('[SQL] Upsert attendance payload sample keys:', Object.keys(batch[0]));
@@ -559,13 +790,106 @@ SQLDatabaseService.prototype.insertAttendance = async function(records: Attendan
         if (hasCamel) console.warn('[SQL] Advertencia: payload de attendance tenía camelCase; se depuró a snake_case');
       } catch {}
     }
-    const { error } = await client.from('attendance').upsert(batch, { 
-      onConflict: 'id',
-      count: 'exact'
-    });
-    if (error) throw error;
+    
+    // Procesar lote con reintentos
+    let retryCount = 0;
+    let batchSuccess = false;
+    let batchInserted = 0;
+    
+    while (retryCount <= maxRetries && !batchSuccess) {
+      try {
+        const { error, count } = await client.from('attendance').upsert(batch, { 
+          onConflict: 'id',
+          count: 'exact'
+        });
+        
+        if (error) {
+          retryCount++;
+          console.warn(`⚠️ [SQL DATABASE] Error en lote de asistencia ${currentBatch}, intento ${retryCount}/${maxRetries + 1}:`, error.message);
+          
+          if (retryCount > maxRetries) {
+            console.error(`❌ [SQL DATABASE] Lote de asistencia ${currentBatch} falló después de ${maxRetries} reintentos`);
+            totalErrors += batch.length;
+            
+            // Sub-lotes como último recurso
+            if (batch.length > 50) {
+              console.log(`🔄 [SQL DATABASE] Dividiendo lote ${currentBatch} en sub-lotes...`);
+              const subBatchSize = 50;
+              for (let j = 0; j < batch.length; j += subBatchSize) {
+                const subBatch = batch.slice(j, j + subBatchSize);
+                try {
+                  const { error: subError, count: subCount } = await client.from('attendance').upsert(subBatch, { onConflict: 'id', count: 'exact' });
+                  if (!subError) {
+                    const subInserted = subCount || subBatch.length;
+                    batchInserted += subInserted;
+                    totalErrors -= subBatch.length;
+                    console.log(`✅ [SQL DATABASE] Sub-lote de asistencia ${Math.floor(j/subBatchSize) + 1} exitoso: ${subInserted} registros`);
+                  }
+                  await new Promise(resolve => setTimeout(resolve, 25));
+                } catch (subErr) {
+                  console.error(`❌ [SQL DATABASE] Sub-lote de asistencia falló:`, subErr);
+                }
+              }
+            }
+            break;
+          } else {
+            const backoffDelay = Math.min(1000 * Math.pow(2, retryCount - 1), 5000);
+            console.log(`⏳ [SQL DATABASE] Esperando ${backoffDelay}ms antes del reintento...`);
+            await new Promise(resolve => setTimeout(resolve, backoffDelay));
+          }
+        } else {
+          batchInserted = count || batch.length;
+          totalInserted += batchInserted;
+          batchSuccess = true;
+          console.log(`✅ [SQL DATABASE] Lote de asistencia ${currentBatch}/${totalBatches} completado: ${batchInserted} registros insertados`);
+        }
+      } catch (batchError: any) {
+        retryCount++;
+        console.error(`💥 [SQL DATABASE] Error crítico en lote de asistencia ${currentBatch}, intento ${retryCount}:`, batchError.message);
+        
+        if (retryCount > maxRetries) {
+          totalErrors += batch.length;
+          break;
+        }
+        
+        const backoffDelay = Math.min(2000 * Math.pow(2, retryCount - 1), 8000);
+        await new Promise(resolve => setTimeout(resolve, backoffDelay));
+      }
+    }
+    
+    // Callback de progreso
+    if (onProgress) {
+      const processed = Math.min(i + batchSize, records.length);
+      const successRate = processed > 0 ? ((processed - totalErrors) / processed) * 100 : 0;
+      
+      onProgress({
+        processed,
+        total: records.length,
+        currentBatch,
+        totalBatches,
+        errors: totalErrors,
+        successRate
+      });
+    }
+    
+    // Delay entre lotes
+    if (delayBetweenBatches > 0 && currentBatch < totalBatches) {
+      await new Promise(resolve => setTimeout(resolve, delayBetweenBatches));
+    }
   }
-  return { success: true, logs: [`📤 Insertados ${records.length} registros de asistencia en Supabase (optimizado)`] };
+  
+  const successRate = records.length > 0 ? ((totalInserted / records.length) * 100) : 0;
+  console.log(`✅ [SQL DATABASE] insertAttendance completado:`);
+  console.log(`📊 Total insertados: ${totalInserted}/${records.length} (${successRate.toFixed(1)}%)`);
+  console.log(`❌ Total errores: ${totalErrors}`);
+  
+  return { 
+    success: totalErrors === 0, 
+    logs: [
+      `📤 Insertados ${totalInserted}/${records.length} registros de asistencia (${successRate.toFixed(1)}% éxito)`,
+      totalErrors > 0 ? `❌ ${totalErrors} errores encontrados` : `✅ Procesamiento completamente exitoso`
+    ] 
+  };
 };
 
 SQLDatabaseService.prototype.getAttendanceByYear = async function(year: number) {
