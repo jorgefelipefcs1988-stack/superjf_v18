@@ -1,53 +1,151 @@
-# Solución: QuotaExceededError en Carga Masiva SQL
+# Solución: Quota Exceeded en Firebase Firestore (Plan Blaze)
 
-## 🚨 Problema Actualizado
+## 🚨 Problema
 ```
-QuotaExceededError: Failed to execute 'setItem' on 'Storage': 
-Setting the value of 'smart-student-sql-grades_backup' exceeded the quota.
+FirebaseError: [code=resource-exhausted]: Quota exceeded.
 ```
 
-**Análisis**: El backup automático estaba duplicando el uso de memoria, causando QuotaExceededError al intentar crear respaldos de datos ya grandes.
+**Contexto**: Error al usar Firebase SDK web incluso con plan Blaze activado.
 
-## ✅ Solución V2 Implementada
+## Causas Comunes
+1. **Reglas de seguridad mal configuradas** - Permiten acceso ilimitado.
+2. **Caché local deshabilitado** - Re-lecturas innecesarias.
+3. **Queries ineficientes** - Escanean colecciones grandes.
+4. **Plan Spark aún activo** - Límites: 50k lecturas/día, 20k escrituras/día.
+5. **Múltiples instancias** - Varias pestañas/apps usando el mismo proyecto.
 
-### **Cambios Críticos**
-1. ❌ **Eliminado sistema de backup automático** - Evita duplicar uso de memoria
-2. ✅ **Limpieza más agresiva** - Umbral reducido a 512KB (antes 1MB)
-3. ✅ **Detección preventiva** - Validación de tamaño antes de guardar (3MB límite)
-4. ✅ **Emergency cleanup mejorado** - Elimina TODO excepto datos SQL principales
+## ✅ Soluciones
 
-### **Nueva Estrategia Sin Backups**
-- **Antes**: Datos + Backup = 2x uso de memoria 
-- **Ahora**: Solo datos principales = 50% menos memoria
-- **Recuperación**: Solo desde sessionStorage en emergencias
-- **Limpieza**: Automática de backups existentes al iniciar
+### 1) Verificar Plan Blaze Activo
+Firebase Console > Uso y facturación:
+- Debe decir **"Blaze (pago por uso)"**
+- Si dice "Spark (gratuito)", actualizar a Blaze
+- Verificar método de pago configurado
 
-## 🔧 Funciones Optimizadas
+### 2) Configurar Reglas de Firestore Seguras
 
-### `cleanupOldData()` - Mejorada
-- Umbral reducido: 512KB (antes 1MB)
-- Elimina automáticamente TODOS los `_backup`
-- Más agresiva con datos temporales
+**Problema**: Reglas en modo prueba permiten acceso ilimitado.
 
-### `handleQuotaExceeded()` - Rediseñada
-- Elimina TODO excepto SQL principal
-- Limpia cualquier archivo >100KB no esencial
-- Usa solo campos críticos en emergencia
-- sessionStorage como último recurso (1/3 de datos)
+Ir a: Firebase Console > Firestore Database > Reglas
 
-### `set grades()` - Simplificada
-- Sin backup automático
-- Detección preventiva de tamaño (3MB límite)
-- Llamada directa a emergency cleanup si es necesario
-
-## 🆘 Solución Inmediata
-
-### Ejecutar en Consola (AHORA):
 ```javascript
-// Copiar y pegar: LIMPIAR-BACKUPS-INMEDIATO.js
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Colecciones de cursos
+    match /courses/{courseId} {
+      allow read: if true; // Lectura pública
+      allow write: if request.auth != null && 
+                     request.auth.token.role in ['admin', 'teacher'];
+      
+      // Subcolecciones: calificaciones
+      match /grades/{gradeId} {
+        allow read: if request.auth != null;
+        allow write: if request.auth != null && 
+                       request.auth.token.role in ['teacher', 'admin'];
+      }
+      
+      // Subcolecciones: asistencia
+      match /attendance/{attendanceId} {
+        allow read: if request.auth != null;
+        allow write: if request.auth != null && 
+                       request.auth.token.role in ['teacher', 'admin'];
+      }
+    }
+    
+    // Colección health (solo Admin SDK backend)
+    match /health/{doc} {
+      allow read, write: if false;
+    }
+  }
+}
 ```
 
-Este comando:
+**Publicar las reglas** y esperar 1-2 minutos.
+
+### 3) Habilitar Caché Local (Persistencia)
+Reduce lecturas al reutilizar datos en caché del navegador.
+
+**Ya implementado en `src/lib/firebase-config.ts`** ✅
+
+### 4) Optimizar Queries
+Evita queries que escanean colecciones completas:
+
+```typescript
+// ❌ MAL: trae todos los documentos
+const snapshot = await getDocs(collection(db, 'courses/curso-1/grades'));
+
+// ✅ BIEN: limita y filtra
+const q = query(
+  collection(db, 'courses/curso-1/grades'),
+  where('year', '==', 2025),
+  orderBy('gradedAt', 'desc'),
+  limit(100)
+);
+const snapshot = await getDocs(q);
+```
+
+### 5) Monitorear Uso
+Firebase Console > Uso y facturación > Detalles:
+- Lecturas/escrituras actuales del día
+- Documentos almacenados (GB)
+- Costo estimado mensual
+
+### 6) Importación Masiva: Usar Admin SDK (Backend)
+Para cargar 300k registros, NO usar SDK web. Usar scripts Node.js:
+
+```bash
+# 1. Configurar cuenta de servicio
+export $(grep -v '^#' .env.firebase | xargs)
+
+# 2. Verificar conexión
+npm run firebase:check
+
+# 3. Prueba en seco (no escribe)
+npm run import:grades -- --file=./datos/grades.csv --year=2025 --dry
+
+# 4. Importación real
+npm run import:grades -- --file=./datos/grades.csv --year=2025
+```
+
+**Admin SDK NO cuenta** contra los límites de cuota del SDK web.
+
+## 📋 Checklist para tu Proyecto (superjf1234-e9cbc)
+
+- [x] 1. Actualizar `.env.local` con nuevo proyecto
+- [ ] 2. Descargar cuenta de servicio → `keys/superjf1234-service-account.json`
+- [ ] 3. Configurar `.env.firebase` con ruta al JSON
+- [ ] 4. Publicar reglas de Firestore (ver arriba)
+- [ ] 5. Verificar plan Blaze activo en consola
+- [ ] 6. Ejecutar `npm run firebase:check` para verificar conexión
+- [ ] 7. Habilitar persistencia (ya implementado en código)
+- [ ] 8. Probar importador con CSV pequeño (--dry)
+- [ ] 9. Ejecutar carga masiva (300k registros)
+- [ ] 10. Monitorear uso en Firebase Console
+
+## 🆘 Solución Rápida para el Error Actual
+
+### Paso 1: Reiniciar el servidor de desarrollo
+```bash
+# Ctrl+C para detener el servidor actual
+npm run dev
+```
+
+### Paso 2: Limpiar caché del navegador
+- Abrir DevTools (F12)
+- Application → Storage → Clear site data
+- Recargar la página
+
+### Paso 3: Verificar proyecto correcto
+Abrir consola del navegador y ejecutar:
+```javascript
+console.log('Project ID:', process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID);
+// Debe mostrar: superjf1234-e9cbc
+```
+
+---
+**Proyecto actualizado**: superjf1234-e9cbc (Plan Blaze)  
+**Última actualización**: 2025-10-12
 - ✅ Elimina todos los backups existentes
 - ✅ Remueve archivos >500KB (excepto SQL principal)
 - ✅ Limpia datos temporales/demo/cache

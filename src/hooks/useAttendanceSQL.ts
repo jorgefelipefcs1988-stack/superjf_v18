@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
 import { sqlDB } from '@/lib/idb-sql';
-import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
+import { firestoreDB } from '@/lib/firestore-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { writeStatsSnapshot, mergeMonthly, mergeSections } from '@/lib/stats-snapshot';
 import { onSQLStatusChange, isSQLConnected, initializeSQL } from '@/lib/sql-init';
@@ -36,7 +36,7 @@ export interface AttendanceRecord {
   year: number;
 }
 
-const backend = () => (isSupabaseEnabled() ? supabaseSQL : (sqlDB as any));
+const backend = () => firestoreDB;
 const attendanceAPI = {
   testConnection: () => backend().testConnection(),
   insertAttendance: (rows: AttendanceRecord[]) => (backend() as any).insertAttendance(rows),
@@ -145,9 +145,8 @@ export function useAttendanceSQL() {
       let success = 0, errors = 0, processed = 0;
 
       // Parámetros adaptativos
-      const useSupabase = isSupabaseEnabled();
-      const BATCH = useSupabase ? 20000 : 5000; // grandes para minimizar llamadas
-      const CONCURRENCY = useSupabase ? 4 : 1; // supabase tolera más concurrencia
+      const BATCH = 5000; // grandes para minimizar llamadas
+      const CONCURRENCY = 1; // supabase tolera más concurrencia
       const LOG_EVERY_MS = 600; // reducir spam de logs
       const MAX_LOGS = 120; // mantener liviano el modal
 
@@ -175,7 +174,7 @@ export function useAttendanceSQL() {
       setUploadProgress(prev => prev && ({
         ...prev,
         phase: 'procesando',
-        logs: pushLog(prev, `� Carga de asistencia iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY} (${useSupabase ? 'Supabase' : 'IndexedDB'})`)
+        logs: pushLog(prev, `� Carga de asistencia iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY}`)
       }));
 
       // Helpers de chunking y pool de concurrencia

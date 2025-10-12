@@ -42,7 +42,7 @@ import GradesDeleteProgress from '@/components/admin/GradesDeleteProgress';
 import { useAttendanceSQL } from '@/hooks/useAttendanceSQL';
 // ✅ Nuevas importaciones para respaldo SQL completo en exportación
 import { isSupabaseEnabled } from '@/lib/sql-config';
-import { sqlDatabase } from '@/lib/sql-database';
+import { firestoreDB } from '@/lib/firestore-database';
 import { sqlDB } from '@/lib/idb-sql';
 // Tipado de progreso reutilizable para modales de carga (export/import)
 import type { UploadProgress } from '@/hooks/useGradesSQL';
@@ -455,6 +455,51 @@ export default function Configuration() {
     try {
       setShowSQLModal(true);
       
+      // 🔥 NUEVO: Detectar si Firebase está habilitado
+      const useFirebase = process.env.NEXT_PUBLIC_USE_FIREBASE === 'true';
+      
+      if (useFirebase) {
+        console.log('🔥 Firebase habilitado - Usando API para carga masiva');
+        
+        // Usar API endpoint con Firebase Admin SDK
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('year', String(selectedYear));
+        
+        setGradesProgress({ current: 0, total: 1, created: 0, errors: 0, phase: 'Subiendo archivo a servidor...' });
+        
+        const response = await fetch('/api/firebase/bulk-upload-grades', {
+          method: 'POST',
+          body: formData,
+        });
+        
+        if (!response.ok) {
+          const error = await response.json();
+          throw new Error(error.error || 'Error al procesar la carga');
+        }
+        
+        const result = await response.json();
+        
+        setGradesProgress({ 
+          current: result.processed, 
+          total: result.processed, 
+          created: result.processed, 
+          errors: result.totalErrors || 0, 
+          phase: 'Completado' 
+        });
+        
+        toast({
+          title: result.totalErrors > 0 ? 'Carga parcial completada' : 'Carga completada',
+          description: result.message,
+          variant: result.totalErrors > 0 ? 'destructive' : 'default'
+        });
+        
+        setShowSQLModal(false);
+        e.target.value = '';
+        return;
+      }
+      
+      // 📦 Modo SQL local (IndexedDB) - código original
       // Leer archivo con codificación UTF-8
       const text = await file.text();
       console.log(`📁 Archivo cargado: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
@@ -7139,7 +7184,7 @@ export default function Configuration() {
                     <strong>{selectedYear}:</strong> {gradesCount?.year === selectedYear ? gradesCount.count.toLocaleString() : '0'} registros
                   </span>
                   <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
-                    <strong>Total:</strong> {totalGrades.toLocaleString()} registros
+                    <strong>Total:</strong> {(totalGrades || 0).toLocaleString()} registros
                   </span>
                 </div>
               </div>

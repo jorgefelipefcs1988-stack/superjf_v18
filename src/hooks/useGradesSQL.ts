@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { sqlDB } from '@/lib/idb-sql';
-import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
-import { sqlDatabase as supabaseSQL } from '@/lib/sql-database';
+import { setForceIDB } from '@/lib/sql-config';
+import { firestoreDB } from '@/lib/firestore-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { getGradingConfig } from '@/lib/grading';
 import { initializeSQL, onSQLStatusChange, isSQLConnected } from '@/lib/sql-init';
@@ -57,8 +57,8 @@ export interface ActivityRecord {
 
 // (El backend ahora es IndexedDB; ya no se usa localStorage simulado)
 
-// Proveedor dinámico: Supabase si está habilitado, sino IndexedDB
-const backend = () => (isSupabaseEnabled() ? supabaseSQL : sqlDB);
+// Proveedor dinámico: Firestore
+const backend = () => (firestoreDB);
 const sqlDatabase = {
   testConnection: () => backend().testConnection(),
   insertGrades: (grades: GradeRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) => backend().insertGrades(grades as any, onProgress),
@@ -198,9 +198,8 @@ export function useGradesSQL() {
       let success = 0, errors = 0, processed = 0;
       
       // Parámetros adaptativos (igual que asistencia)
-      const useSupabase = isSupabaseEnabled();
-      const BATCH = useSupabase ? 20000 : 5000; // lotes grandes para minimizar llamadas
-      const CONCURRENCY = useSupabase ? 4 : 1; // supabase tolera más concurrencia
+      const BATCH = 5000; // lotes grandes para minimizar llamadas
+      const CONCURRENCY = 1; // supabase tolera más concurrencia
       const LOG_EVERY_MS = 600; // reducir spam de logs
       const MAX_LOGS = 120; // mantener liviano el modal
       
@@ -228,7 +227,7 @@ export function useGradesSQL() {
       setUploadProgress(prev => prev && {
         ...prev,
         phase: 'procesando',
-        logs: pushLog(prev, `⚡ Carga de calificaciones iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY} (${useSupabase ? 'Supabase' : 'IndexedDB'})`)
+        logs: pushLog(prev, `⚡ Carga de calificaciones iniciada con lotes de ${BATCH} y concurrencia x${CONCURRENCY}`)
       });
 
       // Helpers de chunking y pool de concurrencia
