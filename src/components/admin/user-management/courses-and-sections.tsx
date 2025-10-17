@@ -93,6 +93,52 @@ export default function CoursesAndSections() {
     }
   };
 
+  // Recalcular contadores automáticamente cuando haya importación masiva o cambios relevantes
+  useEffect(() => {
+    let debounceTimer: any = null;
+    const scheduleRecalc = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        try {
+          // Reasignar estudiantes si es necesario y recalcular contadores
+          try { EducationAutomation.reassignStudentsToExistingSections?.(selectedYear); } catch {}
+          try { EducationAutomation.recalculateSectionCounts(translate, selectedYear); } catch {}
+          // Recargar datos de UI
+          loadData();
+        } catch (e) {
+          console.warn('[Cursos y Secciones] Auto-recalc falló:', e);
+        }
+      }, 200);
+    };
+
+    const onUsers = () => scheduleRecalc();
+    const onUsersUpdated = () => scheduleRecalc();
+    const onStudAssignChanged = () => scheduleRecalc();
+    const onStudAssignUpdated = () => scheduleRecalc();
+    const onTeachAssignChanged = () => scheduleRecalc();
+    const onTeachAssignUpdated = () => scheduleRecalc();
+    const onDashboardUpdate = () => scheduleRecalc();
+
+    try { window.addEventListener('usersChanged', onUsers as any); } catch {}
+    try { window.addEventListener('usersUpdated', onUsersUpdated as any); } catch {}
+    try { window.addEventListener('studentAssignmentsChanged', onStudAssignChanged as any); } catch {}
+    try { window.addEventListener('studentAssignmentsUpdated', onStudAssignUpdated as any); } catch {}
+    try { window.addEventListener('teacherAssignmentsChanged', onTeachAssignChanged as any); } catch {}
+    try { window.addEventListener('teacherAssignmentsUpdated', onTeachAssignUpdated as any); } catch {}
+    try { window.addEventListener('updateDashboardCounts', onDashboardUpdate as any); } catch {}
+
+    return () => {
+      if (debounceTimer) { try { clearTimeout(debounceTimer); } catch {} }
+      try { window.removeEventListener('usersChanged', onUsers as any); } catch {}
+      try { window.removeEventListener('usersUpdated', onUsersUpdated as any); } catch {}
+      try { window.removeEventListener('studentAssignmentsChanged', onStudAssignChanged as any); } catch {}
+      try { window.removeEventListener('studentAssignmentsUpdated', onStudAssignUpdated as any); } catch {}
+      try { window.removeEventListener('teacherAssignmentsChanged', onTeachAssignChanged as any); } catch {}
+      try { window.removeEventListener('teacherAssignmentsUpdated', onTeachAssignUpdated as any); } catch {}
+      try { window.removeEventListener('updateDashboardCounts', onDashboardUpdate as any); } catch {}
+    };
+  }, [selectedYear, translate]);
+
   // Función para crear secciones A y B automáticamente
   const handleCreateStandardSections = async () => {
     setIsLoading(true);

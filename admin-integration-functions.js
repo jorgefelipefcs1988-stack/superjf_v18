@@ -190,6 +190,25 @@
         try {
             const archivo = inputElement.files[0];
             
+            // Validar tipo de archivo
+            console.log('📁 [IMPORTACIÓN] Archivo seleccionado:', {
+                nombre: archivo.name,
+                tipo: archivo.type,
+                tamaño: archivo.size + ' bytes'
+            });
+            
+            if (!archivo.name.endsWith('.json')) {
+                throw new Error('El archivo debe ser de tipo JSON (.json)');
+            }
+            
+            if (archivo.size === 0) {
+                throw new Error('El archivo está vacío (0 bytes)');
+            }
+            
+            if (archivo.size > 50 * 1024 * 1024) { // 50MB
+                throw new Error('El archivo es demasiado grande (máximo 50MB)');
+            }
+            
             admin.showProgress('Iniciando importación con asignaciones...');
             admin.showNotification(
                 'Importación iniciada',
@@ -205,7 +224,17 @@
             const validacionArchivo = validarContenidoArchivo(contenidoArchivo);
             if (!validacionArchivo.esValido) {
                 const causa = validacionArchivo.problemas[0] || 'Formato no reconocido';
-                throw new Error('Archivo inválido • ' + causa + (validacionArchivo.problemas.length>1? ` (+${validacionArchivo.problemas.length-1} más)`:''));
+                const mensajeDetallado = validacionArchivo.problemas.length > 1 
+                    ? `${causa} (+${validacionArchivo.problemas.length-1} problemas más. Ver consola para detalles)` 
+                    : causa;
+                
+                console.error('❌ [IMPORTACIÓN] Archivo rechazado. Problemas encontrados:', validacionArchivo.problemas);
+                console.log('💡 [AYUDA] Asegúrate de que el archivo:');
+                console.log('   1. Sea un archivo JSON válido');
+                console.log('   2. Tenga la estructura correcta de Smart Student');
+                console.log('   3. Contenga todas las colecciones requeridas');
+                
+                throw new Error('Archivo inválido • ' + mensajeDetallado);
             }
             
             // Paso 3: Crear respaldo antes de importar
@@ -444,7 +473,47 @@
      */
     function validarContenidoArchivo(contenido) {
         try {
-            const datos = JSON.parse(contenido);
+            // Validar que el contenido no esté vacío
+            if (!contenido || typeof contenido !== 'string') {
+                console.error('❌ [VALIDACIÓN] Contenido vacío o no es string:', typeof contenido);
+                return {
+                    esValido: false,
+                    problemas: ['Archivo vacío o formato inválido']
+                };
+            }
+
+            // Validar que sea un string con contenido
+            const contenidoTrimmed = contenido.trim();
+            if (contenidoTrimmed.length === 0) {
+                console.error('❌ [VALIDACIÓN] Archivo vacío después de trim');
+                return {
+                    esValido: false,
+                    problemas: ['Archivo vacío']
+                };
+            }
+
+            // Validar que comience con { o [
+            if (!contenidoTrimmed.startsWith('{') && !contenidoTrimmed.startsWith('[')) {
+                console.error('❌ [VALIDACIÓN] Archivo no comienza con { o [. Primeros 100 chars:', contenidoTrimmed.substring(0, 100));
+                return {
+                    esValido: false,
+                    problemas: ['Archivo no tiene formato JSON (debe comenzar con { o [)']
+                };
+            }
+
+            // Intentar parsear el JSON
+            let datos;
+            try {
+                datos = JSON.parse(contenido);
+            } catch (parseError) {
+                console.error('❌ [VALIDACIÓN] Error al parsear JSON:', parseError.message);
+                console.error('Primeros 500 caracteres del archivo:', contenido.substring(0, 500));
+                return {
+                    esValido: false,
+                    problemas: [`Archivo no es JSON válido: ${parseError.message}`]
+                };
+            }
+            
             const problemas = [];
             
             // Validar estructura básica
@@ -473,15 +542,19 @@
             if (datos.calendarConfigs && typeof datos.calendarConfigs !== 'object') {
                 problemas.push('calendarConfigs debe ser objeto');
             }
+            
             const resultado = { esValido: problemas.length === 0, problemas };
             if(!resultado.esValido) {
               console.warn('⚠️ [VALIDACIÓN IMPORTACIÓN] Problemas detectados en archivo:', problemas);
+            } else {
+              console.log('✅ [VALIDACIÓN] Archivo JSON válido con estructura correcta');
             }
             return resultado;
         } catch (error) {
+            console.error('❌ [VALIDACIÓN] Error inesperado:', error);
             return {
                 esValido: false,
-                problemas: ['Archivo no es un JSON válido']
+                problemas: [`Error al validar archivo: ${error.message}`]
             };
         }
     }
@@ -609,64 +682,34 @@
             console.log('✅ [INTEGRACIÓN] Botón de exportar integrado');
         }
         
-        // Buscar input de importar existente
+        // Solo capturar el input específico de importar base de datos (JSON), NO el de Excel
         const inputsFile = document.querySelectorAll('input[type="file"]');
         
         for (let input of inputsFile) {
-            input.addEventListener('change', (e) => {
-                if (e.target.files && e.target.files.length > 0) {
-                    importarDesdeAdmin(e.target);
-                }
-            });
-        }
-        
-        if (inputsFile.length > 0) {
-            console.log('✅ [INTEGRACIÓN] Inputs de importar integrados');
+            // Filtrar: solo inputs que acepten .json o que NO tengan accept definido
+            const acceptAttr = input.getAttribute('accept');
+            if (!acceptAttr || acceptAttr.includes('.json') || acceptAttr.includes('application/json')) {
+                input.addEventListener('change', (e) => {
+                    if (e.target.files && e.target.files.length > 0) {
+                        const file = e.target.files[0];
+                        // Verificar que sea JSON antes de llamar a importarDesdeAdmin
+                        if (file.name.endsWith('.json')) {
+                            importarDesdeAdmin(e.target);
+                        }
+                    }
+                });
+                console.log('✅ [INTEGRACIÓN] Input de importar JSON integrado:', input.id || 'sin-id');
+            }
         }
     }
     
     /**
      * Agrega botones de utilidad adicionales
+     * DESACTIVADO: Panel de utilidades eliminado por solicitud del usuario
      */
     function agregarBotonesUtilidad() {
-        // Solo si estamos en la página de administración
-        if (window.location.pathname.includes('admin') || 
-            window.location.pathname.includes('gestion-usuarios')) {
-            
-            // Crear panel de utilidades
-            const panelUtilidades = document.createElement('div');
-            panelUtilidades.style.cssText = `
-                position: fixed;
-                top: 10px;
-                right: 10px;
-                background: rgba(0,0,0,0.8);
-                color: white;
-                padding: 10px;
-                border-radius: 8px;
-                z-index: 9999;
-                font-size: 12px;
-            `;
-            
-            panelUtilidades.innerHTML = `
-                <div style="margin-bottom: 10px; font-weight: bold;">🛠️ Utilidades Admin</div>
-                <button id="btn-validar-admin" style="margin: 2px; padding: 4px 8px; font-size: 11px;">Validar Sistema</button><br>
-                <button id="btn-corregir-admin" style="margin: 2px; padding: 4px 8px; font-size: 11px;">Auto-Corregir</button><br>
-                <button id="btn-estadisticas-admin" style="margin: 2px; padding: 4px 8px; font-size: 11px;">Ver Estadísticas</button>
-            `;
-            
-            document.body.appendChild(panelUtilidades);
-            
-            // Agregar eventos
-            document.getElementById('btn-validar-admin').addEventListener('click', validarDesdeAdmin);
-            document.getElementById('btn-corregir-admin').addEventListener('click', aplicarCorreccionAutomatica);
-            document.getElementById('btn-estadisticas-admin').addEventListener('click', () => {
-                if (typeof window.obtenerEstadisticasAsignaciones === 'function') {
-                    window.obtenerEstadisticasAsignaciones();
-                }
-            });
-            
-            console.log('✅ [INTEGRACIÓN] Panel de utilidades agregado');
-        }
+        // Función desactivada - panel de utilidades flotante eliminado
+        console.log('ℹ️ [INTEGRACIÓN] Panel de utilidades desactivado');
     }
     
     // ==================== FUNCIONES PÚBLICAS ====================

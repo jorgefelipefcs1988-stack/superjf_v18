@@ -1,6 +1,7 @@
 // Firebase Configuration and Initialization
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import { getFirestore, Firestore, enableIndexedDbPersistence } from 'firebase/firestore';
+import { getAuth, setPersistence, signInAnonymously, onAuthStateChanged, browserLocalPersistence, Auth } from 'firebase/auth';
 import { isFirebaseEnabled, getDatabaseConfig } from './database-config';
 
 // Flag para habilitar/deshabilitar Firebase
@@ -18,6 +19,7 @@ const firebaseConfig = {
 
 let app: FirebaseApp | null = null;
 let db: Firestore | null = null;
+let auth: Auth | null = null;
 
 /**
  * Inicializa Firebase si está habilitado y configurado
@@ -47,6 +49,26 @@ export function initializeFirebase(): { app: FirebaseApp | null; db: Firestore |
     if (getApps().length === 0) {
       app = initializeApp(firebaseConfig);
       db = getFirestore(app);
+      // Inicializar Auth solo en navegador
+      if (typeof window !== 'undefined') {
+        try {
+          auth = getAuth(app);
+          // Persistencia local para mantener sesión anónima
+          setPersistence(auth, browserLocalPersistence).catch(() => {});
+          // Iniciar sesión anónima si no hay usuario autenticado
+          onAuthStateChanged(auth, (user) => {
+            if (!user) {
+              signInAnonymously(auth!)
+                .then(() => console.info('🔐 Firebase Auth: sesión anónima iniciada'))
+                .catch((e) => console.warn('⚠️ No se pudo iniciar sesión anónima:', e?.message || e));
+            } else {
+              // Usuario ya autenticado
+            }
+          });
+        } catch (e) {
+          console.warn('⚠️ Error inicializando Firebase Auth:', e);
+        }
+      }
       
       // Habilitar persistencia de caché local para reducir lecturas
       if (typeof window !== 'undefined') {
@@ -67,6 +89,15 @@ export function initializeFirebase(): { app: FirebaseApp | null; db: Firestore |
     } else {
       app = getApps()[0];
       db = getFirestore(app);
+      // Asegurar Auth también en rama app ya inicializada
+      if (typeof window !== 'undefined') {
+        try {
+          auth = getAuth(app);
+          if (!auth.currentUser) {
+            signInAnonymously(auth!).catch(() => {});
+          }
+        } catch {}
+      }
       console.log('✅ Firebase Firestore ya estaba inicializado');
     }
 

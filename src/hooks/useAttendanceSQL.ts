@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
-import { isSupabaseEnabled, setForceIDB } from '@/lib/sql-config';
+import { isSupabaseEnabled, setForceIDB, isFirebaseEnabled } from '@/lib/sql-config';
 import { sqlDB } from '@/lib/idb-sql';
 import { firestoreDB } from '@/lib/firestore-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
@@ -36,7 +36,7 @@ export interface AttendanceRecord {
   year: number;
 }
 
-const backend = () => firestoreDB;
+const backend = () => (isFirebaseEnabled() ? (firestoreDB as any) : (sqlDB as any));
 const attendanceAPI = {
   testConnection: () => backend().testConnection(),
   insertAttendance: (rows: AttendanceRecord[]) => (backend() as any).insertAttendance(rows),

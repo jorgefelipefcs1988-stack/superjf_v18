@@ -232,27 +232,36 @@ export default function GradesPage() {
       
       // Cargar calificaciones desde SQL si está conectado
       let sqlGrades: any[] = [];
-      if (isSQLConnected) {
+      if (isSQLConnected && getGradesByYear) {
         try {
           console.log(`🔍 Loading SQL grades for year ${selectedYear}...`);
           setSqlFetchDone(false);
-          sqlGrades = await getGradesByYear(selectedYear);
-          console.log(`📊 Found ${sqlGrades.length} SQL grades:`, sqlGrades.slice(0, 3));
+          const rawSqlGrades = await getGradesByYear(selectedYear);
           
-          // Convertir formato SQL a formato esperado por la UI
-          sqlGrades = sqlGrades.map(grade => ({
-            ...grade,
-            gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
-          }));
-          
-          console.log(`✅ SQL grades converted for UI:`, sqlGrades.slice(0, 2));
+          // Validar que se recibió un array válido
+          if (!rawSqlGrades || !Array.isArray(rawSqlGrades)) {
+            console.warn(`⚠️ SQL returned invalid grades format:`, rawSqlGrades);
+            sqlGrades = [];
+          } else {
+            console.log(`📊 Found ${rawSqlGrades.length} SQL grades:`, rawSqlGrades.slice(0, 3));
+            
+            // Convertir formato SQL a formato esperado por la UI
+            sqlGrades = rawSqlGrades.map(grade => ({
+              ...grade,
+              gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
+            }));
+            
+            console.log(`✅ SQL grades converted for UI:`, sqlGrades.slice(0, 2));
+          }
           setSqlFetchDone(true);
         } catch (e) {
           console.error('❌ Error loading SQL grades:', e);
+          sqlGrades = [];
           setSqlFetchDone(true); // finalizar intento aunque falle para no bloquear overlay
         }
       } else {
-        console.log(`❌ SQL not connected (${isSQLConnected}), skipping SQL grades load`);
+        console.log(`❌ SQL not connected (connected: ${isSQLConnected}, hasFunction: ${!!getGradesByYear}), skipping SQL grades load`);
+        sqlGrades = [];
         setSqlFetchDone(true);
       }
       
@@ -415,21 +424,60 @@ export default function GradesPage() {
       setRefreshTick(t => t + 1);
     };
     const onTaskNotificationsUpdated = () => setRefreshTick(t => t + 1);
-    const onSQLGradesUpdated = () => {
+    const onSQLGradesUpdated = async () => {
       console.log('📊 SQL grades updated - refreshing calificaciones...');
+      
+      // Recargar calificaciones desde SQL/Firebase inmediatamente
+      if (isSQLConnected && getGradesByYear) {
+        try {
+          console.log(`🔄 Recargando calificaciones para año ${selectedYear}...`);
+          const rawSqlGrades = await getGradesByYear(selectedYear);
+          
+          if (rawSqlGrades && Array.isArray(rawSqlGrades)) {
+            console.log(`✅ Recargadas ${rawSqlGrades.length} calificaciones desde SQL/Firebase`);
+            
+            // Convertir formato SQL a formato esperado por la UI
+            const sqlGrades = rawSqlGrades.map(grade => ({
+              ...grade,
+              gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
+            }));
+            
+            setGrades(sqlGrades);
+            setSqlFetchDone(true);
+          } else {
+            console.warn(`⚠️ No se encontraron calificaciones para el año ${selectedYear}`);
+            setGrades([]);
+          }
+        } catch (error) {
+          console.error('❌ Error recargando calificaciones:', error);
+        }
+      }
+      
       setRefreshTick(t => t + 1);
     };
-    const onSQLActivitiesUpdated = () => {
+    const onSQLActivitiesUpdated = async () => {
       console.log('🫧 SQL activities updated - refreshing bubbles...');
-      // recargar actividades y pendientes
-      try {
-        if (isSQLConnected) {
-          getActivitiesByYear(selectedYear).then(res => {
-            setActivitiesSQL(res || []);
+      
+      // Recargar actividades y pendientes
+      if (isSQLConnected && getActivitiesByYear) {
+        try {
+          console.log(`🔄 Recargando actividades para año ${selectedYear}...`);
+          const res = await getActivitiesByYear(selectedYear);
+          
+          if (res && Array.isArray(res)) {
+            console.log(`✅ Recargadas ${res.length} actividades desde SQL/Firebase`);
+            setActivitiesSQL(res);
             loadPendingTasks();
-          }).catch(() => {});
+          } else {
+            console.warn(`⚠️ No se encontraron actividades para el año ${selectedYear}`);
+            setActivitiesSQL([]);
+          }
+        } catch (e) {
+          console.error('❌ Error recargando actividades:', e);
+          setActivitiesSQL([]);
         }
-      } catch {}
+      }
+      
       setRefreshTick(t => t + 1);
     };
     const onSqlMigrationStarted = (e: any) => {
@@ -439,12 +487,86 @@ export default function GradesPage() {
       try { setSqlMigrating(null); setSqlMigratedInfo({ years: (e?.detail?.years || []) as number[], totalInserted: Number(e?.detail?.totalInserted) || 0 }); setRefreshTick(t => t + 1); } catch { setSqlMigrating(null); }
     };
     
+    // Evento para cuando se completa una importación masiva de datos
+    const onDataImported = async (e: any) => {
+      const detail = (e as CustomEvent)?.detail;
+      console.log('📦 Data imported event received:', detail);
+      
+      // Si es una importación de calificaciones, recargar automáticamente
+      if (detail?.type === 'grades') {
+        console.log('🔄 Recargando calificaciones después de importación masiva...');
+        
+        // Recargar calificaciones
+        if (isSQLConnected && getGradesByYear) {
+          try {
+            const rawSqlGrades = await getGradesByYear(selectedYear);
+            if (rawSqlGrades && Array.isArray(rawSqlGrades)) {
+              console.log(`✅ Recargadas ${rawSqlGrades.length} calificaciones post-importación`);
+              const sqlGrades = rawSqlGrades.map(grade => ({
+                ...grade,
+                gradedAt: new Date(grade.gradedAt).getTime()
+              }));
+              setGrades(sqlGrades);
+              setSqlFetchDone(true);
+            }
+          } catch (error) {
+            console.error('❌ Error recargando calificaciones post-importación:', error);
+          }
+        }
+        
+        // Recargar actividades
+        if (isSQLConnected && getActivitiesByYear) {
+          try {
+            const res = await getActivitiesByYear(selectedYear);
+            if (res && Array.isArray(res)) {
+              console.log(`✅ Recargadas ${res.length} actividades post-importación`);
+              setActivitiesSQL(res);
+              loadPendingTasks();
+            }
+          } catch (e) {
+            console.error('❌ Error recargando actividades post-importación:', e);
+          }
+        }
+        
+        setRefreshTick(t => t + 1);
+      }
+    };
+    // Refuerzo: algunas rutas emiten 'dataUpdated' en vez de 'dataImported'
+    const onDataUpdated = async (e: any) => {
+      const detail = (e as CustomEvent)?.detail;
+      console.log('📦 Data updated event received:', detail);
+      if (detail?.type === 'grades') {
+        try {
+          if (isSQLConnected && getGradesByYear) {
+            const rawSqlGrades = await getGradesByYear(selectedYear);
+            if (Array.isArray(rawSqlGrades)) {
+              const sqlGrades = rawSqlGrades.map(g => ({ ...g, gradedAt: new Date(g.gradedAt).getTime() }));
+              setGrades(sqlGrades);
+              setSqlFetchDone(true);
+            }
+          }
+          if (isSQLConnected && getActivitiesByYear) {
+            const acts = await getActivitiesByYear(selectedYear);
+            if (Array.isArray(acts)) {
+              setActivitiesSQL(acts);
+              loadPendingTasks();
+            }
+          }
+        } catch (err) {
+          console.error('❌ Error recargando datos tras dataUpdated:', err);
+        }
+        setRefreshTick(t => t + 1);
+      }
+    };
+    
     window.addEventListener('evaluationCompleted', onEvaluationCompleted as any);
     window.addEventListener('taskNotificationsUpdated', onTaskNotificationsUpdated as any);
   window.addEventListener('sqlGradesUpdated', onSQLGradesUpdated as any);
   window.addEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
   window.addEventListener('sqlMigrationStarted', onSqlMigrationStarted as any);
   window.addEventListener('sqlMigrationCompleted', onSqlMigrationCompleted as any);
+    window.addEventListener('dataImported', onDataImported as any);
+    window.addEventListener('dataUpdated', onDataUpdated as any);
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('evaluationCompleted', onEvaluationCompleted as any);
@@ -453,6 +575,8 @@ export default function GradesPage() {
       window.removeEventListener('sqlActivitiesUpdated', onSQLActivitiesUpdated as any);
       window.removeEventListener('sqlMigrationStarted', onSqlMigrationStarted as any);
       window.removeEventListener('sqlMigrationCompleted', onSqlMigrationCompleted as any);
+      window.removeEventListener('dataImported', onDataImported as any);
+      window.removeEventListener('dataUpdated', onDataUpdated as any);
     };
   }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
 
@@ -538,9 +662,18 @@ export default function GradesPage() {
   useEffect(() => {
     const loadActivities = async () => {
       try {
-        if (!isSQLConnected) { setActivitiesSQL([]); return; }
+        if (!isSQLConnected || !getActivitiesByYear) { 
+          setActivitiesSQL([]); 
+          return; 
+        }
         const acts = await getActivitiesByYear(selectedYear);
-        setActivitiesSQL(Array.isArray(acts) ? acts : []);
+        // Validar que acts sea un array válido
+        if (!acts || !Array.isArray(acts)) {
+          console.warn('⚠️ getActivitiesByYear returned invalid format:', acts);
+          setActivitiesSQL([]);
+          return;
+        }
+        setActivitiesSQL(acts);
       } catch (e) {
         console.warn('No se pudieron cargar actividades SQL:', e);
         setActivitiesSQL([]);

@@ -1,6 +1,7 @@
 // Firestore Database Service - Equivalente a sql-database.ts
 import {
   collection,
+  collectionGroup,
   doc,
   getDoc,
   getDocs,
@@ -102,13 +103,24 @@ export class FirestoreDatabaseService {
       }
 
       const db = this.getDb();
-      
-      // Intentar leer un documento de prueba
-      const testRef = doc(db, '_health_check', 'test');
-      await setDoc(testRef, { timestamp: Timestamp.now() }, { merge: true });
-      await getDoc(testRef);
-      
-      return { success: true };
+      // 1) Intentar una operación de SOLO LECTURA sobre una colección que
+      //    típicamente tiene permisos de lectura más permisivos en reglas.
+      try {
+        await getDocs(collection(db, 'courses'));
+        return { success: true };
+      } catch (readErr) {
+        // 2) Fallback: intentar antiguo _health_check (requiere write). Mantener
+        //    por compatibilidad si las reglas lo permiten explícitamente.
+        try {
+          const testRef = doc(db, '_health_check', 'test');
+          await setDoc(testRef, { timestamp: Timestamp.now() }, { merge: true });
+          await getDoc(testRef);
+          return { success: true };
+        } catch (writeErr: any) {
+          const msg = writeErr?.message || (readErr as any)?.message || 'Unknown error';
+          return { success: false, error: `Firestore permission error: ${msg}` };
+        }
+      }
     } catch (error: any) {
       console.error('Error en testConnection:', error);
       return { 
@@ -126,10 +138,39 @@ export class FirestoreDatabaseService {
   async saveGrades(grades: GradeRecord[]): Promise<{ success: boolean; error?: string }> {
     try {
       const db = this.getDb();
-      const BATCH_SIZE = 100; // Reducido para evitar "Transaction too big"
+      const BATCH_SIZE = 20; // 🔥 REDUCIDO a 20 para evitar "resource-exhausted"
       let processed = 0;
 
-      // Dividir en lotes pequeños
+      // 🆕 Paso 1: Asegurar que todos los cursos existen en Firebase
+      const uniqueCourseIds = new Set<string>();
+      grades.forEach(grade => {
+        if (grade.courseId) {
+          uniqueCourseIds.add(grade.courseId);
+        }
+      });
+
+      console.log(`📚 Asegurando ${uniqueCourseIds.size} cursos en Firebase...`);
+      for (const courseId of uniqueCourseIds) {
+        try {
+          const courseRef = doc(db, 'courses', courseId);
+          const courseDoc = await getDoc(courseRef);
+          
+          if (!courseDoc.exists()) {
+            // Crear el curso en Firebase si no existe
+            await setDoc(courseRef, {
+              id: courseId,
+              name: courseId, // Placeholder - se actualizará con datos reales si están disponibles
+              createdAt: Timestamp.now(),
+              updatedAt: Timestamp.now()
+            });
+            console.log(`✅ Curso creado en Firebase: ${courseId}`);
+          }
+        } catch (courseError) {
+          console.warn(`⚠️ No se pudo crear curso ${courseId}:`, courseError);
+        }
+      }
+
+      // Paso 2: Guardar calificaciones en lotes MUY pequeños con pausas largas
       for (let i = 0; i < grades.length; i += BATCH_SIZE) {
         const batch = writeBatch(db);
         const chunk = grades.slice(i, i + BATCH_SIZE);
@@ -144,7 +185,16 @@ export class FirestoreDatabaseService {
 
         await batch.commit();
         processed += chunk.length;
-        console.log(`✅ Guardadas ${processed}/${grades.length} calificaciones`);
+        
+        // 🔇 Log cada 100 registros para no saturar consola
+        if (processed % 100 === 0 || processed === grades.length) {
+          console.log(`✅ Guardadas ${processed}/${grades.length} calificaciones`);
+        }
+        
+        // ⏱️ Pausa de 600ms entre lotes para evitar "resource-exhausted"
+        if (i + BATCH_SIZE < grades.length) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+        }
       }
 
       return { success: true };
@@ -162,23 +212,52 @@ export class FirestoreDatabaseService {
       const db = this.getDb();
       const allGrades: GradeRecord[] = [];
 
-      // Obtener todos los cursos
-      const coursesSnapshot = await getDocs(collection(db, 'courses'));
-      
-      // Para cada curso, obtener calificaciones del año
-      for (const courseDoc of coursesSnapshot.docs) {
-        const gradesRef = collection(db, `courses/${courseDoc.id}/grades`);
-        const q = query(gradesRef, where('year', '==', year));
-        const gradesSnapshot = await getDocs(q);
-        
-        gradesSnapshot.forEach(doc => {
-          allGrades.push(this.fromFirestoreGrade(doc.data()));
-        });
+      // Camino rápido: consulta global por subcolección "grades" usando collectionGroup
+      try {
+        let snap = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
+        if (snap.empty) {
+          // Compatibilidad si algunos documentos guardaron year como string
+          snap = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
+        }
+        snap.forEach(d => allGrades.push(this.fromFirestoreGrade(d.data())));
+        // Ordenar por fecha descendente para mejor UX en la pestaña
+        allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
+        console.log(`✅ [Firebase] (CG) Total encontrado: ${allGrades.length} calificaciones para año ${year}`);
+        return allGrades;
+      } catch (cgErr) {
+        console.warn('⚠️ [Firebase] collectionGroup no disponible, usando fallback por curso...', cgErr);
       }
 
+      // Fallback: recorrer cursos y aplicar filtro (menos eficiente)
+      const coursesSnapshot = await getDocs(collection(db, 'courses'));
+      for (const courseDoc of coursesSnapshot.docs) {
+        const courseId = courseDoc.id;
+        const gradesRef = collection(db, `courses/${courseId}/grades`);
+
+        // Intentar como número
+        let gradesSnapshot = await getDocs(query(gradesRef, where('year', '==', year)));
+        // Si no hay resultados, intentar como string
+        if (gradesSnapshot.size === 0) {
+          gradesSnapshot = await getDocs(query(gradesRef, where('year', '==', String(year))));
+        }
+        if (gradesSnapshot.size > 0) {
+          gradesSnapshot.forEach(d => allGrades.push(this.fromFirestoreGrade(d.data())));
+        } else {
+          // Último recurso: traer todo y filtrar en memoria
+          const allGradesInCourse = await getDocs(gradesRef);
+          allGradesInCourse.forEach(d => {
+            const data = d.data();
+            if (Number(data.year) === year || String(data.year) === String(year)) {
+              allGrades.push(this.fromFirestoreGrade(data));
+            }
+          });
+        }
+      }
+      allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
+      console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year}`);
       return allGrades;
     } catch (error) {
-      console.error('Error obteniendo calificaciones:', error);
+      console.error('❌ [Firebase] Error obteniendo calificaciones:', error);
       return [];
     }
   }
@@ -217,7 +296,10 @@ export class FirestoreDatabaseService {
   /**
    * Elimina todas las calificaciones de un año
    */
-  async deleteGradesByYear(year: number): Promise<{ success: boolean; deleted: number; error?: string }> {
+  async deleteGradesByYear(
+    year: number,
+    onProgress?: (deleted: number) => void
+  ): Promise<{ success: boolean; deleted: number; error?: string }> {
     try {
       const db = this.getDb();
       let deleted = 0;
@@ -228,15 +310,20 @@ export class FirestoreDatabaseService {
         const gradesRef = collection(db, `courses/${courseDoc.id}/grades`);
         const q = query(gradesRef, where('year', '==', year));
         const gradesSnapshot = await getDocs(q);
-        
-        const batch = writeBatch(db);
-        gradesSnapshot.forEach(doc => {
-          batch.delete(doc.ref);
-          deleted++;
-        });
-        
-        if (gradesSnapshot.size > 0) {
+        if (gradesSnapshot.size === 0) continue;
+
+        // Eliminar en lotes más pequeños para evitar límites y actualizar progreso
+        const docs = gradesSnapshot.docs;
+        const CHUNK = 200;
+        for (let i = 0; i < docs.length; i += CHUNK) {
+          const part = docs.slice(i, i + CHUNK);
+          const batch = writeBatch(db);
+          for (const d of part) {
+            batch.delete(d.ref);
+          }
           await batch.commit();
+          deleted += part.length;
+          try { onProgress?.(deleted); } catch {}
         }
       }
 
@@ -255,7 +342,7 @@ export class FirestoreDatabaseService {
   async saveAttendance(records: AttendanceRecord[]): Promise<{ success: boolean; error?: string }> {
     try {
       const db = this.getDb();
-      const BATCH_SIZE = 100; // Reducido para evitar "Transaction too big"
+      const BATCH_SIZE = 50; // Reducido a 50 para evitar sobrecarga
       let processed = 0;
 
       // Dividir en lotes pequeños
@@ -274,6 +361,11 @@ export class FirestoreDatabaseService {
         await batch.commit();
         processed += chunk.length;
         console.log(`✅ Guardados ${processed}/${records.length} registros de asistencia`);
+        
+        // ⏱️ Pausa de 300ms entre lotes para evitar sobrecarga
+        if (i + BATCH_SIZE < records.length) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
       }
 
       return { success: true };
@@ -351,10 +443,49 @@ export class FirestoreDatabaseService {
   async saveActivities(activities: ActivityRecord[]): Promise<{ success: boolean; error?: string }> {
     try {
       const db = this.getDb();
-      const BATCH_SIZE = 100; // Reducido para evitar "Transaction too big"
+      const BATCH_SIZE = 20; // 🔥 REDUCIDO a 20 para evitar "resource-exhausted"
       let processed = 0;
 
-      // Dividir en lotes pequeños
+      // Pre-chequeo de permisos específico para detectar temprano errores de reglas.
+      // Esto evita procesar miles de actividades antes de descubrir un PERMISSION_DENIED genérico.
+      try {
+        const permRef = doc(db, '_perm_checks', 'activities_write');
+        await setDoc(permRef, { ts: Timestamp.now(), scope: 'activities' }, { merge: true });
+      } catch (permErr: any) {
+        console.error('❌ Firestore: permiso de escritura denegado para actividades (pre-check).', permErr);
+        return { success: false, error: `permission-precheck: ${permErr?.message || 'PERMISSION_DENIED'}` };
+      }
+
+      // 🆕 Paso 1: Asegurar que todos los cursos existen en Firebase
+      const uniqueCourseIds = new Set<string>();
+      activities.forEach(activity => {
+        if (activity.courseId) {
+          uniqueCourseIds.add(activity.courseId);
+        }
+      });
+
+      console.log(`📚 Asegurando ${uniqueCourseIds.size} cursos en Firebase (actividades)...`);
+      for (const courseId of uniqueCourseIds) {
+        try {
+          const courseRef = doc(db, 'courses', courseId);
+          const courseDoc = await getDoc(courseRef);
+          
+          if (!courseDoc.exists()) {
+            // Crear el curso en Firebase si no existe
+            await setDoc(courseRef, {
+              id: courseId,
+              name: courseId, // Placeholder
+              createdAt: Timestamp.now(),
+              updatedAt: Timestamp.now()
+            });
+            console.log(`✅ Curso creado en Firebase: ${courseId}`);
+          }
+        } catch (courseError) {
+          console.warn(`⚠️ No se pudo crear curso ${courseId}:`, courseError);
+        }
+      }
+
+      // Paso 2: Guardar actividades en lotes MUY pequeños con pausas largas
       for (let i = 0; i < activities.length; i += BATCH_SIZE) {
         const batch = writeBatch(db);
         const chunk = activities.slice(i, i + BATCH_SIZE);
@@ -369,7 +500,16 @@ export class FirestoreDatabaseService {
 
         await batch.commit();
         processed += chunk.length;
-        console.log(`✅ Guardadas ${processed}/${activities.length} actividades`);
+        
+        // 🔇 Log cada 100 registros para no saturar consola
+        if (processed % 100 === 0 || processed === activities.length) {
+          console.log(`✅ Guardadas ${processed}/${activities.length} actividades`);
+        }
+        
+        // ⏱️ Pausa de 600ms entre lotes para evitar "resource-exhausted"
+        if (i + BATCH_SIZE < activities.length) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+        }
       }
 
       return { success: true };
@@ -384,6 +524,7 @@ export class FirestoreDatabaseService {
   private toFirestoreGrade(grade: GradeRecord): DocumentData {
     return {
       ...grade,
+      year: Number(grade.year), // Asegurar que year sea número
       gradedAt: Timestamp.fromDate(new Date(grade.gradedAt)),
       createdAt: Timestamp.fromDate(new Date(grade.createdAt)),
       updatedAt: Timestamp.fromDate(new Date(grade.updatedAt)),
@@ -427,6 +568,23 @@ export class FirestoreDatabaseService {
     };
   }
 
+  private fromFirestoreActivity(data: DocumentData): ActivityRecord {
+    const toISO = (value: any) => {
+      if (value?.toDate) {
+        try { return value.toDate().toISOString(); } catch { return null; }
+      }
+      return value ?? null;
+    };
+
+    return {
+      ...data,
+      createdAt: toISO(data.createdAt) || new Date().toISOString(),
+      startAt: toISO(data.startAt),
+      openAt: toISO(data.openAt),
+      dueDate: toISO(data.dueDate),
+    } as ActivityRecord;
+  }
+
   /**
    * Obtiene estadísticas de uso
    */
@@ -439,21 +597,31 @@ export class FirestoreDatabaseService {
       const db = this.getDb();
       let grades = 0, attendance = 0, activities = 0;
 
+      console.log('📊 Contando registros en Firestore...');
+
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
+      console.log(`📚 Encontrados ${coursesSnapshot.size} cursos`);
       
       for (const courseDoc of coursesSnapshot.docs) {
-        const gradesSnap = await getDocs(collection(db, `courses/${courseDoc.id}/grades`));
-        const attSnap = await getDocs(collection(db, `courses/${courseDoc.id}/attendance`));
-        const actSnap = await getDocs(collection(db, `courses/${courseDoc.id}/activities`));
+        const courseId = courseDoc.id;
+        
+        const gradesSnap = await getDocs(collection(db, `courses/${courseId}/grades`));
+        const attSnap = await getDocs(collection(db, `courses/${courseId}/attendance`));
+        const actSnap = await getDocs(collection(db, `courses/${courseId}/activities`));
         
         grades += gradesSnap.size;
         attendance += attSnap.size;
         activities += actSnap.size;
+
+        if (gradesSnap.size > 0 || attSnap.size > 0 || actSnap.size > 0) {
+          console.log(`  📂 Curso ${courseId}: ${gradesSnap.size} grades, ${attSnap.size} attendance, ${actSnap.size} activities`);
+        }
       }
 
+      console.log(`✅ Total: ${grades} calificaciones, ${attendance} asistencias, ${activities} actividades`);
       return { grades, attendance, activities };
     } catch (error) {
-      console.error('Error obteniendo estadísticas:', error);
+      console.error('❌ Error obteniendo estadísticas:', error);
       return { grades: 0, attendance: 0, activities: 0 };
     }
   }
@@ -470,17 +638,29 @@ export class FirestoreDatabaseService {
   /**
    * Cuenta calificaciones por año
    */
-  async countGradesByYear(year: number): Promise<number> {
-    const grades = await this.getGradesByYear(year);
-    return grades.length;
+  async countGradesByYear(year: number): Promise<{ count: number; year: number }> {
+    try {
+      const grades = await this.getGradesByYear(year);
+      return { count: grades.length, year };
+    } catch (error) {
+      console.error('Error counting grades by year:', error);
+      return { count: 0, year };
+    }
   }
 
   /**
    * Cuenta todas las calificaciones
    */
-  async countAllGrades(): Promise<number> {
-    const stats = await this.getStats();
-    return stats.grades;
+  async countAllGrades(): Promise<{ total: number }> {
+    try {
+      console.log('🔢 [Firebase] Contando todas las calificaciones...');
+      const stats = await this.getStats();
+      console.log(`✅ [Firebase] Total de calificaciones: ${stats.grades}`);
+      return { total: stats.grades };
+    } catch (error) {
+      console.error('❌ [Firebase] Error counting all grades:', error);
+      return { total: 0 };
+    }
   }
 
   /**
@@ -490,25 +670,73 @@ export class FirestoreDatabaseService {
     try {
       const db = this.getDb();
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
-      
+
+      // 1) Borrar subcolecciones de cada curso (grades, attendance, activities) y luego el documento del curso
       for (const courseDoc of coursesSnapshot.docs) {
-        const batch = writeBatch(db);
-        
-        // Eliminar grades
-        const gradesSnap = await getDocs(collection(db, `courses/${courseDoc.id}/grades`));
-        gradesSnap.forEach(doc => batch.delete(doc.ref));
-        
-        // Eliminar attendance
-        const attSnap = await getDocs(collection(db, `courses/${courseDoc.id}/attendance`));
-        attSnap.forEach(doc => batch.delete(doc.ref));
-        
-        // Eliminar activities
-        const actSnap = await getDocs(collection(db, `courses/${courseDoc.id}/activities`));
-        actSnap.forEach(doc => batch.delete(doc.ref));
-        
-        await batch.commit();
+        const courseId = courseDoc.id;
+
+        // Utilidad: borrar todos los documentos de una subcolección en chunks
+        const deleteSubcollection = async (path: string) => {
+          try {
+            const coll = collection(db, path);
+            const snap = await getDocs(coll);
+            if (snap.size === 0) return;
+            const CHUNK = 200;
+            const docs = snap.docs;
+            for (let i = 0; i < docs.length; i += CHUNK) {
+              const part = docs.slice(i, i + CHUNK);
+              const batch = writeBatch(db);
+              for (const d of part) batch.delete(d.ref);
+              await batch.commit();
+            }
+          } catch (e) {
+            console.warn(`[Firestore clearAllData] No se pudo limpiar subcolección ${path}:`, e);
+          }
+        };
+
+        await deleteSubcollection(`courses/${courseId}/grades`);
+        await deleteSubcollection(`courses/${courseId}/attendance`);
+        await deleteSubcollection(`courses/${courseId}/activities`);
+
+        // Finalmente eliminar el documento del curso
+        try {
+          await deleteDoc(doc(db, 'courses', courseId));
+        } catch (e) {
+          console.warn(`[Firestore clearAllData] No se pudo eliminar el curso ${courseId}:`, e);
+        }
       }
-      
+
+      // 2) Intentar limpiar colecciones de estructura y usuarios si existieran
+      const maybeCollections = [
+        'users',
+        'students',
+        'teachers',
+        'administrators',
+        'sections',
+        'subjects',
+        'teacher-assignments',
+        'student-assignments',
+        'assignments'
+      ];
+
+      for (const collName of maybeCollections) {
+        try {
+          const snap = await getDocs(collection(db, collName));
+          if (snap.size === 0) continue;
+          const CHUNK = 300;
+          const docs = snap.docs;
+          for (let i = 0; i < docs.length; i += CHUNK) {
+            const part = docs.slice(i, i + CHUNK);
+            const batch = writeBatch(db);
+            for (const d of part) batch.delete(d.ref);
+            await batch.commit();
+          }
+        } catch (e) {
+          // Si la colección no existe o hay permisos restringidos, registrar y continuar
+          console.info(`[Firestore clearAllData] Colección opcional '${collName}' no disponible o ya vacía.`);
+        }
+      }
+
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
@@ -543,6 +771,63 @@ export class FirestoreDatabaseService {
    */
   async insertActivities(activities: ActivityRecord[], onProgress?: (progress: any) => void): Promise<{ success: boolean; error?: string }> {
     return this.saveActivities(activities);
+  }
+
+  async getActivitiesByYear(year: number): Promise<{ activities: ActivityRecord[] }> {
+    try {
+      const db = this.getDb();
+      const allActivities: ActivityRecord[] = [];
+
+      const coursesSnapshot = await getDocs(collection(db, 'courses'));
+
+      for (const courseDoc of coursesSnapshot.docs) {
+        const courseId = courseDoc.id;
+        const activitiesRef = collection(db, `courses/${courseId}/activities`);
+        const activitiesSnapshot = await getDocs(query(activitiesRef, where('year', '==', year)));
+
+        activitiesSnapshot.forEach(docSnap => {
+          allActivities.push(this.fromFirestoreActivity(docSnap.data()));
+        });
+      }
+
+      return { activities: allActivities };
+    } catch (error) {
+      console.error('Error obteniendo actividades:', error);
+      return { activities: [] };
+    }
+  }
+
+  async deleteActivitiesByYear(year: number, onProgress?: (deleted: number) => void): Promise<{ success: boolean; deleted: number; error?: string }> {
+    try {
+      const db = this.getDb();
+      let deleted = 0;
+
+      const coursesSnapshot = await getDocs(collection(db, 'courses'));
+
+      for (const courseDoc of coursesSnapshot.docs) {
+        const activitiesRef = collection(db, `courses/${courseDoc.id}/activities`);
+        const activitiesSnapshot = await getDocs(query(activitiesRef, where('year', '==', year)));
+        if (activitiesSnapshot.size === 0) continue;
+
+        const docs = activitiesSnapshot.docs;
+        const CHUNK = 200;
+        for (let i = 0; i < docs.length; i += CHUNK) {
+          const part = docs.slice(i, i + CHUNK);
+          const batch = writeBatch(db);
+          for (const d of part) {
+            batch.delete(d.ref);
+          }
+          await batch.commit();
+          deleted += part.length;
+          try { onProgress?.(deleted); } catch {}
+        }
+      }
+
+      return { success: true, deleted };
+    } catch (error: any) {
+      console.error('Error eliminando actividades:', error);
+      return { success: false, deleted: 0, error: error.message };
+    }
   }
 }
 

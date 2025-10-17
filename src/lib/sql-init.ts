@@ -1,6 +1,7 @@
 // Inicialización global de SQL para conectar inmediatamente después del login
 import { sqlDatabase } from './sql-database';
-import { setForceIDB } from './sql-config';
+import { setForceIDB, isFirebaseEnabled } from './sql-config';
+import { FirestoreDatabaseService } from './firestore-database';
 
 let isInitialized = false;
 let isInitializing = false;
@@ -49,35 +50,41 @@ export async function initializeSQL(force = false): Promise<boolean> {
   notifyStatusChange('connecting');
   
   try {
-    console.log('🔌 Iniciando conexión SQL...');
+    const usingFirebase = isFirebaseEnabled();
+    console.log(`🔌 Iniciando conexión ${usingFirebase ? 'Firebase/Firestore' : 'SQL (Supabase)'}...`);
     const startTime = Date.now();
     
-    const result = await sqlDatabase.testConnection();
+    // Seleccionar backend según proveedor activo
+    const result = usingFirebase
+      ? await FirestoreDatabaseService.instance().testConnection()
+      : await sqlDatabase.testConnection();
     const elapsed = Date.now() - startTime;
     
     if (result?.success) {
       setForceIDB(false);
       isInitialized = true;
       notifyStatusChange('connected');
-      console.log(`✅ SQL conectado exitosamente en ${elapsed}ms`);
+      console.log(`✅ ${usingFirebase ? 'Firestore' : 'SQL'} conectado exitosamente en ${elapsed}ms`);
       
-      // Cargar contadores básicos en background para precarga
-      try {
-        const currentYear = new Date().getFullYear();
-        const [totalRes, yearRes] = await Promise.all([
-          sqlDatabase.countAllGrades(),
-          sqlDatabase.countGradesByYear(currentYear)
-        ]);
-        console.log(`📊 Contadores SQL: Total ${totalRes.total}, Año ${currentYear}: ${yearRes.count}`);
-      } catch (e) {
-        console.warn('Error precargando contadores SQL:', e);
+      // Cargar contadores básicos en background SOLO cuando usamos Supabase
+      if (!usingFirebase) {
+        try {
+          const currentYear = new Date().getFullYear();
+          const [totalRes, yearRes] = await Promise.all([
+            sqlDatabase.countAllGrades(),
+            sqlDatabase.countGradesByYear(currentYear)
+          ]);
+          console.log(`📊 Contadores SQL: Total ${totalRes.total}, Año ${currentYear}: ${yearRes.count}`);
+        } catch (e) {
+          console.warn('Error precargando contadores SQL:', e);
+        }
       }
       
       return true;
     } else {
       setForceIDB(true);
       notifyStatusChange('failed');
-      console.warn(`❌ SQL connection failed in ${elapsed}ms:`, (result as any)?.error);
+      console.warn(`❌ Conexión ${usingFirebase ? 'Firestore' : 'SQL'} falló en ${elapsed}ms:`, (result as any)?.error);
       return false;
     }
   } catch (e: any) {

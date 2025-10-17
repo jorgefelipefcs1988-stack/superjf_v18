@@ -24,10 +24,12 @@ export function GradesImportProgress({
   kind = 'grades'
 }: Props) {
   const [timer, setTimer] = useState(0);
+  const localStartRef = useState<number>(() => Date.now())[0];
   // No permitir cerrar cuando aún no hay progreso (estado previo/franja) o mientras procesa
   const canClose = useMemo(() => {
     if (!progress) return false;
-    return progress.phase === 'completado' || progress.phase === 'error';
+    const reachedEnd = progress.total > 0 && progress.current >= progress.total;
+    return progress.phase === 'completado' || progress.phase === 'error' || reachedEnd;
   }, [progress]);
   // Id estable para enfocar el botón de cierre cuando sea posible
   const closeBtnId = 'progress-close-btn';
@@ -35,9 +37,13 @@ export function GradesImportProgress({
   useEffect(() => {
     let iv: any;
     if (progress && !canClose) {
-      iv = setInterval(() => setTimer(Date.now() - progress.startTime), 100);
+      const start = typeof progress.startTime === 'number' && !Number.isNaN(progress.startTime)
+        ? progress.startTime
+        : localStartRef;
+      iv = setInterval(() => setTimer(Date.now() - start), 200);
     } else if (progress) {
-      setTimer(progress.elapsedTime);
+      const ms = typeof progress.elapsedTime === 'number' ? progress.elapsedTime : timer;
+      setTimer(ms);
     }
     return () => iv && clearInterval(iv);
   }, [progress, canClose]);
@@ -71,7 +77,7 @@ export function GradesImportProgress({
       case 'finalizando': return 'Finalizando carga';
       case 'completado': return 'Completado';
       case 'error': return 'Error';
-      default: return 'Iniciando...';
+      default: return kind === 'attendance' ? 'Procesando asistencia' : 'Procesando calificaciones';
     }
   };
 
@@ -142,23 +148,12 @@ export function GradesImportProgress({
                 <span>
                   {progress.total ? Math.round((progress.current / progress.total) * 100) : 0}% completado
                 </span>
-                <span>✅ {progress.success} | ❌ {progress.errors}</span>
-              </div>
-            </div>
-
-            {/* Estadísticas */}
-            <div className="grid grid-cols-3 gap-4 text-center">
-              <div className="p-3 bg-green-50 dark:bg-green-950 rounded-lg">
-                <div className="text-lg font-bold text-green-600">{progress.success}</div>
-                <div className="text-xs text-green-600">Exitosas</div>
-              </div>
-              <div className="p-3 bg-red-50 dark:bg-red-950 rounded-lg">
-                <div className="text-lg font-bold text-red-600">{progress.errors}</div>
-                <div className="text-xs text-red-600">Errores</div>
-              </div>
-              <div className="p-3 bg-blue-50 dark:bg-blue-950 rounded-lg">
-                <div className="text-lg font-bold text-blue-600">{progress.total}</div>
-                <div className="text-xs text-blue-600">Total</div>
+                <span>
+                  {(() => {
+                    const succ = typeof progress.success === 'number' ? progress.success : Math.max(0, (progress.current || 0) - (progress.errors || 0));
+                    return <>✅ {succ} | ❌ {progress.errors || 0}</>;
+                  })()}
+                </span>
               </div>
             </div>
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { sqlDB } from '@/lib/idb-sql';
-import { setForceIDB } from '@/lib/sql-config';
+import { setForceIDB, isFirebaseEnabled } from '@/lib/sql-config';
 import { firestoreDB } from '@/lib/firestore-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { getGradingConfig } from '@/lib/grading';
@@ -55,10 +55,8 @@ export interface ActivityRecord {
   year: number;
 }
 
-// (El backend ahora es IndexedDB; ya no se usa localStorage simulado)
-
-// Proveedor dinámico: Firestore
-const backend = () => (firestoreDB);
+// (El backend ahora decide dinámicamente: Firestore si está habilitado, sino IndexedDB)
+const backend = () => (isFirebaseEnabled() ? (firestoreDB as any) : (sqlDB as any));
 const sqlDatabase = {
   testConnection: () => backend().testConnection(),
   insertGrades: (grades: GradeRecord[], onProgress?: (progress: { processed: number; total: number; currentBatch: number; totalBatches: number; errors: number; successRate: number }) => void) => backend().insertGrades(grades as any, onProgress),
@@ -167,7 +165,19 @@ export function useGradesSQL() {
   const getGradesByYear = useCallback(async (year: number) => {
     try {
       const res = await sqlDatabase.getGradesByYear(year);
-      return res.grades;
+      
+      // El backend puede devolver directamente un array (Firebase) o un objeto con .grades (IndexedDB/Supabase)
+      let grades: any[];
+      if (Array.isArray(res)) {
+        grades = res;
+      } else if (res && typeof res === 'object' && Array.isArray(res.grades)) {
+        grades = res.grades;
+      } else {
+        console.warn(`⚠️ getGradesByYear returned invalid format for year ${year}:`, res);
+        return [];
+      }
+      
+      return grades;
     } catch (e: any) {
       console.error('Error getting grades by year:', e);
       return [];
@@ -353,7 +363,19 @@ export function useGradesSQL() {
   const getActivitiesByYear = useCallback(async (year: number) => {
     try {
       const res = await sqlDatabase.getActivitiesByYear(year);
-      return (res as any)?.activities || [];
+      
+      // El backend puede devolver directamente un array o un objeto con .activities
+      let activities: any[];
+      if (Array.isArray(res)) {
+        activities = res;
+      } else if (res && typeof res === 'object' && Array.isArray((res as any).activities)) {
+        activities = (res as any).activities;
+      } else {
+        console.warn(`⚠️ getActivitiesByYear returned invalid format for year ${year}:`, res);
+        return [];
+      }
+      
+      return activities;
     } catch (e: any) {
       console.error('Error getting activities by year:', e);
       return [];
@@ -443,46 +465,63 @@ export function useGradesSQL() {
         logs: [...prev.logs, '🧹 Eliminando calificaciones vía API...']
       }));
 
-      console.log(`🗑️ [HOOK] Llamando a endpoint API para borrar año ${year}...`);
+      console.log(`🗑️ [HOOK] Iniciando borrado para año ${year}...`);
 
       let res: any = null;
       let usedFallback = false;
+      const usingFirebase = isFirebaseEnabled();
 
-      // Intentar primero el endpoint API (si existe)
-      try {
-        const response = await fetch('/api/admin/delete-grades', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ year }),
-        });
+      // Si Firebase está habilitado, saltar endpoint Supabase y usar método directo
+      if (!usingFirebase) {
+        console.log(`🗑️ [HOOK] Intentando endpoint API para borrar año ${year}...`);
+        // Intentar primero el endpoint API (si existe y no es Firebase)
+        try {
+          const response = await fetch('/api/admin/delete-grades', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ year }),
+          });
 
-        if (response.ok) {
-          const apiResult = await response.json();
-          console.log(`✅ [HOOK] Resultado del endpoint API:`, apiResult);
-          res = {
-            success: apiResult.success,
-            deleted: apiResult.deleted,
-            beforeCount: apiResult.beforeCount,
-            afterCount: apiResult.afterCount
-          };
-        } else {
-          // Endpoint existe pero falló - usar fallback
-          console.warn(`⚠️ [HOOK] Endpoint API respondió con error, usando fallback directo...`);
+          if (response.ok) {
+            const apiResult = await response.json();
+            console.log(`✅ [HOOK] Resultado del endpoint API:`, apiResult);
+            res = {
+              success: apiResult.success,
+              deleted: apiResult.deleted,
+              beforeCount: apiResult.beforeCount,
+              afterCount: apiResult.afterCount
+            };
+          } else {
+            // Endpoint existe pero falló - usar fallback
+            console.warn(`⚠️ [HOOK] Endpoint API respondió con error, usando fallback directo...`);
+            usedFallback = true;
+          }
+        } catch (apiError: any) {
+          // Endpoint no existe o error de red - usar fallback silenciosamente
+          console.log(`ℹ️ [HOOK] Endpoint API no disponible, usando método directo...`);
           usedFallback = true;
         }
-      } catch (apiError: any) {
-        // Endpoint no existe o error de red - usar fallback silenciosamente
-        console.log(`ℹ️ [HOOK] Endpoint API no disponible, usando método directo...`);
+      } else {
+        console.log(`🔥 [HOOK] Firebase habilitado, usando método directo sin intentar endpoint Supabase...`);
         usedFallback = true;
       }
 
-      // Si el endpoint API no funcionó, usar método directo
+      // Si el endpoint API no funcionó o Firebase está habilitado, usar método directo
       if (!res || usedFallback) {
         try {
           console.log(`🔄 [HOOK] Usando método directo deleteGradesByYear...`);
-          res = await sqlDatabase.deleteGradesByYear(year);
+          // Con progreso: actualizar barra al ritmo de eliminados
+          res = await (sqlDatabase as any).deleteGradesByYear(year, (deletedCount: number) => {
+            setDeleteProgress(prev => prev && ({
+              ...prev,
+              current: Math.min(prev.total || 0, deletedCount),
+              success: deletedCount,
+              phase: 'procesando',
+              logs: (deletedCount % 200 === 0) ? [...prev.logs, `… ${deletedCount} registros eliminados`] : prev.logs,
+            }));
+          });
           
           if (usedFallback) {
             setDeleteProgress(prev => prev && ({
