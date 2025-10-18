@@ -1417,6 +1417,107 @@ export class EducationAutomation {
       return { reassigned: 0 };
     }
   }
+
+  /**
+   * Asigna estudiantes por índice a las secciones estándar (A/B) cuando faltan courseId/sectionId.
+   * Supone un orden del CSV de 24 bloques de 45 estudiantes (1ro Básico A/B … 4to Medio A/B).
+   * Solo afecta a estudiantes que NO tienen courseId o sectionId. Crea registros en student-assignments.
+   */
+  static assignStudentsByIndex(year?: number): { assigned: number; message: string } {
+    try {
+      const y = year;
+      const courses = y ? LocalStorageManager.getCoursesForYear(y) : LocalStorageManager.getCourses();
+      const sections = y ? LocalStorageManager.getSectionsForYear(y) : LocalStorageManager.getSections();
+      const students = y ? LocalStorageManager.getStudentsForYear(y) : LocalStorageManager.getStudents();
+
+      if (!Array.isArray(students) || students.length === 0) {
+        return { assigned: 0, message: 'No hay estudiantes para asignar' };
+      }
+
+      // Mapa rápido por nombre de curso y letra de sección
+      const byCourseName = new Map<string, any>();
+      for (const c of courses || []) byCourseName.set(String(c.name), c);
+
+      const byCourseAndLetter = new Map<string, any>();
+      for (const s of sections || []) byCourseAndLetter.set(`${s.courseId}|${String(s.name).toUpperCase()}`, s);
+
+      // Distribución estándar 24 x 45
+      const blocks: Array<{ curso: string; letra: 'A'|'B'; inicio: number; fin: number }> = [
+        { curso: '1ro Básico', letra: 'A', inicio: 0, fin: 45 },
+        { curso: '1ro Básico', letra: 'B', inicio: 45, fin: 90 },
+        { curso: '2do Básico', letra: 'A', inicio: 90, fin: 135 },
+        { curso: '2do Básico', letra: 'B', inicio: 135, fin: 180 },
+        { curso: '3ro Básico', letra: 'A', inicio: 180, fin: 225 },
+        { curso: '3ro Básico', letra: 'B', inicio: 225, fin: 270 },
+        { curso: '4to Básico', letra: 'A', inicio: 270, fin: 315 },
+        { curso: '4to Básico', letra: 'B', inicio: 315, fin: 360 },
+        { curso: '5to Básico', letra: 'A', inicio: 360, fin: 405 },
+        { curso: '5to Básico', letra: 'B', inicio: 405, fin: 450 },
+        { curso: '6to Básico', letra: 'A', inicio: 450, fin: 495 },
+        { curso: '6to Básico', letra: 'B', inicio: 495, fin: 540 },
+        { curso: '7mo Básico', letra: 'A', inicio: 540, fin: 585 },
+        { curso: '7mo Básico', letra: 'B', inicio: 585, fin: 630 },
+        { curso: '8vo Básico', letra: 'A', inicio: 630, fin: 675 },
+        { curso: '8vo Básico', letra: 'B', inicio: 675, fin: 720 },
+        { curso: '1ro Medio', letra: 'A', inicio: 720, fin: 765 },
+        { curso: '1ro Medio', letra: 'B', inicio: 765, fin: 810 },
+        { curso: '2do Medio', letra: 'A', inicio: 810, fin: 855 },
+        { curso: '2do Medio', letra: 'B', inicio: 855, fin: 900 },
+        { curso: '3ro Medio', letra: 'A', inicio: 900, fin: 945 },
+        { curso: '3ro Medio', letra: 'B', inicio: 945, fin: 990 },
+        { curso: '4to Medio', letra: 'A', inicio: 990, fin: 1035 },
+        { curso: '4to Medio', letra: 'B', inicio: 1035, fin: 1080 }
+      ];
+
+      // Cargar asignaciones existentes del año
+      const existingAssignments: any[] = y ? LocalStorageManager.getStudentAssignmentsForYear(y) : [];
+      const keySet = new Set(existingAssignments.map(a => `${a.studentId}:${a.sectionId}`));
+
+      let assigned = 0;
+      const updated = [...students];
+      const newAssignments: any[] = [];
+
+      for (const block of blocks) {
+        const course = byCourseName.get(block.curso);
+        if (!course) continue;
+        const section = byCourseAndLetter.get(`${course.id}|${block.letra}`);
+        if (!section) continue;
+
+        for (let i = block.inicio; i < block.fin && i < updated.length; i++) {
+          const s = updated[i];
+          if (s?.courseId && s?.sectionId) continue; // ya asignado
+          // asignar
+          updated[i] = { ...s, courseId: course.id, sectionId: section.id };
+          assigned++;
+          // crear student-assignment si no existe
+          const saKey = `${s.id}:${section.id}`;
+          if (s?.id && !keySet.has(saKey)) {
+            newAssignments.push({
+              id: `sa-${s.id}-${section.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+              studentId: s.id,
+              courseId: course.id,
+              sectionId: section.id,
+              isActive: true,
+              assignedAt: new Date().toISOString(),
+              source: 'index-fallback'
+            });
+            keySet.add(saKey);
+          }
+        }
+      }
+
+      if (assigned > 0) {
+        y ? LocalStorageManager.setStudentsForYear(y, updated) : LocalStorageManager.setStudents(updated);
+        if (y && newAssignments.length > 0) {
+          LocalStorageManager.setStudentAssignmentsForYear(y, [...existingAssignments, ...newAssignments]);
+        }
+      }
+
+      return { assigned, message: `Asignados por índice: ${assigned}` };
+    } catch (e) {
+      return { assigned: 0, message: 'Error en asignación por índice' };
+    }
+  }
   /**
    * Crear secciones A y B para TODOS los cursos (versión de corrección)
    */

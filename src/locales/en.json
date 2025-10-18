@@ -859,6 +859,8 @@
     "userManagementAdministrators": "Administrators",
     "userManagementTeachers": "Teachers",
     "userManagementStudents": "Students",
+    "filterShowing": "Showing",
+    "clearFilter": "Clear filter",
     "userManagementCreateUser": "Create User",
     "userManagementCreateStudent": "Create Student",
     "userManagementCreateTeacher": "Create Teacher",

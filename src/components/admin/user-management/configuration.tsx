@@ -117,6 +117,8 @@ export default function Configuration() {
   const [showAttendanceSQLModal, setShowAttendanceSQLModal] = useState(false);
   // Suscripción en tiempo real al documento de progreso (para Firebase bulk)
   const progressUnsubRef = useRef<null | (() => void)>(null);
+  // Guardar último progreso enviado para evitar spam de eventos
+  const progressLastSentRef = useRef<number>(0);
   
   // Detección del proveedor de base de datos (Firebase/Supabase/IDB)
   const [dbProvider, setDbProvider] = useState<string>('');
@@ -561,14 +563,20 @@ export default function Configuration() {
         let apiOk = false;
         let canUseAdmin = false;
         try {
-          const diagResp = await fetch('/api/firebase/admin-diagnostics');
+          const diagResp = await fetch('/api/firebase/admin-diagnostics', {
+            method: 'GET',
+            headers: { 'Content-Type': 'application/json' }
+          });
           if (diagResp.ok) {
             const diag = await diagResp.json();
             canUseAdmin = !!diag?.firebase?.initialized && !!diag?.firebase?.hasProjectId && !diag?.firebase?.error;
             console.log('[Diagnóstico Admin]', diag);
+          } else {
+            console.warn('[Diagnóstico Admin] Respuesta no OK:', diagResp.status);
           }
         } catch (dErr) {
-          console.warn('No se pudo obtener diagnóstico Admin', dErr);
+          console.warn('[Diagnóstico Admin] Endpoint no disponible o error de red:', dErr);
+          // Continuar sin Firebase - no es error crítico
         }
         if (canUseAdmin) {
           try {
@@ -645,6 +653,19 @@ export default function Configuration() {
                   } as any;
                 });
 
+                // Emitir evento público para que otras pestañas/componentes muestren progreso
+                try {
+                  const pct = Math.round((current / Math.max(1, total)) * 100);
+                  // Throttle eventos al menos 300ms y si cambia el porcentaje
+                  const now = Date.now();
+                  if (pct !== progressLastSentRef.current && now - (progressLastSentRef.current || 0) > 300) {
+                    progressLastSentRef.current = pct;
+                    window.dispatchEvent(new CustomEvent('sqlImportProgress', { detail: { year: selectedYear, current, total, percent: pct, timestamp: Date.now(), source: 'firebase-admin' } }));
+                  }
+                } catch (evErr) {
+                  // no bloquear si falla
+                }
+
                 // NO auto-cerrar aquí - se cerrará después de actualizar contadores en respuesta API
                 if (d.status === 'completed' || current >= total) {
                   try { progressUnsubRef.current?.(); progressUnsubRef.current = null; } catch {}
@@ -664,15 +685,20 @@ export default function Configuration() {
               console.warn('⚠️ No se pudo suscribir a progreso en tiempo real:', subErr);
             }
             
-            const response = await fetch('/api/firebase/bulk-upload-grades', { method: 'POST', body: formData });
+            try {
+              const response = await fetch('/api/firebase/bulk-upload-grades', { 
+                method: 'POST', 
+                body: formData,
+                signal: AbortSignal.timeout(120000) // 2 minutos timeout
+              });
             
-            if (response.ok) {
-              const result = await response.json();
-              apiOk = true; // <- marcar éxito para evitar fallback
-              console.log(`✅ Respuesta del servidor recibida:`);
-              console.log(`   📊 Procesadas: ${result.processed} calificaciones`);
-              console.log(`   🗂️ Actividades: ${result.activities} generadas`);
-              console.log(`   ❌ Errores: ${result.totalErrors || 0}`);
+              if (response.ok) {
+                const result = await response.json();
+                apiOk = true; // <- marcar éxito para evitar fallback
+                console.log(`✅ Respuesta del servidor recibida:`);
+                console.log(`   📊 Procesadas: ${result.processed} calificaciones`);
+                console.log(`   🗂️ Actividades: ${result.activities} generadas`);
+                console.log(`   ❌ Errores: ${result.totalErrors || 0}`);
               
               // Actualizar progreso mostrando que se están actualizando contadores
               setGradesProgress(prev => ({
@@ -705,22 +731,43 @@ export default function Configuration() {
               try {
                 // Evento para calificaciones SQL/Firestore
                 window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { 
-                  detail: { year: selectedYear, count: result.processed } 
+                  detail: { 
+                    year: selectedYear, 
+                    count: result.processed,
+                    timestamp: Date.now(),
+                    source: 'firebase-admin'
+                  } 
                 }));
                 
                 // Evento para actividades SQL/Firestore
                 window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { 
-                  detail: { year: selectedYear, count: result.activities ?? 0 } 
+                  detail: { 
+                    year: selectedYear, 
+                    count: result.activities ?? 0,
+                    timestamp: Date.now(),
+                    source: 'firebase-admin'
+                  } 
                 }));
                 
                 // Evento genérico de actualización de datos
                 window.dispatchEvent(new CustomEvent('dataUpdated', { 
-                  detail: { type: 'grades', year: selectedYear } 
+                  detail: { 
+                    type: 'grades', 
+                    year: selectedYear,
+                    timestamp: Date.now(),
+                    source: 'firebase-admin'
+                  } 
                 }));
                 
                 // Evento para actualizar estadísticas en pestaña Configuración
                 window.dispatchEvent(new CustomEvent('dataImported', { 
-                  detail: { type: 'grades', year: selectedYear, count: result.processed } 
+                  detail: { 
+                    type: 'grades', 
+                    year: selectedYear, 
+                    count: result.processed,
+                    timestamp: Date.now(),
+                    source: 'firebase-admin'
+                  } 
                 }));
                 
                 // Forzar actualización de estadísticas del sistema
@@ -761,14 +808,17 @@ export default function Configuration() {
                 setGradesProgress({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
               }, 1500);
               
-              e.target.value = '';
-              return; // éxito
-            } else {
-              const error = await response.json().catch(() => ({ error: 'Error desconocido en API' }));
-              console.warn('⚠️ API bulk-upload-grades falló, fallback cliente:', error);
+                e.target.value = '';
+                return; // éxito
+              } else {
+                const error = await response.json().catch(() => ({ error: 'Error desconocido en API' }));
+                console.warn('⚠️ API bulk-upload-grades falló, fallback cliente:', error);
+              }
+            } catch (apiErr: any) {
+              console.warn('⚠️ Excepción en bulk-upload-grades, fallback cliente:', apiErr?.message || apiErr);
             }
-          } catch (apiErr: any) {
-            console.warn('⚠️ Excepción en bulk-upload-grades, fallback cliente:', apiErr?.message || apiErr);
+          } catch (canUseAdminErr) {
+            console.error('❌ Error al verificar Admin SDK:', canUseAdminErr);
           }
         } else {
           console.warn('⚠️ Admin SDK no inicializado o sin projectId -> fallback cliente');
@@ -1216,36 +1266,70 @@ export default function Configuration() {
         console.warn('⚠️ Error al refrescar contadores:', refreshError);
       }
       
-      // 🔔 Emitir eventos para que la UI se actualice
+      // 🔔 Emitir eventos para que la UI se actualice INMEDIATAMENTE
       console.log(`🔔 Emitiendo eventos de actualización para calificaciones y actividades...`);
       try {
         // Evento para calificaciones SQL/Firestore
-        window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { 
-          detail: { year: selectedYear, count: grades.length } 
-        }));
+        const gradesEvent = new CustomEvent('sqlGradesUpdated', { 
+          detail: { 
+            year: selectedYear, 
+            count: grades.length,
+            timestamp: Date.now(),
+            source: 'bulk-upload'
+          } 
+        });
+        window.dispatchEvent(gradesEvent);
+        console.log(`✅ Evento sqlGradesUpdated emitido para ${grades.length} calificaciones`);
         
         // Evento para actividades SQL/Firestore
-        window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { 
-          detail: { year: selectedYear, added: activities.length } 
-        }));
+        const activitiesEvent = new CustomEvent('sqlActivitiesUpdated', { 
+          detail: { 
+            year: selectedYear, 
+            added: activities.length,
+            timestamp: Date.now(),
+            source: 'bulk-upload'
+          } 
+        });
+        window.dispatchEvent(activitiesEvent);
+        console.log(`✅ Evento sqlActivitiesUpdated emitido para ${activities.length} actividades`);
         
         // Evento genérico de actualización de datos
-        window.dispatchEvent(new CustomEvent('dataUpdated', { 
-          detail: { type: 'grades', year: selectedYear } 
-        }));
+        const dataUpdatedEvent = new CustomEvent('dataUpdated', { 
+          detail: { 
+            type: 'grades', 
+            year: selectedYear,
+            timestamp: Date.now(),
+            source: 'bulk-upload'
+          } 
+        });
+        window.dispatchEvent(dataUpdatedEvent);
+        console.log(`✅ Evento dataUpdated emitido`);
         
         // Evento para actualizar estadísticas en pestaña Configuración
-        window.dispatchEvent(new CustomEvent('dataImported', { 
-          detail: { type: 'grades', year: selectedYear, count: grades.length } 
-        }));
+        const dataImportedEvent = new CustomEvent('dataImported', { 
+          detail: { 
+            type: 'grades', 
+            year: selectedYear, 
+            count: grades.length,
+            timestamp: Date.now(),
+            source: 'bulk-upload'
+          } 
+        });
+        window.dispatchEvent(dataImportedEvent);
+        console.log(`✅ Evento dataImported emitido`);
         
         // Forzar actualización de estadísticas del sistema
         window.dispatchEvent(new StorageEvent('storage', { 
           key: 'force-stats-update', 
-          newValue: String(Date.now()) 
+          newValue: String(Date.now()),
+          storageArea: localStorage
         }));
+        console.log(`✅ Evento storage emitido`);
         
-        console.log(`✅ Eventos de actualización emitidos correctamente`);
+        // Pequeño delay para asegurar que los listeners tengan tiempo de procesar
+        await new Promise(r => setTimeout(r, 100));
+        
+        console.log(`✅ TODOS los eventos de actualización emitidos correctamente con timestamp ${Date.now()}`);
       } catch (eventError) {
         console.warn('⚠️ Error al emitir eventos de actualización:', eventError);
       }
@@ -4303,6 +4387,8 @@ export default function Configuration() {
 
   // Reasignar y recalcular contadores inmediatamente tras la importación
   try { EducationAutomation.reassignStudentsToExistingSections?.(selectedYear); } catch {}
+  // Fallback robusto: si quedaron estudiantes sin courseId/sectionId, asignar por índice 24x45
+  try { EducationAutomation.assignStudentsByIndex?.(selectedYear); } catch {}
   try { EducationAutomation.recalculateSectionCounts?.(translate, selectedYear); } catch {}
   // Disparar eventos para actualizar otras vistas
   try { window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import' } })); } catch {}
@@ -5725,6 +5811,7 @@ export default function Configuration() {
   const students: any[] = LocalStorageManager.getStudentsForYear(selectedYear);
   const teachers: any[] = LocalStorageManager.getTeachersForYear(selectedYear);
   const teacherAssignments: any[] = LocalStorageManager.getTeacherAssignmentsForYear(selectedYear);
+  const studentAssignments: any[] = LocalStorageManager.getStudentAssignmentsForYear(selectedYear);
       const admins: any[] = JSON.parse(localStorage.getItem('smart-student-administrators') || '[]');
       const allUsers: any[] = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
 
@@ -5734,6 +5821,7 @@ export default function Configuration() {
       let createdAdmins = 0;
       let errors: string[] = [];
       let createdTeacherAssignments = 0;
+      let createdStudentAssignments = 0;
 
       // Asignaciones pendientes cuando el curso/sección aún no existe en el momento de leer la fila
       const pendingTeacherAssignments: Array<{
@@ -5922,6 +6010,31 @@ export default function Configuration() {
             allUsers.push({ ...studentRecord, role: 'student', password, displayName: name, email: baseUser.email, username: baseUser.username });
           }
           createdStudents++;
+
+          // 🆕 CREAR ASIGNACIONES AUTOMÁTICAS DE ESTUDIANTE A MATERIAS
+          // Por cada asignatura permitida, crear una asignación para este estudiante
+          for (const subjectName of allowedSubjects) {
+            // Verificar que no exista ya esta asignación
+            const existingAssignment = studentAssignments.find((sa: any) =>
+              sa.studentId === idToUse &&
+              sa.sectionId === section.id &&
+              sa.subjectName === subjectName
+            );
+            
+            if (!existingAssignment) {
+              studentAssignments.push({
+                id: `sa-${idToUse}-${section.id}-${subjectName}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                studentId: idToUse,
+                studentUsername: studentRecord.username,
+                courseId: course.id,
+                sectionId: section.id,
+                subjectName,
+                isActive: true,
+                createdAt: new Date().toISOString()
+              });
+              createdStudentAssignments++;
+            }
+          }
         } else if (role === 'teacher') {
           // Permitir múltiples filas para el mismo profesor (merge), pero bloquear si el username pertenece a OTRO rol
           const existingUser = findUserByUsername(username);
@@ -6079,10 +6192,14 @@ export default function Configuration() {
   }
       try { window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-excel-users-dedup', total: uniqueUsers.length } })); } catch {}
   LocalStorageManager.setTeacherAssignmentsForYear(selectedYear, teacherAssignments);
+  LocalStorageManager.setStudentAssignmentsForYear(selectedYear, studentAssignments);
   // Espejo global para compatibilidad con páginas que leen sin año
   try { localStorage.setItem('smart-student-teacher-assignments', JSON.stringify(teacherAssignments)); } catch {}
+  try { localStorage.setItem('smart-student-student-assignments', JSON.stringify(studentAssignments)); } catch {}
   try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-teacher-assignments', newValue: JSON.stringify(teacherAssignments) })); } catch {}
+  try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-student-assignments', newValue: JSON.stringify(studentAssignments) })); } catch {}
   try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'bulk-import-excel-initial' } })); } catch {}
+  try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'bulk-import-excel-initial' } })); } catch {}
 
       // Auto: crear cursos/Secciones estándar si faltan y recalcular contadores
       try {
@@ -6190,7 +6307,7 @@ export default function Configuration() {
 
       toast({
         title: 'Carga masiva completada',
-        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}. Errores: ${errors.length}${shortSummary}`,
+        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}, Asignaciones estudiante: ${createdStudentAssignments}. Errores: ${errors.length}${shortSummary}`,
         variant: errors.length ? 'destructive' : 'default'
       });
 

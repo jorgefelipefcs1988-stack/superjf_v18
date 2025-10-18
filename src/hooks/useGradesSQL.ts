@@ -324,16 +324,22 @@ export function useGradesSQL() {
         });
       } catch {}
 
-      // Avisar al componente padre
+      // Avisar al componente padre CON TIMESTAMP
       try {
+        console.log(`🔔 [HOOK] Disparando evento sqlGradesUpdated con ${success} calificaciones`);
         window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
           detail: {
             year: currentYear,
             gradesAdded: success,
-            totalGrades: success
+            totalGrades: success,
+            timestamp: Date.now(),
+            source: 'useGradesSQL'
           }
         }));
-      } catch {}
+        console.log(`✅ [HOOK] Evento sqlGradesUpdated disparado correctamente`);
+      } catch (e) {
+        console.warn('⚠️ [HOOK] Error disparando evento:', e);
+      }
 
       toast({
         title: 'Calificaciones guardadas',
@@ -393,8 +399,19 @@ export function useGradesSQL() {
         await new Promise(r => setTimeout(r, 10));
       }
       try {
-        window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { year: activities[0]?.year } }));
-      } catch {}
+        console.log(`🔔 [HOOK] Disparando evento sqlActivitiesUpdated con ${activities.length} actividades`);
+        window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { 
+          detail: { 
+            year: activities[0]?.year,
+            activitiesAdded: activities.length,
+            timestamp: Date.now(),
+            source: 'useGradesSQL'
+          } 
+        }));
+        console.log(`✅ [HOOK] Evento sqlActivitiesUpdated disparado correctamente`);
+      } catch (e) {
+        console.warn('⚠️ [HOOK] Error disparando evento de actividades:', e);
+      }
       toast({ title: 'Actividades SQL guardadas', description: `${activities.length} actividades`, variant: 'default' });
       return true;
     } catch (e: any) {

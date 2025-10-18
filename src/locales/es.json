@@ -841,6 +841,8 @@
     "userManagementAdministrators": "Administradores",
     "userManagementTeachers": "Profesores",
     "userManagementStudents": "Estudiantes",
+    "filterShowing": "Mostrando",
+    "clearFilter": "Quitar filtro",
     "userManagementCreateUser": "Crear Usuario",
     "userManagementCreateStudent": "Crear Estudiante",
     "userManagementCreateTeacher": "Crear Profesor",
