@@ -523,11 +523,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       console.warn('Failed to migrate evaluation history:', error);
     }
 
-    // 🚀 INICIALIZAR SQL INMEDIATAMENTE DESPUÉS DEL LOGIN
+    // 🚀 INICIALIZAR SQL Y PRECARGAR CALIFICACIONES INMEDIATAMENTE DESPUÉS DEL LOGIN
     console.log('🔌 Iniciando conexión SQL post-login...');
-    initializeSQL().then(success => {
+    initializeSQL().then(async (success) => {
       if (success) {
         console.log('✅ SQL conectado inmediatamente post-login');
+        
+        // 🔥 PRECARGAR CALIFICACIONES DE FIREBASE PARA EL AÑO ACTUAL
+        try {
+          const currentYear = new Date().getFullYear();
+          console.log(`📊 Precargando calificaciones del año ${currentYear} desde Firebase...`);
+          
+          // Importar dinámicamente Firestore y cargar datos
+          const { firestoreDB } = await import('@/lib/firestore-database');
+          const { isFirebaseEnabled } = await import('@/lib/sql-config');
+          
+          if (isFirebaseEnabled()) {
+            const grades = await firestoreDB.getGradesByYear(currentYear);
+            
+            if (grades && grades.length > 0) {
+              console.log(`✅ Precargadas ${grades.length} calificaciones desde Firebase`);
+              
+              // Guardar en LocalStorage para acceso inmediato
+              const { LocalStorageManager } = await import('@/lib/education-utils');
+              LocalStorageManager.setTestGradesForYear(currentYear, grades, { preferSession: false });
+              
+              // Emitir evento para que la UI se actualice si ya está montada
+              window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { 
+                detail: { 
+                  year: currentYear, 
+                  count: grades.length, 
+                  timestamp: Date.now(),
+                  skipFirebaseReload: true // Ya tenemos los datos frescos
+                } 
+              }));
+            } else {
+              console.log('ℹ️ No hay calificaciones en Firebase para el año actual');
+            }
+          } else {
+            console.log('ℹ️ Firebase no habilitado, usando solo LocalStorage');
+          }
+        } catch (error) {
+          console.warn('⚠️ Error precargando calificaciones:', error);
+        }
       } else {
         console.warn('⚠️ SQL no pudo conectarse post-login, usará fallback');
       }

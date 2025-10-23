@@ -703,15 +703,6 @@
         }
     }
     
-    /**
-     * Agrega botones de utilidad adicionales
-     * DESACTIVADO: Panel de utilidades eliminado por solicitud del usuario
-     */
-    function agregarBotonesUtilidad() {
-        // Función desactivada - panel de utilidades flotante eliminado
-        console.log('ℹ️ [INTEGRACIÓN] Panel de utilidades desactivado');
-    }
-    
     // ==================== FUNCIONES PÚBLICAS ====================
     
     // Exportar funciones principales al scope global
@@ -723,7 +714,6 @@
     // Función para integrar automáticamente con la interfaz
     window.integrarConAdmin = function() {
         integrarBotonesEnAdmin();
-        agregarBotonesUtilidad();
     };
     
     // ==================== INICIALIZACIÓN ====================

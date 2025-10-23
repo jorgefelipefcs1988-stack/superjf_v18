@@ -347,20 +347,27 @@ export default function GradesPage() {
       } catch { setUsers(loadJson<any[]>('smart-student-users', [])); }
       // Student assignments por año (si existen); fallback global
       const perYearAssigns = (() => { try { return LocalStorageManager.getStudentAssignmentsForYear(selectedYear); } catch { return null; } })();
+      console.log(`📊 [Calificaciones] StudentAssignments por año ${selectedYear}:`, perYearAssigns?.length || 0);
       if (Array.isArray(perYearAssigns) && perYearAssigns.length) {
+        console.log(`✅ Usando asignaciones del año ${selectedYear}`);
         setStudentAssignments(perYearAssigns);
       } else {
-        setStudentAssignments(loadJson<any[]>('smart-student-student-assignments', []));
+        const globalAssigns = loadJson<any[]>('smart-student-student-assignments', []);
+        console.log(`⚠️ No hay asignaciones para ${selectedYear}, usando globales:`, globalAssigns.length);
+        setStudentAssignments(globalAssigns);
       }
     } catch {
       setCourses(loadJson<Course[]>('smart-student-courses', []));
       setSections(loadJson<Section[]>('smart-student-sections', []));
       setSubjects(loadJson<Subject[]>('smart-student-subjects', []));
-      setStudentAssignments(loadJson<any[]>('smart-student-student-assignments', []));
+      const globalAssigns = loadJson<any[]>('smart-student-student-assignments', []);
+      console.log(`⚠️ Error en carga, usando asignaciones globales:`, globalAssigns.length);
+      setStudentAssignments(globalAssigns);
     }
-    // Datos reales de Gestión de Usuarios (admin): usuarios + asignaciones estudiantes
-    setUsers(loadJson<any[]>('smart-student-users', []));
-    setStudentAssignments(loadJson<any[]>('smart-student-student-assignments', []));
+    // ❌ ELIMINADO: NO sobrescribir las asignaciones que ya cargamos arriba
+    // Las líneas siguientes pisaban los datos correctos con arrays vacíos
+    // setUsers(loadJson<any[]>('smart-student-users', []));
+    // setStudentAssignments(loadJson<any[]>('smart-student-student-assignments', []));
 
   // Cargar tareas pendientes de calificación
   loadPendingTasks();
@@ -469,7 +476,36 @@ export default function GradesPage() {
       lastGradesEventTsRef.current = ts;
       if (reloadingGradesRef.current) return;
       reloadingGradesRef.current = true;
-      console.log('📊 SQL grades updated - refreshing calificaciones...', (e as CustomEvent)?.detail);
+      
+      const detail = (e as CustomEvent)?.detail;
+      const skipFirebaseReload = detail?.skipFirebaseReload === true;
+      
+      console.log('📊 SQL grades updated - refreshing calificaciones...', detail);
+      
+      if (skipFirebaseReload) {
+        console.log('⏭️ skipFirebaseReload=true: Cargando directamente desde LocalStorage (Firebase sincronizará en background)');
+        
+        // Cargar inmediatamente desde LocalStorage sin intentar Firebase
+        try {
+          const { LocalStorageManager } = require('@/lib/education-utils');
+          const local = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+          const normalized = Array.isArray(local)
+            ? local.map(g => ({ ...g, gradedAt: typeof g.gradedAt === 'string' ? new Date(g.gradedAt).getTime() : Number(g.gradedAt) }))
+            : [];
+          console.log(`📥 LocalStorage (caché): ${normalized.length} calificaciones para ${selectedYear}`);
+          if (normalized.length > 0) {
+            setGrades(normalized);
+          } else {
+            console.warn(`⚠️ LocalStorage vacío para el año ${selectedYear}`);
+          }
+        } catch (err) {
+          console.warn('⚠️ No se pudo recargar desde LocalStorage:', err);
+        }
+        
+        reloadingGradesRef.current = false;
+        setRefreshTick(t => t + 1);
+        return;
+      }
       
       setSqlFetchDone(false); // Mostrar indicador de carga
       setSqlFetchProgress(10);
@@ -533,12 +569,32 @@ export default function GradesPage() {
       reloadingGradesRef.current = false;
     };
     const onSQLActivitiesUpdated = async (e?: any) => {
-  const ts = Number((e as CustomEvent)?.detail?.timestamp || Date.now());
-  if (ts < (lastActsEventTsRef.current || 0)) return;
-  lastActsEventTsRef.current = ts;
+      const ts = Number((e as CustomEvent)?.detail?.timestamp || Date.now());
+      if (ts < (lastActsEventTsRef.current || 0)) return;
+      lastActsEventTsRef.current = ts;
       if (reloadingActsRef.current) return;
       reloadingActsRef.current = true;
-      console.log('🫧 SQL activities updated - refreshing bubbles...', (e as CustomEvent)?.detail);
+      
+      const detail = (e as CustomEvent)?.detail;
+      const skipFirebaseReload = detail?.skipFirebaseReload === true;
+      
+      console.log('🫧 SQL activities updated - refreshing bubbles...', detail);
+      
+      if (skipFirebaseReload) {
+        console.log('⏭️ skipFirebaseReload=true: Usando LocalStorage para actividades (Firebase sincronizará en background)');
+        
+        // Modo LocalStorage: basta con recalcular pendientes desde LS
+        try {
+          loadPendingTasks();
+          console.log('📥 (local) Pendientes recalculados tras evento de actividades');
+        } catch (err) {
+          console.warn('⚠️ (local) No se pudieron recargar pendientes:', err);
+        }
+        
+        reloadingActsRef.current = false;
+        setRefreshTick(t => t + 1);
+        return;
+      }
       
       // Recargar actividades y pendientes
       if (isSQLConnected && getActivitiesByYear) {
@@ -599,13 +655,37 @@ export default function GradesPage() {
     // Evento para cuando se completa una importación masiva de datos
     const onDataImported = async (e: any) => {
       const detail = (e as CustomEvent)?.detail;
+      const skipFirebaseReload = detail?.skipFirebaseReload === true;
+      
       console.log('📦 Data imported event received:', detail);
       
       // Si es una importación de calificaciones, recargar automáticamente
       if (detail?.type === 'grades') {
         console.log('🔄 Recargando calificaciones después de importación masiva...');
         
-        // SIEMPRE intentar SQL/Firebase primero, sin depender del flag isSQLConnected
+        // Si tiene flag skipFirebaseReload, usar SOLO LocalStorage
+        if (skipFirebaseReload) {
+          console.log('⏭️ skipFirebaseReload=true: Cargando directamente desde LocalStorage (dataImported)');
+          
+          try {
+            const { LocalStorageManager } = require('@/lib/education-utils');
+            const local = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+            const normalized = Array.isArray(local)
+              ? local.map(g => ({ ...g, gradedAt: typeof g.gradedAt === 'string' ? new Date(g.gradedAt).getTime() : Number(g.gradedAt) }))
+              : [];
+            console.log(`📥 LocalStorage (caché - dataImported): ${normalized.length} calificaciones`);
+            if (normalized.length > 0) {
+              setGrades(normalized);
+            }
+          } catch (err) {
+            console.warn('⚠️ (dataImported) No se pudo recargar desde LocalStorage:', err);
+          }
+          
+          setRefreshTick(t => t + 1);
+          return;
+        }
+        
+        // Modo normal: SIEMPRE intentar SQL/Firebase primero, sin depender del flag isSQLConnected
         let sqlSuccess = false;
         if (getGradesByYear) {
           try {
@@ -664,11 +744,36 @@ export default function GradesPage() {
     // Refuerzo: algunas rutas emiten 'dataUpdated' en vez de 'dataImported'
     const onDataUpdated = async (e: any) => {
       const detail = (e as CustomEvent)?.detail;
+      const skipFirebaseReload = detail?.skipFirebaseReload === true;
+      
       console.log('📦 Data updated event received:', detail);
+      
       if (detail?.type === 'grades') {
         console.log('🔄 Recargando calificaciones después de dataUpdated...');
         
-        // SIEMPRE intentar SQL/Firebase primero
+        // Si tiene flag skipFirebaseReload, usar SOLO LocalStorage
+        if (skipFirebaseReload) {
+          console.log('⏭️ skipFirebaseReload=true: Cargando directamente desde LocalStorage (dataUpdated)');
+          
+          try {
+            const { LocalStorageManager } = require('@/lib/education-utils');
+            const local = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+            const normalized = Array.isArray(local)
+              ? local.map(g => ({ ...g, gradedAt: typeof g.gradedAt === 'string' ? new Date(g.gradedAt).getTime() : Number(g.gradedAt) }))
+              : [];
+            console.log(`📥 LocalStorage (caché - dataUpdated): ${normalized.length} calificaciones`);
+            if (normalized.length > 0) {
+              setGrades(normalized);
+            }
+          } catch (err) {
+            console.warn('⚠️ (dataUpdated) No se pudo recargar desde LocalStorage:', err);
+          }
+          
+          setRefreshTick(t => t + 1);
+          return;
+        }
+        
+        // Modo normal: intentar SQL/Firebase primero
         let sqlSuccess = false;
         if (getGradesByYear) {
           try {
@@ -1718,7 +1823,8 @@ export default function GradesPage() {
           let needsGrading = false;
           
           if (task.assignedTo === 'course') {
-            // Nuevo criterio por sección: pendiente si falta al menos un estudiante de la sección por calificar para este testId
+            // Nuevo criterio por sección: pendiente si falta al menos un estudiante esperado por calificar para este testId
+            // Soporta tareas de curso con subconjunto explícito de estudiantes (assignedStudentIds)
             if (task.taskType === 'prueba' || task.taskType === 'evaluacion' || task.taskType === 'tarea') {
               // Notas que corresponden a ESTE test en ESTA sección
               const inSectionGrades = taskGrades.filter(g => {
@@ -1730,24 +1836,37 @@ export default function GradesPage() {
                 return gSec && secId && String(gSec) === String(secId);
               });
               const validInSection = inSectionGrades.filter(g => Number.isFinite(g.score) && g.score >= 0);
-              // Estudiantes esperados en la sección
-              const expected = studentAssignments
-                .filter(a => secId && String(a.sectionId) === String(secId))
-                .map(a => String(a.studentId || a.studentUsername))
-                .filter(Boolean);
+
+              // Estudiantes esperados:
+              // - Si la tarea provee assignedStudentIds (aunque sea "course"), usar ese subconjunto.
+              // - En caso contrario, usar todos los estudiantes de la sección.
+              let expected: string[] = [];
+              if (Array.isArray(task.assignedStudentIds) && task.assignedStudentIds.length > 0) {
+                expected = task.assignedStudentIds.map(String);
+                // Si conocemos la sección, intersectar con estudiantes de la sección para evitar arrastre entre secciones
+                if (secId) {
+                  const sectionStudents = new Set(
+                    studentAssignments
+                      .filter(a => String(a.sectionId) === String(secId))
+                      .map(a => String(a.studentId || a.studentUsername))
+                      .filter(Boolean)
+                  );
+                  expected = expected.filter(sid => sectionStudents.has(String(sid)));
+                }
+              } else {
+                expected = studentAssignments
+                  .filter(a => secId && String(a.sectionId) === String(secId))
+                  .map(a => String(a.studentId || a.studentUsername))
+                  .filter(Boolean);
+              }
+
               const expectedSet = new Set(expected);
               const gradedSet = new Set(validInSection.map(g => String(g.studentId)));
 
-              // Si tenemos un total esperado (>0), exigir que todos estén calificados; si no, usar regla anterior (al menos una)
-              if (expectedSet.size > 0) {
-                // Falta alguno si algún esperado no está en gradedSet
-                let missing = false;
-                for (const sid of expectedSet) { if (!gradedSet.has(sid)) { missing = true; break; } }
-                needsGrading = missing;
-              } else {
-                // Sin información de asignaciones: considerar pendiente solo si no hay NINGUNA calificación
-                needsGrading = validInSection.length === 0;
-              }
+              // ✅ CRITERIO SIMPLIFICADO: Mostrar como "Pendiente" SOLO si NO HAY NINGUNA calificación aún
+              // Una vez que existe al menos una calificación, la evaluación ya NO es "pendiente"
+              // (El admin/profesor puede completar las demás después)
+              needsGrading = validInSection.length === 0;
 
               // Heurística extra solo para evaluaciones: si aún parece pendiente, buscar coincidencias por subject en la ventana temporal
               if (needsGrading && task.taskType === 'evaluacion') {
@@ -1833,7 +1952,7 @@ export default function GradesPage() {
   // Recalcular pendientes cuando cambien las actividades SQL o la conexión/año o las calificaciones
   useEffect(() => {
     try { loadPendingTasks(); } catch {}
-  }, [activitiesSQL, isSQLConnected, selectedYear, grades]);
+  }, [activitiesSQL, isSQLConnected, selectedYear, grades, studentAssignments, sections, courses]);
 
   // Helpers de nivel
   const getCourseLevel = (name?: string): 'basica' | 'media' | null => {
@@ -2015,16 +2134,37 @@ export default function GradesPage() {
 
   // Secciones visibles según filtro y permisos (incluye nivel)
   const visibleSectionIds = useMemo(() => {
+    console.log(`🔍 [visibleSectionIds] Computing...`, { 
+      cascadeSectionId, 
+      cascadeCourseId, 
+      comboSectionId, 
+      levelFilter,
+      userRole: user?.role,
+      allowedSectionsCount: allowed.sections.size,
+      sectionsTotal: sections.length
+    });
+    
     // Prioridad: selección directa en cascada (sección), luego curso, luego combo y nivel
-    if (cascadeSectionId) return new Set<string>([String(cascadeSectionId)]);
+    if (cascadeSectionId) {
+      console.log(`🔍 [visibleSectionIds] Using cascadeSectionId:`, cascadeSectionId);
+      return new Set<string>([String(cascadeSectionId)]);
+    }
     if (cascadeCourseId) {
       const set = new Set<string>();
     sections.forEach(s => { if (String(s.courseId) === String(cascadeCourseId) && (user?.role === 'admin' || allowed.sections.has(s.id))) set.add(String(s.id)); });
+      console.log(`🔍 [visibleSectionIds] Using cascadeCourseId, result:`, Array.from(set));
       return set;
     }
-    if (comboSectionId !== 'all') return new Set<string>([comboSectionId]);
+    if (comboSectionId !== 'all') {
+      console.log(`🔍 [visibleSectionIds] Using comboSectionId:`, comboSectionId);
+      return new Set<string>([comboSectionId]);
+    }
   const all = user?.role === 'admin' ? sections.map(s => s.id) : [...allowed.sections];
-    if (levelFilter === 'all') return new Set<string>(all);
+    console.log(`🔍 [visibleSectionIds] all sections:`, all.length);
+    if (levelFilter === 'all') {
+      console.log(`🔍 [visibleSectionIds] Level filter is 'all', returning all:`, all.length);
+      return new Set<string>(all);
+    }
     const keep = new Set<string>();
     sections.forEach(s => {
   if (!all.includes(s.id)) return;
@@ -2032,8 +2172,9 @@ export default function GradesPage() {
       const lvl = getCourseLevel(c?.name);
       if (lvl === levelFilter) keep.add(s.id);
     });
+    console.log(`🔍 [visibleSectionIds] Filtered by level '${levelFilter}':`, Array.from(keep));
     return keep;
-  }, [comboSectionId, allowed.sections, levelFilter, sections, courseById, cascadeCourseId, cascadeSectionId]);
+  }, [comboSectionId, allowed.sections, levelFilter, sections, courseById, cascadeCourseId, cascadeSectionId, user]);
 
   const subjectOptions: Option[] = useMemo(() => {
     const opts: Option[] = [{ value: 'all', label: translate('allSubjects') || 'Todas las asignaturas' }];
@@ -2181,7 +2322,8 @@ export default function GradesPage() {
     
     console.log(`🔍 [studentsInView] visibleSectionIds:`, Array.from(visibleSectionIds));
     console.log(`🔍 [studentsInView] studentAssignments total:`, studentAssignments.length);
-    console.log(`🔍 [studentsInView] ids recolectados:`, ids.size);
+    console.log(`🔍 [studentsInView] studentAssignments sample:`, studentAssignments.slice(0, 3));
+    console.log(`🔍 [studentsInView] ids recolectados:`, ids.size, Array.from(ids).slice(0, 5));
     
     // Filtrar usuarios que pertenecen a esas secciones
     let list = users.filter(u => {
@@ -2191,6 +2333,7 @@ export default function GradesPage() {
     });
     
     console.log(`🔍 [studentsInView] usuarios filtrados:`, list.length);
+    console.log(`🔍 [studentsInView] usuarios sample:`, list.slice(0, 3).map(u => ({ id: u.id, username: u.username, name: u.displayName })));
     // Rol estudiante: sólo su propio registro
     if (user?.role === 'student') {
       list = list.filter(u => String(u.id) === String((user as any).id) || String(u.username) === String(user.username));
@@ -2218,10 +2361,197 @@ export default function GradesPage() {
     return list;
   }, [users, studentAssignments, visibleSectionIds, user, studentFilter, sections, courseById]);
 
+  // 🔧 Cargar todas las actividades (tareas, evaluaciones, pruebas) como useMemo
+  const allTasks = useMemo(() => {
+    try {
+      const ensureUnique = (items: any[]) => {
+        const seen = new Map<string, number>();
+        return items.map((item: any) => {
+          const base = String(item?.id || Math.random());
+          const count = (seen.get(base) || 0) + 1;
+          seen.set(base, count);
+          if (count === 1) return item; // Primera instancia, usar tal cual
+          return { ...item, originalId: base, id: `${base}__dup${seen}` };
+        });
+      };
+      
+      const tasks = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'tarea').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Tarea'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'pending'),
+            priority: 'medium',
+            taskType: 'tarea' as const,
+          })))
+        : ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-tasks') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-tasks') || '[]') : []);
+      
+      const evaluations = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'evaluacion').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Evaluación'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: String(a.dueDate || a.createdAt || new Date().toISOString()),
+            createdAt: String(a.createdAt || new Date().toISOString()),
+            status: String(a.status || 'finished'),
+            priority: 'medium',
+            taskType: 'evaluacion' as const,
+          })))
+        : ensureUnique(Array.isArray(JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]')) ? JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]') : []);
+      
+      const tests: any[] = isSQLConnected
+        ? ensureUnique((activitiesSQL || []).filter((a: any) => String(a.taskType) === 'prueba').map((a: any) => ({
+            id: String(a.id),
+            title: String(a.title || 'Prueba'),
+            description: '',
+            subject: String(a.subjectName || a.subjectId || 'General'),
+            subjectId: a.subjectId ?? null,
+            course: '',
+            courseId: a.courseId ?? null,
+            assignedById: String(a.assignedById || ''),
+            assignedByName: String(a.assignedByName || ''),
+            assignedTo: 'course',
+            assignedStudentIds: undefined,
+            sectionId: a.sectionId ?? null,
+            dueDate: toIso(a.createdAt || Date.now()),
+            createdAt: toIso(a.createdAt || Date.now()),
+            status: 'pending',
+            priority: 'medium',
+            taskType: 'prueba' as const,
+            topic: String(a.title || ''),
+          })))
+        : (() => {
+            const acc: any[] = [];
+            try {
+              for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (!key || !key.startsWith('smart-student-tests')) continue;
+                const arr = JSON.parse(localStorage.getItem(key) || '[]');
+                if (Array.isArray(arr)) acc.push(...arr);
+              }
+            } catch {}
+            return ensureUnique(acc);
+          })();
+      
+      console.log(`📊 Cargando actividades: ${tasks.length} tareas, ${evaluations.length} evaluaciones, ${tests.length} pruebas`);
+      
+      return [
+        ...tasks.map((t: any) => ({ ...t, taskType: t.taskType || 'tarea' })),
+        ...evaluations.map((e: any) => ({ ...e, taskType: 'evaluacion' })),
+        ...tests.map((t: any) => ({
+          ...t,
+          taskType: 'prueba',
+          subject: t.subjectName || t.subjectId || 'General',
+          subjectId: t.subjectId ?? null,
+          courseId: t.courseId ?? null,
+          sectionId: t.sectionId ?? null,
+          createdAt: toIso(t.createdAt ?? Date.now()),
+          status: 'pending',
+        }))
+      ];
+    } catch (error) {
+      console.error('Error cargando allTasks:', error);
+      return [];
+    }
+  }, [isSQLConnected, activitiesSQL]);
+
+  // 🔧 Construcción de createdMap: mapa de timestamps para ordenar grades
+  // Se llena desde localStorage Y desde allTasks
+  const buildCreatedMap = (tasks: any[]) => {
+    const map = new Map<string, number>();
+    
+    // Primero, cargar desde localStorage (legacy)
+    try {
+      const tks = JSON.parse(localStorage.getItem('smart-student-tasks') || '[]');
+      tks.forEach((t: any) => {
+        const raw = t.createdAt || t.startAt || t.openAt || t.dueDate;
+        const ts = Date.parse(String(raw || ''));
+        if (!isNaN(ts)) map.set(String(t.id), ts);
+      });
+      const evals = JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]');
+      evals.forEach((e: any) => {
+        const id = String(e.id ?? e.evaluationId ?? e.uid ?? '');
+        const ts = Date.parse(String(e.createdAt || e.openAt || e.startAt || e.dueDate || ''));
+        if (id && !isNaN(ts)) map.set(id, ts);
+      });
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (!key || !key.startsWith('smart-student-tests')) continue;
+          const arr = JSON.parse(localStorage.getItem(key) || '[]');
+          if (Array.isArray(arr)) {
+            arr.forEach((t: any) => {
+              const id = String(t?.id || '');
+              const ts = Number(t?.createdAt || 0);
+              if (id && Number.isFinite(ts) && ts > 0) map.set(id, ts);
+            });
+          }
+        }
+      } catch {}
+    } catch (e) {
+      console.error(`❌ Error cargando createdMap desde localStorage:`, e);
+    }
+    
+    // 🔧 AHORA: Llenar desde tasks (Firebase/SQL)
+    // Esto asegura que las actividades cargadas desde Firebase tengan sus timestamps
+    if (Array.isArray(tasks) && tasks.length > 0) {
+      tasks.forEach((task: any) => {
+        const id = String(task.id || '');
+        const raw = task.createdAt || task.startAt || task.openAt || task.dueDate;
+        const ts = Date.parse(String(raw || ''));
+        if (id && !isNaN(ts)) {
+          // No sobrescribir si ya existe en localStorage (dar prioridad a localStorage)
+          if (!map.has(id)) {
+            map.set(id, ts);
+          }
+        }
+      });
+    }
+    
+    console.log(`🔍 [createdMap] Total entradas: ${map.size}`);
+    if (map.size > 0) {
+      const samples = Array.from(map.entries()).slice(0, 3);
+      console.log(`🔍 [createdMap] Muestra de fechas:`, samples.map(([id, ts]) => ({
+        id,
+        fecha: new Date(ts).toISOString().split('T')[0]
+      })));
+    }
+    
+    return map;
+  };
+
   // Filtrar notas por secciones/rol/asignatura y semestre
   const filteredGrades = useMemo(() => {
-    // Mapa de creación por test para ordenar/filtrar por fecha de creación
-    const createdMap = new Map<string, number>();
+    console.log(`🔍 [filteredGrades] Iniciando filtrado...`);
+    console.log(`🔍 [filteredGrades] grades.length:`, grades.length);
+    console.log(`🔍 [filteredGrades] visibleSectionIds:`, Array.from(visibleSectionIds));
+    console.log(`🔍 [filteredGrades] semester:`, semester);
+    console.log(`🔍 [filteredGrades] subjectFilter:`, subjectFilter);
+    console.log(`🔍 [filteredGrades] studentFilter:`, studentFilter);
+    console.log(`🔍 [filteredGrades] user.role:`, user?.role);
+    
+    // 🔧 Construir createdMap con allTasks disponible
+    const createdMap = buildCreatedMap(allTasks);
+    
     // Helpers de fecha para semestre: parseo local de YYYY-MM-DD y comparación a nivel de día (ignora zona horaria)
     const parseYmdLocal = (ymd?: string) => {
       if (!ymd) return undefined as unknown as Date | undefined;
@@ -2235,36 +2565,6 @@ export default function GradesPage() {
       return { start, end } as { start?: Date; end?: Date };
     };
     const sameDayFloor = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  try {
-      const tks = JSON.parse(localStorage.getItem('smart-student-tasks') || '[]');
-      tks.forEach((t: any) => {
-        // Para N1..N10 y clasificación temporal usamos createdAt como fuente primaria (evita desajustes de dueDate)
-        const raw = t.createdAt || t.startAt || t.openAt || t.dueDate;
-        const ts = Date.parse(String(raw || ''));
-        if (!isNaN(ts)) createdMap.set(String(t.id), ts);
-      });
-      const evals = JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]');
-      evals.forEach((e: any) => {
-        const id = String(e.id ?? e.evaluationId ?? e.uid ?? '');
-        const ts = Date.parse(String(e.createdAt || e.openAt || e.startAt || e.dueDate || ''));
-        if (id && !isNaN(ts)) createdMap.set(id, ts);
-      });
-      // Incluir Pruebas (smart-student-tests_*): su createdAt es numérico
-      try {
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (!key || !key.startsWith('smart-student-tests')) continue;
-          const arr = JSON.parse(localStorage.getItem(key) || '[]');
-          if (Array.isArray(arr)) {
-            arr.forEach((t: any) => {
-              const id = String(t?.id || '');
-              const ts = Number(t?.createdAt || 0);
-              if (id && Number.isFinite(ts) && ts > 0) createdMap.set(id, ts);
-            });
-          }
-        }
-      } catch {}
-    } catch {}
 
     // Índices de ayuda para profesor: asignaturas por sección
     const norm = (s: string) => normSubj(s);
@@ -2301,14 +2601,107 @@ export default function GradesPage() {
       } catch {}
     }
 
+  // 🔥 MAPA RUT → userId: Las calificaciones de Firebase usan RUT, pero studentAssignments usa user-xxx IDs
+  const rutToUserId = new Map<string, string>();
+  const userIdToRut = new Map<string, string>();
+  users.forEach((u: any) => {
+    const uid = String(u.id || '');
+    const rut = String(u.rut || '').trim();
+    if (uid && rut) {
+      rutToUserId.set(rut, uid);
+      userIdToRut.set(uid, rut);
+    }
+  });
+
+  console.log(`🔍 [filteredGrades] Mapa RUT creado: ${rutToUserId.size} entradas`);
+  if (rutToUserId.size > 0) {
+    const samples = Array.from(rutToUserId.entries()).slice(0, 3);
+    console.log(`🔍 [filteredGrades] Ejemplos RUT → userId:`, samples);
+  }
+
+  // 🔥 MAPA sectionId: Traducir letra ('a', 'b') → UUID usando courseId
+  // Crear mapa: courseId + letra → UUID basado en studentAssignments
+  const sectionIdTranslator = new Map<string, string>();
+  
+  // Agrupar secciones por courseId en studentAssignments
+  const courseSectionsMap = new Map<string, Set<string>>();
+  studentAssignments.forEach(a => {
+    const cid = String(a.courseId || '');
+    const sid = String(a.sectionId || '');
+    if (cid && sid) {
+      if (!courseSectionsMap.has(cid)) courseSectionsMap.set(cid, new Set());
+      courseSectionsMap.get(cid)!.add(sid);
+    }
+  });
+
+  // Para cada curso, asignar letras a UUIDs alfabéticamente
+  courseSectionsMap.forEach((uuidSet, courseId) => {
+    const sortedUuids = Array.from(uuidSet).sort();
+    const letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    
+    sortedUuids.forEach((uuid, idx) => {
+      if (idx < letters.length) {
+        const key = `${courseId}|${letters[idx]}`;
+        sectionIdTranslator.set(key, uuid);
+      }
+    });
+  });
+
+  console.log(`🔍 [filteredGrades] Traductor sección creado: ${sectionIdTranslator.size} mapeos`);
+  if (sectionIdTranslator.size > 0) {
+    const samples = Array.from(sectionIdTranslator.entries()).slice(0, 5);
+    console.log(`🔍 [filteredGrades] Ejemplos traducción:`, samples);
+  }
+
+  let afterSectionFilter = 0;
+  let afterRoleFilter = 0;
+  let afterSubjectFilter = 0;
+  let afterSemesterFilter = 0;
+  let afterStudentFilter = 0;
+  
+  // 🔥 DEBUG: Contar calificaciones con/sin sectionId y con/sin conversión
+  let gradesWithSectionId = 0;
+  let gradesWithoutSectionId = 0;
+  let gradesConverted = 0;
+  let gradesSectionMatch = 0;
+
   const list = grades.filter(g => {
+      // 🔥 NORMALIZAR studentId: Si la calificación tiene RUT, convertir a userId
+      const originalStudentId = String(g.studentId || '');
+      const normalizedStudentId = rutToUserId.get(originalStudentId) || originalStudentId;
+      
+      if (normalizedStudentId !== originalStudentId) gradesConverted++;
+
       // Filtrar por sección visible; si no hay sectionId en la nota, inferir por asignación del estudiante.
       // Relajación para Admin: si no se puede inferir (faltan asignaciones), NO excluir la nota por sección.
       if (g.sectionId) {
-        if (!visibleSectionIds.has(String(g.sectionId))) return false;
+        gradesWithSectionId++;
+        
+        // 🔥 TRADUCIR sectionId: Si es letra, convertir a UUID usando courseId
+        let effectiveSectionId = String(g.sectionId);
+        const courseId = String(g.courseId || '');
+        
+        // Si sectionId es corta (letra) y tenemos courseId, intentar traducir
+        if (effectiveSectionId.length <= 2 && courseId) {
+          const translationKey = `${courseId}|${effectiveSectionId}`;
+          const translatedId = sectionIdTranslator.get(translationKey);
+          if (translatedId) {
+            effectiveSectionId = translatedId;
+          }
+        }
+        
+        const secMatch = visibleSectionIds.has(effectiveSectionId);
+        if (secMatch) gradesSectionMatch++;
+        if (!secMatch) return false;
       } else {
-        // Inferir sección del estudiante
-        const assign = studentAssignments.find(as => String(as.studentId) === String(g.studentId) || String(as.studentUsername) === String(g.studentId));
+        gradesWithoutSectionId++;
+        // Inferir sección del estudiante (usar normalizedStudentId)
+        const assign = studentAssignments.find(as => 
+          String(as.studentId) === normalizedStudentId || 
+          String(as.studentUsername) === normalizedStudentId ||
+          String(as.studentId) === originalStudentId ||
+          String(as.studentUsername) === originalStudentId
+        );
         const secId = assign?.sectionId ? String(assign.sectionId) : null;
         if (secId) {
           if (!visibleSectionIds.has(secId)) return false;
@@ -2317,10 +2710,16 @@ export default function GradesPage() {
           if (user?.role !== 'admin') return false;
         }
       }
+      afterSectionFilter++;
       // Para profesor: restringir a sus asignaturas asignadas en esa sección
       if (user?.role === 'teacher') {
         const secId = String(g.sectionId || (() => {
-          const assign = studentAssignments.find(as => String(as.studentId) === String(g.studentId) || String(as.studentUsername) === String(g.studentId));
+          const assign = studentAssignments.find(as => 
+            String(as.studentId) === normalizedStudentId || 
+            String(as.studentUsername) === normalizedStudentId ||
+            String(as.studentId) === originalStudentId ||
+            String(as.studentUsername) === originalStudentId
+          );
           return assign?.sectionId ?? '';
         })());
         const allowedNames = teacherSubjectsBySection.get(secId);
@@ -2329,15 +2728,23 @@ export default function GradesPage() {
           if (!allowedNames.has(norm(name))) return false;
         }
       }
+      afterRoleFilter++;
       if (subjectFilter !== 'all') {
         const norm = (s: string) => normSubj(s);
         const found = subjects.find(su => String(su.id) === String(g.subjectId));
         const name = found?.name || (g.subjectId ? String(g.subjectId) : '');
         if (norm(name) !== norm(subjectFilter)) return false;
       }
+      afterSubjectFilter++;
       if (semester !== 'all') {
         // Usar primero la fecha propia de la calificación (gradedAt) y luego la fecha de creación de la tarea/evaluación
         const createdTs = g.gradedAt ?? createdMap.get(String(g.testId));
+        
+        // 🔍 DEBUG: Log semestre
+        if (normalizedStudentId === 'user-1760994934088-0ctmp9pmm' || normalizedStudentId === 'user-1760994934084-rdrrfcj8e') {
+          console.log(`🔍 [SEMESTRE] testId: ${g.testId}, createdTs: ${createdTs}, gradedAt: ${g.gradedAt}, inMap: ${createdMap.has(String(g.testId))}`);
+        }
+        
         // Cuando hay config de semestres, usar comparación local por día
         if (semestersCfg) {
           const dt = sameDayFloor(new Date(createdTs));
@@ -2352,14 +2759,105 @@ export default function GradesPage() {
           if (semester === '2' && (m < 6 || m > 11)) return false; // Jul..Dic
         }
       }
-      if (user?.role === 'student' && String(g.studentId) !== String((user as any).id)) return false;
+      afterSemesterFilter++;
+      // 🔥 Usar normalizedStudentId para comparaciones de estudiante
+      if (user?.role === 'student' && normalizedStudentId !== String((user as any).id)) return false;
       if (user?.role === 'teacher') {
         if (g.courseId && !allowed.courses.has(String(g.courseId))) return false;
         if (g.sectionId && !allowed.sections.has(String(g.sectionId))) return false;
       }
-  if (studentFilter !== 'all' && String(g.studentId) !== String(studentFilter)) return false;
+      // 🔥 Filtro de estudiante específico: comparar tanto con userId como con RUT
+      if (studentFilter !== 'all') {
+        const filterRut = userIdToRut.get(String(studentFilter)) || '';
+        if (normalizedStudentId !== String(studentFilter) && originalStudentId !== filterRut) {
+          return false;
+        }
+      }
+      afterStudentFilter++;
       return true;
     });
+    
+    console.log(`🔍 [filteredGrades] 📊 ESTADÍSTICAS DE FILTRADO:`);
+    console.log(`  📥 Entrada: ${grades.length} calificaciones`);
+    console.log(`  🔄 Conversiones RUT→userId: ${gradesConverted} calificaciones`);
+    console.log(`  📍 Con sectionId: ${gradesWithSectionId}, sin sectionId: ${gradesWithoutSectionId}`);
+    console.log(`  ✅ Coincidencias de sección directas: ${gradesSectionMatch}/${gradesWithSectionId}`);
+    console.log(`  📊 Después de filtro de sección: ${afterSectionFilter}`);
+    console.log(`  📊 Después de filtro de rol: ${afterRoleFilter}`);
+    console.log(`  📊 Después de filtro de asignatura: ${afterSubjectFilter}`);
+    console.log(`  📊 Después de filtro de semestre: ${afterSemesterFilter}`);
+    console.log(`  📊 Después de filtro de estudiante: ${afterStudentFilter}`);
+    console.log(`  📤 Total final en list: ${list.length}`);
+    
+    // 🔥 DEBUG: Mostrar secciones únicas en calificaciones vs visibles
+    if (grades.length > 0) {
+      const gradeSections = new Set(grades.filter(g => g.sectionId).map(g => String(g.sectionId)));
+      console.log(`🔍 [filteredGrades] Secciones en calificaciones (${gradeSections.size}):`, Array.from(gradeSections).slice(0, 5));
+      console.log(`🔍 [filteredGrades] Secciones visibles (${visibleSectionIds.size}):`, Array.from(visibleSectionIds).slice(0, 5));
+      
+      // Buscar coincidencias
+      const matches = Array.from(gradeSections).filter(s => visibleSectionIds.has(s));
+      console.log(`🔍 [filteredGrades] Coincidencias de secciones: ${matches.length}/${gradeSections.size}`, matches.slice(0, 3));
+    }
+    
+    // Log de algunas calificaciones para inspeccionar estructura
+    if (grades.length > 0) {
+      console.log(`🔍 [filteredGrades] Muestra de primeras 3 calificaciones:`, grades.slice(0, 3).map(g => ({
+        id: g.id,
+        studentId: g.studentId,
+        courseId: g.courseId,
+        sectionId: g.sectionId,
+        subjectId: g.subjectId,
+        testId: g.testId,
+        gradedAt: g.gradedAt,
+        score: g.score
+      })));
+      
+      // NUEVO: Mostrar relación courseId → sectionId en grades
+      const courseSeccionMap = new Map<string, Set<string>>();
+      grades.forEach(g => {
+        const cid = String(g.courseId || 'sin-curso');
+        const sid = String(g.sectionId || 'sin-seccion');
+        if (!courseSeccionMap.has(cid)) courseSeccionMap.set(cid, new Set());
+        courseSeccionMap.get(cid)!.add(sid);
+      });
+      console.log(`🔍 [filteredGrades] Mapeo courseId → sectionId en grades:`, 
+        Array.from(courseSeccionMap.entries()).map(([course, secs]) => ({
+          courseId: course,
+          secciones: Array.from(secs)
+        }))
+      );
+      
+      // NUEVO: Mostrar relación courseId → sectionId en studentAssignments
+      const assignmentCourseSeccionMap = new Map<string, Set<string>>();
+      studentAssignments.forEach(a => {
+        const cid = String(a.courseId || 'sin-curso');
+        const sid = String(a.sectionId || 'sin-seccion');
+        if (!assignmentCourseSeccionMap.has(cid)) assignmentCourseSeccionMap.set(cid, new Set());
+        assignmentCourseSeccionMap.get(cid)!.add(sid);
+      });
+      console.log(`🔍 [filteredGrades] Mapeo courseId → sectionId en assignments:`, 
+        Array.from(assignmentCourseSeccionMap.entries()).slice(0, 3).map(([course, secs]) => ({
+          courseId: course,
+          secciones: Array.from(secs).slice(0, 3)
+        }))
+      );
+      
+      // Log para verificar si ALGUNA calificación tiene sectionId
+      const conSectionId = grades.filter(g => g.sectionId).length;
+      const sinSectionId = grades.length - conSectionId;
+      console.log(`🔍 [filteredGrades] Distribución sectionId: ${conSectionId} con sectionId, ${sinSectionId} sin sectionId`);
+      
+      // Revisar si los studentIds de las calificaciones están en studentAssignments
+      const studentIdsEnGrades = new Set(grades.map(g => String(g.studentId)));
+      const studentIdsEnAssignments = new Set(studentAssignments.map(a => String(a.studentId)));
+      console.log(`🔍 [filteredGrades] StudentIds en grades: ${studentIdsEnGrades.size}, en assignments: ${studentIdsEnAssignments.size}`);
+      
+      // Muestra de IDs para comparar formato
+      console.log(`🔍 [filteredGrades] Ejemplos studentId en grades:`, Array.from(studentIdsEnGrades).slice(0, 3));
+      console.log(`🔍 [filteredGrades] Ejemplos studentId en assignments:`, Array.from(studentIdsEnAssignments).slice(0, 3));
+    }
+    
     // Orden por fecha de creación asc (para N1..N10)
     return list.sort((a, b) => {
       // Orden cronológico usando primero gradedAt (fecha real de calificación) y fallback a fecha de la tarea
@@ -2367,7 +2865,7 @@ export default function GradesPage() {
       const cb = b.gradedAt ?? createdMap.get(String(b.testId));
       return ca - cb;
     });
-  }, [grades, visibleSectionIds, subjectFilter, semester, semestersCfg, user, allowed, subjects, studentFilter, refreshTick, isSQLConnected, activitiesSQL]);
+  }, [grades, visibleSectionIds, subjectFilter, semester, semestersCfg, user, allowed, subjects, studentFilter, refreshTick, isSQLConnected, activitiesSQL, users, studentAssignments, allTasks]);
 
   // Índice N1..N10 por estudiante (mantenido para otros usos)
   const gradeMap = useMemo(() => {
@@ -2614,8 +3112,39 @@ export default function GradesPage() {
         }
       }
       return true;
-    }).sort((a,b)=> new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-  }, [timelineTasks, visibleSectionIds, subjectFilter, semester, semestersCfg, comboSectionId, cascadeCourseId, cascadeSectionId, levelFilter, studentFilter, sections, courses, studentAssignments, user, teacherAssignments, isSQLConnected, activitiesSQL]);
+    })
+    .sort((a,b)=> new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    // 🆕 DEDUPLICAR: Solo una tarjeta por (taskId, sectionId, taskType)
+    // Esto elimina réplicas de la misma actividad que aparecen múltiples veces
+    .reduce((acc, task) => {
+      const key = `${task.taskId}|${task.sectionId || 'null'}|${task.taskType}`;
+      const exists = acc.some(t => 
+        `${t.taskId}|${t.sectionId || 'null'}|${t.taskType}` === key
+      );
+      if (!exists) acc.push(task);
+      return acc;
+    }, [] as typeof list);
+  }, [
+    // 🔧 FIX: depender de pendingTasks (no de timelineTasks) para que el panel "Pendientes"
+    // se actualice cuando cambian las calificaciones y/o la detección de pendientes.
+    pendingTasks,
+    visibleSectionIds,
+    subjectFilter,
+    semester,
+    semestersCfg,
+    comboSectionId,
+    cascadeCourseId,
+    cascadeSectionId,
+    levelFilter,
+    studentFilter,
+    sections,
+    courses,
+    studentAssignments,
+    user,
+    teacherAssignments,
+    isSQLConnected,
+    activitiesSQL,
+  ]);
 
   // Construcción de calificaciones visibles (máx 10 por grupo) alineada con la tabla
   // (Eliminado visibleGradesCalc legacy)
@@ -3610,7 +4139,16 @@ export default function GradesPage() {
                             const assign = studentAssignments.find(a => (String(a.studentId) === String(stu.id) || String(a.studentUsername) === String(stu.username)) && visibleSectionIds.has(String(a.sectionId)));
                             const section = sections.find(s => String(s.id) === String(assign?.sectionId));
                             const course = courses.find(c => String(c.id) === String(section?.courseId));
-                            const listAll = filteredGrades.filter(g => String(g.studentId) === String(stu.id));
+                            
+                            // 🔥 Buscar calificaciones usando tanto userId como RUT
+                            const stuRut = String(stu.rut || '').trim();
+                            const listAll = filteredGrades.filter(g => {
+                              const gradeStudentId = String(g.studentId);
+                              return gradeStudentId === String(stu.id) || 
+                                     gradeStudentId === String(stu.username) ||
+                                     (stuRut && gradeStudentId === stuRut);
+                            });
+                            
                             const nameOf = (g: any) => {
                               const found = subjects.find(su => String(su.id) === String(g.subjectId));
                               return found?.name || (g.subjectId ? String(g.subjectId) : '');
@@ -3734,11 +4272,36 @@ export default function GradesPage() {
                               
                               return arr as TestGrade[];
                             })();
-                            const listDefined = (list || []).filter(Boolean) as TestGrade[];
-                            const rowAvg = listDefined.length ? Math.round((listDefined.reduce((acc, g) => acc + (Number(g.score) || 0), 0) / listDefined.length) * 10) / 10 : null;
+                            // ⚠️ NO COMPRIMIR: Mantener indices originales del array (undefined en posiciones sin nota)
+                            const listDefined = list as TestGrade[];
+                            // Calcular promedio solo con valores definidos
+                            const definedGrades = listDefined.filter(g => g && g.score != null) as TestGrade[];
+                            const rowAvg = definedGrades.length ? Math.round((definedGrades.reduce((acc, g) => acc + (Number(g.score) || 0), 0) / definedGrades.length) * 10) / 10 : null;
                             if (rowAvg !== null) runtimeRowAverages.push(rowAvg);
                             const subjectName = subjName || (subjectFilter !== 'all' ? subjectFilter : '');
                             const courseSectionLabel = `${course?.name || ''} ${section?.name || ''}`.trim() || '—';
+                            
+                            // 🔍 DEBUG: Mostrar primer estudiante con calificaciones
+                            if (stu === studentsInView?.[0] && subjName === 'Ciencias Naturales') {
+                              console.log(`🔍 [DEBUG NOTAS] Estudiante: ${stu.displayName}, Asignatura: ${subjName}`);
+                              console.log(`   Total notas en listBySubject: ${listBySubject.length}`);
+                              console.log(`   Notas en array (con undefined): ${listDefined.length}`);
+                              console.log(`   Notas definidas: ${definedGrades.length}`);
+                              console.log(`   Array completo [N1-N10]:`, listDefined.map((g, i) => g ? `N${i+1}:${g.score}` : `N${i+1}:—`).join(', '));
+                              if (listBySubject.length > 0) {
+                                console.log(`   Detalles primeras 3 notas:`, listBySubject.slice(0, 3).map((g: any) => ({
+                                  testId: g.testId,
+                                  score: g.score,
+                                  title: g.title,
+                                  courseId: g.courseId,
+                                  sectionId: g.sectionId,
+                                  type: g.taskType || 'unknown'
+                                })));
+                              }
+                              if (tasksOrder.length > 0) {
+                                console.log(`   Tareas para alineación:`, tasksOrder.slice(0, 3).map((t: any) => ({ id: t.id, title: t.title })));
+                              }
+                            }
                             // Insertar ítems
                             if (courseSectionLabel !== prevGroup) {
                               pushGroup(courseSectionLabel, section?.id);
@@ -3967,226 +4530,6 @@ export default function GradesPage() {
           </Card>
           );
         })()}
-
-    {/* Panel de tareas pendientes de calificación: oculto hasta que se seleccione un curso-sección */}
-  {(() => {
-    const minimalReady = !!cascadeSectionId && (semester === '1' || semester === '2');
-    const hasCombo = comboSectionId && comboSectionId !== 'all';
-    const showTable = minimalReady && studentsInView.length > 0; // misma condición base para tabla
-    if (!(showTable && (hasCombo || cascadeSectionId))) return null;
-    return (
-          <Card className="mt-4">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <span className="animate-pulse">🔔</span>
-                {tr('pendingGradingPanelTitle', 'Pendientes de Calificación')} ({filteredPendingCards.length})
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              {filteredPendingCards.length === 0 ? (
-                <div className="text-sm text-muted-foreground italic py-2">
-                  No hay tareas, evaluaciones ni pruebas pendientes para la sección seleccionada.
-                </div>
-              ) : (
-              <div className="space-y-3">
-                {filteredPendingCards.map((task, idx) => {
-                  // Datos auxiliares para etiquetas y N dinámico
-                  const secs = loadJson<any[]>('smart-student-sections', []);
-                  const crs = loadJson<any[]>('smart-student-courses', []);
-                  const assigns = loadJson<any[]>('smart-student-student-assignments', []);
-                  const isUuidLike = (s?: string) => !!s && /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(s);
-                  // Normalización idéntica a la usada en la tabla y en loadPendingTasksBySubject
-                  const normSubj = (s?: string) => {
-                    const base = String(s || 'General')
-                      .normalize('NFD')
-                      .replace(/[\u0300-\u036f]/g, '')
-                      .toLowerCase()
-                      .replace(/\s+/g, ' ')
-                      .trim();
-                    return base.endsWith('s') ? base.slice(0, -1) : base;
-                  };
-                  // Resolver sección para el cálculo de N por sección
-                  let resolvedSectionId: string | null = task.sectionId ? String(task.sectionId) : null;
-                  // Si no viene definida y solo hay una sección visible, usarla como fallback (coincide con el filtro aplicado arriba)
-                  if (!resolvedSectionId) {
-                    const secsVisible = new Set<string>([...visibleSectionIds]);
-                    if (secsVisible.size === 1) {
-                      resolvedSectionId = Array.from(secsVisible)[0];
-                    }
-                  }
-                  if (!resolvedSectionId && task.assignedTo === 'student' && Array.isArray(task.assignedStudentIds) && task.assignedStudentIds.length > 0) {
-                    const sid = String(task.assignedStudentIds[0]);
-                    const asg = assigns.find(a => String(a.studentId) === sid || String(a.studentUsername) === sid);
-                    if (asg?.sectionId) resolvedSectionId = String(asg.sectionId);
-                  }
-                  if (!resolvedSectionId && task.course) {
-                    // Si task.course parece un sectionId
-                    const secById = secs.find(s => String(s.id) === String(task.course));
-                    if (secById) {
-                      resolvedSectionId = String(secById.id);
-                    } else {
-                      // Intentar derivar la sección desde la etiqueta "CursoNombre Sección"
-                      const target = String(task.course);
-                      for (const s of secs) {
-                        const c = crs.find((cc: any) => String(cc.id) === String(s.courseId));
-                        const label = `${c?.name || ''} ${s.name}`.trim();
-                        if (label && label.toLowerCase() === target.toLowerCase()) { resolvedSectionId = String(s.id); break; }
-                      }
-                    }
-                  }
-                  // Calcular N dinámico según asignatura+sección en loadPendingTasksBySubject
-                  let computedN = task.columnIndex + 1;
-                  if (resolvedSectionId) {
-                    const key = `${normSubj(task.subject)}__${resolvedSectionId}`;
-                    const arr = loadPendingTasksBySubject.get(key) || [];
-                    const idx = arr.findIndex((t: any) => String(t.id) === String(task.taskId));
-                    if (idx >= 0) computedN = idx + 1;
-                  }
-                  // Determinar etiqueta Curso/Sección con múltiples estrategias
-                  // Prioridad 1: si logramos resolver la sección (resolvedSectionId), usar siempre "Curso Sección".
-                  let courseSectionLabel = '';
-                  try {
-                    if (resolvedSectionId) {
-                      const sec = secs.find(s => String(s.id) === String(resolvedSectionId));
-                      if (sec) {
-                        const courseObj = crs.find(c => String(c.id) === String(sec.courseId));
-                        courseSectionLabel = `${courseObj?.name || ''} ${sec.name}`.trim();
-                      }
-                    }
-                    if (courseSectionLabel) {
-                      // Ya determinado por sección resuelta; saltar otras heurísticas
-                    } else {
-                    if (task.sectionId) {
-                      const sec = secs.find(s => String(s.id) === String(task.sectionId));
-                      if (sec) {
-                        const courseObj = crs.find(c => String(c.id) === String(sec.courseId));
-                        courseSectionLabel = `${courseObj?.name || ''} ${sec.name}`.trim();
-                      }
-                    } else if (task.assignedTo === 'student' && Array.isArray(task.assignedStudentIds) && task.assignedStudentIds.length > 0) {
-                      // Inferir sección desde el primer estudiante asignado
-                      const sid = String(task.assignedStudentIds[0]);
-                      const asg = assigns.find(a => String(a.studentId) === sid || String(a.studentUsername) === sid);
-                      if (asg?.sectionId) {
-                        const sec = secs.find(s => String(s.id) === String(asg.sectionId));
-                        if (sec) {
-                          const courseObj = crs.find(c => String(c.id) === String(sec.courseId));
-                          courseSectionLabel = `${courseObj?.name || ''} ${sec.name}`.trim();
-                        }
-                      }
-                    } else if (task.courseId) {
-                      const courseObj = crs.find(c => String(c.id) === String(task.courseId));
-                      if (courseObj) courseSectionLabel = String(courseObj.name || '');
-                    } else if (task.course) {
-                      // Si task.course coincide con una sección
-                      const sec = secs.find(s => String(s.id) === String(task.course));
-                      if (sec) {
-                        const courseObj = crs.find(c => String(c.id) === String(sec.courseId));
-                        courseSectionLabel = `${courseObj?.name || ''} ${sec.name}`.trim();
-                      } else {
-                        // Si coincide con un curso por id
-                        const courseObj = crs.find(c => String(c.id) === String(task.course));
-                        if (courseObj) courseSectionLabel = String(courseObj.name || '');
-                      }
-                    }
-                    // Mejora: si aún no tenemos sección (ej. muestra solo "4to Básico") intentar extraer la letra desde el título: " - B" o " (B)"
-                    if (!resolvedSectionId && courseSectionLabel && courseSectionLabel.split(/\s+/).length <= 2 && !/[A-Z]$/.test(courseSectionLabel) ) {
-                      const sectionFromTitle = (() => {
-                        const t = String(task.title || '');
-                        const dashMatch = t.match(/\s-\s([A-ZÑ])$/); // " - B"
-                        if (dashMatch) return dashMatch[1];
-                        const parenMatch = t.match(/\(([A-ZÑ])\)$/); // "(B)"
-                        if (parenMatch) return parenMatch[1];
-                        return null;
-                      })();
-                      if (sectionFromTitle) {
-                        // Verificar que exista una sección con esa letra para el curso inferido (comparación acento-insensible)
-                        const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-                        const courseObj = crs.find(c => norm(courseSectionLabel).includes(norm(String(c.name||''))));
-                        if (courseObj) {
-                          const sec = secs.find(s => String(s.courseId) === String(courseObj.id) && String(s.name).toUpperCase() === sectionFromTitle);
-                          if (sec) {
-                            courseSectionLabel = `${courseObj.name} ${sec.name}`.trim();
-                          }
-                        }
-                      }
-                    }
-                    // Fallback adicional: si no tenemos label aún y solo hay UNA sección visible en el panel, usarla
-                    if (!courseSectionLabel) {
-                      const onlyVisible = (() => { const list = Array.from(visibleSectionIds); return list.length === 1 ? list[0] : null; })();
-                      if (onlyVisible) {
-                        const sec = secs.find(s => String(s.id) === String(onlyVisible));
-                        if (sec) {
-                          const courseObj = crs.find(c => String(c.id) === String(sec.courseId));
-                          courseSectionLabel = `${courseObj?.name || ''} ${sec.name}`.trim();
-                        }
-                      }
-                    }
-                    // Fallback: usar task.course como texto solo si no parece un UUID/código.
-                    // Si parece un UUID, intentar mapearlo a nombre de curso.
-                    if (!courseSectionLabel) {
-                      const maybe = String(task.course || '');
-                      if (maybe) {
-                        if (!isUuidLike(maybe)) {
-                          courseSectionLabel = maybe;
-                        } else {
-                          const byCourseId = crs.find(c => String(c.id) === maybe);
-                          if (byCourseId) courseSectionLabel = String(byCourseId.name || '');
-                        }
-                      }
-                    }
-                    }
-                  } catch {}
-                  // Protección adicional al render: construir un label seguro
-                  const displayCourse = (() => {
-                    if (courseSectionLabel) return courseSectionLabel;
-                    const maybe = String(task.course || '');
-                    if (!maybe) return '—';
-                    if (isUuidLike(maybe)) {
-                      const byCourseId = crs.find(c => String(c.id) === maybe);
-                      return String(byCourseId?.name || '—');
-                    }
-                    return maybe;
-                  })();
-                  const colorWrap = task.taskType === 'evaluacion'
-                    ? { ring: 'border-purple-200 dark:border-purple-700', bg: 'bg-purple-50 dark:bg-purple-900/20', tag: 'text-purple-700 dark:text-purple-300', icon: '📊', title: 'Evaluación' }
-                    : task.taskType === 'prueba'
-                      ? { ring: 'border-indigo-200 dark:border-indigo-700', bg: 'bg-indigo-50 dark:bg-indigo-900/20', tag: 'text-indigo-700 dark:text-indigo-300', icon: '🧪', title: 'Prueba' }
-                      : { ring: 'border-orange-200 dark:border-orange-700', bg: 'bg-orange-50 dark:bg-orange-900/20', tag: 'text-orange-700 dark:text-orange-300', icon: '📝', title: 'Tarea' };
-                  return (
-                    <div key={`${task.taskId || 'task'}-${idx}`} className={`flex items-center justify-between p-3 bg-white dark:bg-gray-800 rounded-lg border ${colorWrap.ring}`}>
-                      <div className="flex items-center gap-3">
-                        <div className={`flex items-center justify-center w-8 h-8 ${colorWrap.bg} ${colorWrap.tag} rounded-full font-bold text-sm`}>
-                          N{computedN}
-                        </div>
-                        <div>
-                          <div className="font-semibold text-gray-900 dark:text-gray-100">
-                            <span className="mr-1">{colorWrap.icon}</span>{colorWrap.title}: {task.title}
-                          </div>
-                          <div className="text-sm text-gray-600 dark:text-gray-400">
-                            {task.subject} • {displayCourse} • {formatDate(task.createdAt)}
-                          </div>
-                          <div className="text-xs text-gray-500 dark:text-gray-500">
-                            {task.assignedTo === 'course' ? 'Todo el curso' : `${task.assignedStudentIds?.length || 0} estudiante(s) específico(s)`}
-                          </div>
-                        </div>
-                      </div>
-                      <div className={`text-xs font-medium ${colorWrap.tag}`}>
-                        Pendiente
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              )}
-              <div className="mt-4 p-3 rounded-lg bg-muted/40">
-                <p className="text-sm text-muted-foreground">
-                  💡 Consejo: Las columnas N1–N10 se asignan estrictamente por orden de creación (createdAt). Colores: 📝 Tarea (naranja), 📊 Evaluación (morado), 🧪 Prueba (índigo).
-                </p>
-              </div>
-            </CardContent>
-          </Card>
-        );
-  })()}
       </div>
     </div>
   );

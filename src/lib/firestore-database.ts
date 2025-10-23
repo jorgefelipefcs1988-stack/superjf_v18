@@ -214,47 +214,92 @@ export class FirestoreDatabaseService {
 
       // Camino rápido: consulta global por subcolección "grades" usando collectionGroup
       try {
-        let snap = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
-        if (snap.empty) {
-          // Compatibilidad si algunos documentos guardaron year como string
-          snap = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
+        // Algunos documentos pueden tener year como número y otros como string.
+        // Ejecutamos AMBAS consultas y combinamos resultados para evitar subcuentas.
+        const results: any[] = [];
+        try {
+          const snapNum = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
+          snapNum.forEach(d => results.push(d.data()));
+        } catch (e) {
+          console.warn('⚠️ [Firebase] Error consultando year numérico:', e);
         }
-        snap.forEach(d => allGrades.push(this.fromFirestoreGrade(d.data())));
-        // Ordenar por fecha descendente para mejor UX en la pestaña
-        allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
-        console.log(`✅ [Firebase] (CG) Total encontrado: ${allGrades.length} calificaciones para año ${year}`);
-        return allGrades;
+        try {
+          const snapStr = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
+          snapStr.forEach(d => results.push(d.data()));
+        } catch (e) {
+          console.warn('⚠️ [Firebase] Error consultando year string:', e);
+        }
+
+        // Si obtuvimos resultados por collectionGroup, retornamos inmediatamente
+        if (results.length > 0) {
+          // De-duplicar por id si existiera
+          const byId = new Map<string, any>();
+          for (const r of results) {
+            const id = String((r as any).id || `${(r as any).studentId}-${(r as any).testId}-${(r as any).gradedAt || ''}`);
+            if (!byId.has(id)) byId.set(id, r);
+          }
+          const normalized = Array.from(byId.values()).map((g: any) => this.fromFirestoreGrade(g));
+          normalized.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
+          console.log(`✅ [Firebase] (CG) Total combinado: ${normalized.length} calificaciones para año ${year}`);
+          return normalized as GradeRecord[];
+        } else {
+          console.warn('⚠️ [Firebase] collectionGroup sin resultados; aplicando fallback por curso...');
+        }
       } catch (cgErr) {
         console.warn('⚠️ [Firebase] collectionGroup no disponible, usando fallback por curso...', cgErr);
       }
 
-      // Fallback: recorrer cursos y aplicar filtro (menos eficiente)
+      // Fallback: recorrer cursos y traer TODAS las calificaciones para inspección
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
+      console.log(`📚 Encontrados ${coursesSnapshot.size} cursos en Firebase`);
+      
+      const allGradesRaw: any[] = []; // Para inspeccionar estructura
+      
       for (const courseDoc of coursesSnapshot.docs) {
         const courseId = courseDoc.id;
         const gradesRef = collection(db, `courses/${courseId}/grades`);
-
-        // Intentar como número
-        let gradesSnapshot = await getDocs(query(gradesRef, where('year', '==', year)));
-        // Si no hay resultados, intentar como string
-        if (gradesSnapshot.size === 0) {
-          gradesSnapshot = await getDocs(query(gradesRef, where('year', '==', String(year))));
-        }
-        if (gradesSnapshot.size > 0) {
-          gradesSnapshot.forEach(d => allGrades.push(this.fromFirestoreGrade(d.data())));
-        } else {
-          // Último recurso: traer todo y filtrar en memoria
-          const allGradesInCourse = await getDocs(gradesRef);
-          allGradesInCourse.forEach(d => {
-            const data = d.data();
-            if (Number(data.year) === year || String(data.year) === String(year)) {
-              allGrades.push(this.fromFirestoreGrade(data));
-            }
-          });
-        }
+        
+        // Traer TODAS las calificaciones sin filtro para inspección
+        const allGradesInCourse = await getDocs(gradesRef);
+        console.log(`  📂 Curso ${courseId}: ${allGradesInCourse.size} calificaciones`);
+        
+        allGradesInCourse.forEach(d => {
+          const data = d.data();
+          // 🔥 IMPORTANTE: Asegurar que courseId está en los datos
+          if (!data.courseId) {
+            data.courseId = courseId;
+          }
+          allGradesRaw.push(data);
+          
+          // Filtrar por año (con múltiples intentos)
+          const dataYear = data.year;
+          const matchesYear = 
+            Number(dataYear) === year || 
+            String(dataYear) === String(year) ||
+            dataYear === year;
+          
+          if (matchesYear) {
+            allGrades.push(this.fromFirestoreGrade(data));
+          }
+        });
       }
+      
+      // Log de diagnóstico de años encontrados
+      if (allGradesRaw.length > 0) {
+        const yearsFound = new Set(allGradesRaw.map(g => g.year));
+        console.log(`🔍 [Firebase] Años encontrados en calificaciones:`, Array.from(yearsFound));
+        console.log(`🔍 [Firebase] Muestra de 3 calificaciones:`, allGradesRaw.slice(0, 3).map(g => ({
+          year: g.year,
+          typeofYear: typeof g.year,
+          studentId: g.studentId,
+          courseId: g.courseId,
+          sectionId: g.sectionId,
+          score: g.score
+        })));
+      }
+      
       allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
-      console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year}`);
+      console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year} (de ${allGradesRaw.length} totales)`);
       return allGrades;
     } catch (error) {
       console.error('❌ [Firebase] Error obteniendo calificaciones:', error);
@@ -273,7 +318,8 @@ export class FirestoreDatabaseService {
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
       
       for (const courseDoc of coursesSnapshot.docs) {
-        const gradesRef = collection(db, `courses/${courseDoc.id}/grades`);
+        const courseId = courseDoc.id;
+        const gradesRef = collection(db, `courses/${courseId}/grades`);
         const constraints: QueryConstraint[] = [where('studentId', '==', studentId)];
         
         if (year) constraints.push(where('year', '==', year));
@@ -282,7 +328,12 @@ export class FirestoreDatabaseService {
         const gradesSnapshot = await getDocs(q);
         
         gradesSnapshot.forEach(doc => {
-          allGrades.push(this.fromFirestoreGrade(doc.data()));
+          const data = doc.data();
+          // 🔥 IMPORTANTE: Asegurar que courseId está en los datos
+          if (!data.courseId) {
+            data.courseId = courseId;
+          }
+          allGrades.push(this.fromFirestoreGrade(data));
         });
       }
 
@@ -669,44 +720,69 @@ export class FirestoreDatabaseService {
   async clearAllData(): Promise<{ success: boolean; error?: string }> {
     try {
       const db = this.getDb();
+      console.log('🗑️ Iniciando limpieza completa del sistema...');
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
+      console.log(`📚 Encontrados ${coursesSnapshot.docs.length} cursos para limpiar`);
 
       // 1) Borrar subcolecciones de cada curso (grades, attendance, activities) y luego el documento del curso
+      let processedCourses = 0;
       for (const courseDoc of coursesSnapshot.docs) {
         const courseId = courseDoc.id;
 
         // Utilidad: borrar todos los documentos de una subcolección en chunks
-        const deleteSubcollection = async (path: string) => {
+        const deleteSubcollection = async (path: string, collectionName: string) => {
           try {
             const coll = collection(db, path);
             const snap = await getDocs(coll);
-            if (snap.size === 0) return;
-            const CHUNK = 200;
+            if (snap.size === 0) return 0;
+            
+            const CHUNK = 50; // 🔥 REDUCIDO de 200 a 50 para evitar resource-exhausted
             const docs = snap.docs;
+            let deleted = 0;
+            
             for (let i = 0; i < docs.length; i += CHUNK) {
               const part = docs.slice(i, i + CHUNK);
               const batch = writeBatch(db);
               for (const d of part) batch.delete(d.ref);
               await batch.commit();
+              deleted += part.length;
+              
+              // ⏱️ Pausa de 400ms entre lotes para evitar "resource-exhausted"
+              if (i + CHUNK < docs.length) {
+                await new Promise(resolve => setTimeout(resolve, 400));
+              }
             }
+            
+            console.log(`  ✅ ${collectionName}: ${deleted} registros eliminados`);
+            return deleted;
           } catch (e) {
             console.warn(`[Firestore clearAllData] No se pudo limpiar subcolección ${path}:`, e);
+            return 0;
           }
         };
 
-        await deleteSubcollection(`courses/${courseId}/grades`);
-        await deleteSubcollection(`courses/${courseId}/attendance`);
-        await deleteSubcollection(`courses/${courseId}/activities`);
+        console.log(`\n🔄 Procesando curso: ${courseId}`);
+        await deleteSubcollection(`courses/${courseId}/grades`, 'Calificaciones');
+        await deleteSubcollection(`courses/${courseId}/attendance`, 'Asistencia');
+        await deleteSubcollection(`courses/${courseId}/activities`, 'Actividades');
 
         // Finalmente eliminar el documento del curso
         try {
           await deleteDoc(doc(db, 'courses', courseId));
+          processedCourses++;
+          console.log(`✅ Curso eliminado: ${courseId} (${processedCourses}/${coursesSnapshot.docs.length})`);
         } catch (e) {
           console.warn(`[Firestore clearAllData] No se pudo eliminar el curso ${courseId}:`, e);
+        }
+        
+        // ⏱️ Pausa de 800ms entre cursos para evitar sobrecarga
+        if (processedCourses < coursesSnapshot.docs.length) {
+          await new Promise(resolve => setTimeout(resolve, 800));
         }
       }
 
       // 2) Intentar limpiar colecciones de estructura y usuarios si existieran
+      console.log('\n🗑️ Limpiando colecciones del sistema...');
       const maybeCollections = [
         'users',
         'students',
@@ -722,23 +798,43 @@ export class FirestoreDatabaseService {
       for (const collName of maybeCollections) {
         try {
           const snap = await getDocs(collection(db, collName));
-          if (snap.size === 0) continue;
-          const CHUNK = 300;
+          if (snap.size === 0) {
+            console.log(`  ⚪ ${collName}: vacía`);
+            continue;
+          }
+          
+          const CHUNK = 50; // 🔥 REDUCIDO de 300 a 50 para evitar resource-exhausted
           const docs = snap.docs;
+          let deleted = 0;
+          
           for (let i = 0; i < docs.length; i += CHUNK) {
             const part = docs.slice(i, i + CHUNK);
             const batch = writeBatch(db);
             for (const d of part) batch.delete(d.ref);
             await batch.commit();
+            deleted += part.length;
+            
+            // ⏱️ Pausa de 400ms entre lotes
+            if (i + CHUNK < docs.length) {
+              await new Promise(resolve => setTimeout(resolve, 400));
+            }
           }
+          
+          console.log(`  ✅ ${collName}: ${deleted} registros eliminados`);
+          
+          // ⏱️ Pausa de 500ms entre colecciones
+          await new Promise(resolve => setTimeout(resolve, 500));
+          
         } catch (e) {
           // Si la colección no existe o hay permisos restringidos, registrar y continuar
-          console.info(`[Firestore clearAllData] Colección opcional '${collName}' no disponible o ya vacía.`);
+          console.info(`  ⚠️ ${collName}: no disponible o ya vacía`);
         }
       }
 
+      console.log('\n✅ Limpieza completa del sistema finalizada');
       return { success: true };
     } catch (error: any) {
+      console.error('❌ Error en limpieza del sistema:', error);
       return { success: false, error: error.message };
     }
   }

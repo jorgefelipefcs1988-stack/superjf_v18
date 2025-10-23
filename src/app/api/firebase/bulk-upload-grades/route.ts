@@ -1,5 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+// Configuración para Next.js - Aumentar timeout y deshabilitar límites
+export const maxDuration = 300; // 5 minutos máximo (plan gratuito de Vercel/Next.js)
+export const dynamic = 'force-dynamic'; // No cachear esta ruta
+
+/**
+ * Helper para crear respuestas JSON con headers explícitos
+ */
+function jsonResponse(data: any, status: number = 200) {
+  return new NextResponse(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+    },
+  });
+}
+
 /**
  * API Route: POST /api/firebase/bulk-upload-grades
  * 
@@ -96,29 +113,69 @@ function parseScore(notaStr: string): number | null {
 }
 
 export async function POST(request: NextRequest) {
+  console.log('🚀 [API] Inicio de solicitud POST a /api/firebase/bulk-upload-grades');
+  
+  // ⚠️ CRÍTICO: Envolver TODO en try-catch para asegurar que siempre se devuelva JSON
+  let formData: FormData | null = null;
+  let file: File | null = null;
+  
   try {
-    // TODO: Verificar autenticación de admin aquí
-    // const auth = request.headers.get('authorization');
-    // if (!auth || !verifyAdminToken(auth)) {
-    //   return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    // }
-
-    // Obtener archivo del FormData
-    const formData = await request.formData();
-    const file = formData.get('file') as File | null;
+    console.log('📦 [API] Extrayendo FormData...');
+    
+    // Intentar obtener FormData
+    try {
+      formData = await request.formData();
+      console.log('✅ [API] FormData extraído correctamente');
+    } catch (formDataError: any) {
+      console.error('❌ [API] Error al extraer FormData:', formDataError);
+      return jsonResponse({ 
+        error: 'Error al leer los datos del formulario',
+        details: formDataError.message 
+      }, 400);
+    }
+    
+    file = formData.get('file') as File | null;
     const yearStr = (formData.get('year') as string) || '';
-    // jobId opcional para reportar progreso en tiempo real
     const jobId = ((formData.get('jobId') as string) || '').trim() || `import-grades-${Date.now()}`;
     
+    console.log('📋 [API] Parámetros recibidos:', {
+      hasFile: !!file,
+      fileName: file?.name,
+      fileSize: file?.size,
+      year: yearStr,
+      jobId
+    });
+    
     if (!file) {
-      return NextResponse.json({ error: 'No file provided' }, { status: 400 });
+      console.error('❌ [API] No se recibió archivo');
+      return jsonResponse({ error: 'No file provided' }, 400);
     }
 
-  const year = yearStr ? Number(yearStr) : new Date().getFullYear();
+    const year = yearStr ? Number(yearStr) : new Date().getFullYear();
+    console.log('📅 [API] Año para procesamiento:', year);
     
     // Leer contenido del archivo
-    const text = await file.text();
-    console.log(`📁 Archivo recibido: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
+    console.log('📖 [API] Leyendo contenido del archivo...');
+    let text: string;
+    try {
+      text = await file.text();
+      console.log(`📁 [API] Archivo leído: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
+      console.log(`📏 [API] Longitud del texto: ${text.length} caracteres`);
+      
+      if (!text || text.trim().length === 0) {
+        console.error('❌ [API] El archivo está vacío');
+        return jsonResponse({ 
+          error: 'El archivo CSV está vacío',
+          details: 'No se encontró contenido en el archivo'
+        }, 400);
+      }
+    } catch (readError: any) {
+      console.error('❌ [API] Error al leer archivo:', readError);
+      return jsonResponse({ 
+        error: 'Error al leer el archivo',
+        details: readError.message 
+      }, 400);
+    }
 
     // ===== PARSER CSV PERSONALIZADO que maneja comillas correctamente =====
     // Esto reemplaza csv-parse para evitar problemas con comillas
@@ -189,7 +246,13 @@ export async function POST(request: NextRequest) {
     // Usar parser personalizado
     const rows = parseCSVManually(text);
 
-  console.log(`📊 Filas a procesar: ${rows.length}`);
+    console.log(`📊 Filas a procesar: ${rows.length}`);
+    
+    // ⚠️ ADVERTENCIA para archivos muy grandes
+    if (rows.length > 50000) {
+      console.warn(`⚠️ ARCHIVO MUY GRANDE: ${rows.length} filas. Esto puede tomar varios minutos.`);
+      console.warn(`⚠️ Considera dividir el archivo en partes más pequeñas (máx 50K por archivo).`);
+    }
 
     // Mostrar headers detectados para debug
     if (rows.length > 0) {
@@ -197,16 +260,18 @@ export async function POST(request: NextRequest) {
       console.log(`🔬 HEADERS DETECTADOS: [${headers.map(h => `"${h}"`).join(', ')}]`);
       console.log(`🔬 PRIMERA FILA COMPLETA:`, JSON.stringify(rows[0], null, 2));
       
-      // Mostrar primeras 3 filas para debugging
-      console.log(`📋 Primeras 3 filas parseadas:`);
-      for (let i = 0; i < Math.min(3, rows.length); i++) {
-        console.log(`  Fila ${i+1}:`, JSON.stringify(rows[i], null, 2));
+      // Mostrar primeras 3 filas para debugging (solo si no es archivo gigante)
+      if (rows.length < 10000) {
+        console.log(`📋 Primeras 3 filas parseadas:`);
+        for (let i = 0; i < Math.min(3, rows.length); i++) {
+          console.log(`  Fila ${i+1}:`, JSON.stringify(rows[i], null, 2));
+        }
       }
     }
 
     // Verificar que hay datos
     if (!rows || rows.length === 0) {
-      return NextResponse.json({ error: 'CSV vacío o inválido' }, { status: 400 });
+      return jsonResponse({ error: 'CSV vacío o inválido' }, 400);
     }
 
     // Inicializar Firebase Admin
@@ -276,11 +341,11 @@ export async function POST(request: NextRequest) {
         console.log('🔧 Project ID configurado:', projectId);
       } catch (initError: any) {
         console.error('❌ Error al inicializar Firebase Admin:', initError);
-        return NextResponse.json({ 
+        return jsonResponse({ 
           error: 'Error de configuración del servidor',
           details: initError.message,
           hint: 'Verifica que el archivo superjf1234-e9cbc-firebase-adminsdk-fbsvc-bb61d6f53d.json exista en la raíz del proyecto'
-        }, { status: 500 });
+        }, 500);
       }
     }
 
@@ -288,7 +353,9 @@ export async function POST(request: NextRequest) {
   let batch = db.batch();
   let opsInBatch = 0;
     
+  // 'processed' = filas leídas y preparadas; 'saved' = documentos realmente confirmados en Firestore
   let processed = 0;
+  let saved = 0;
   let errors: string[] = [];
   const grades: any[] = [];
   const activitiesMap = new Map<string, any>(); // key por (courseId|subject|type|fecha)
@@ -417,10 +484,17 @@ export async function POST(request: NextRequest) {
           ? tipoStr.toLowerCase()
           : 'evaluacion';
 
-        // Generar IDs
-        const courseId = toId(curso);
-        const docId = toId(rut, courseId, String(+gradedAt));
-        const testId = toId(asignatura || 'general', type, String(+gradedAt));
+  // Generar IDs
+  const courseId = toId(curso);
+  // testId identifica una actividad única por asignatura+tipo+fecha
+  const testId = toId(asignatura || 'general', type, String(+gradedAt));
+  // IMPORTANTE: fortalecer unicidad del documento para evitar sobrescrituras silenciosas
+  // Mantenemos estabilidad por evaluación (testId) pero además
+  // incluimos un sufijo derivado del jobId actual para que un mismo alumno
+  // pueda tener múltiples registros en la misma evaluación si el CSV los trae.
+  // Esto asegura que los contadores reflejen el total procesado del archivo.
+  const jobIdShort = toId(String(jobId)).slice(-12) || 'job';
+  const docId = toId(jobIdShort, rut, courseId, testId);
 
         const now = new Date();
 
@@ -454,6 +528,7 @@ export async function POST(request: NextRequest) {
         const gradeDoc = {
           id: docId,
           testId,
+          jobId: jobIdShort,
           studentId: rut,
           studentName: nombre,
           score,
@@ -481,8 +556,10 @@ export async function POST(request: NextRequest) {
 
         // Firestore batch tiene límite de 500 operaciones - usar lotes más pequeños
         if (opsInBatch >= 200) { // Reducido de 450 a 200 para evitar sobrecarga
+          const committed = opsInBatch; // capturar antes de resetear
           await batch.commit();
-          console.log(`✅ Guardadas ${processed}/${rows.length} calificaciones`);
+          saved += committed;
+          console.log(`✅ Guardadas ${saved}/${rows.length} calificaciones (lote ${committed})`);
           batch = db.batch();
           opsInBatch = 0;
           
@@ -494,9 +571,11 @@ export async function POST(request: NextRequest) {
           if (now - lastProgressUpdate > 5000) {
             await progressRef.set({
               processed,
+              saved,
+              total: rows.length,
               errors: errors.length,
               percent: Math.min(100, Math.floor((processed / Math.max(1, rows.length)) * 100)),
-              message: `Guardadas ${processed}/${rows.length} calificaciones` ,
+              message: `Guardadas ${saved}/${rows.length} calificaciones` ,
               updatedAt: admin.firestore.Timestamp.now(),
             }, { merge: true });
             lastProgressUpdate = now;
@@ -511,13 +590,17 @@ export async function POST(request: NextRequest) {
 
     // Commit final de calificaciones
     if (opsInBatch > 0) {
+      const committed = opsInBatch;
       await batch.commit();
-      console.log(`✅ Batch final guardado. Total procesado: ${processed} calificaciones`);
+      saved += committed;
+      console.log(`✅ Batch final guardado. Total procesado: ${processed} • Total guardado: ${saved}`);
       await progressRef.set({
         processed,
+        saved,
+        total: rows.length,
         errors: errors.length,
         percent: Math.min(100, Math.floor((processed / Math.max(1, rows.length)) * 100)),
-        message: `Procesadas ${processed}/${rows.length} calificaciones. Generando actividades...`,
+        message: `Procesadas ${processed}/${rows.length} • Guardadas ${saved}. Generando actividades...`,
         updatedAt: admin.firestore.Timestamp.now(),
       }, { merge: true });
     }
@@ -544,6 +627,7 @@ export async function POST(request: NextRequest) {
       console.log(`✅ Actividades completadas: ${activities.length}`);
       await progressRef.set({
         activities: activities.length,
+        total: rows.length,
         message: `Actividades creadas: ${activities.length}`,
         updatedAt: admin.firestore.Timestamp.now(),
       }, { merge: true });
@@ -562,43 +646,96 @@ export async function POST(request: NextRequest) {
     await progressRef.set({
       status: 'completed',
       processed,
+      saved,
+      total: rows.length,
       activities: activitiesMap.size,
       errors: errors.length,
       percent: 100,
-      message: `Importación completada: ${processed} calificaciones, ${activitiesMap.size} actividades`,
+      message: `Importación completada: ${saved} guardadas de ${processed} procesadas, ${activitiesMap.size} actividades`,
       finishedAt: admin.firestore.Timestamp.now(),
       updatedAt: admin.firestore.Timestamp.now(),
     }, { merge: true });
-    // Responder al cliente
-    return NextResponse.json({
+    
+    // Responder al cliente con headers explícitos
+    // Leer contador real desde Firestore para incluirlo en la respuesta
+    let yearCountAfter: number | null = null;
+    try {
+      // @ts-ignore
+      const agg = await (db as any).collectionGroup('grades').where('year', '==', year).count().get();
+      const data = typeof agg?.data === 'function' ? agg.data() : (agg && (agg as any)[0]?.data?.());
+      yearCountAfter = Number((data && (data.count ?? data.aggregate?.count)) || 0);
+    } catch {
+      try {
+        const courses = await db.collection('courses').where('year', '==', year).get();
+        let sum = 0;
+        for (const c of courses.docs) {
+          try {
+            // @ts-ignore
+            const ca = await (c.ref.collection('grades') as any).count().get();
+            const d = typeof ca?.data === 'function' ? ca.data() : (ca && (ca as any)[0]?.data?.());
+            sum += Number((d && (d.count ?? d.aggregate?.count)) || 0);
+          } catch {
+            const snap = await c.ref.collection('grades').get();
+            sum += snap.size;
+          }
+        }
+        yearCountAfter = sum;
+      } catch {
+        yearCountAfter = null;
+      }
+    }
+
+    const responseData = {
       success: true,
       processed,
+      saved,
       activities: activitiesMap.size,
       errors: errors.length > 0 ? errors.slice(0, 10) : [],
       totalErrors: errors.length,
-      message: `Importadas ${processed} calificaciones y ${activitiesMap.size} actividades a Firebase${errors.length > 0 ? `. Errores: ${errors.length}` : ''}`
-    });
+      year,
+      yearCountAfter,
+      message: `Importadas ${saved} calificaciones (de ${processed} procesadas) y ${activitiesMap.size} actividades a Firebase${errors.length > 0 ? `. Errores: ${errors.length}` : ''}`
+    };
+    
+    console.log('📤 [API] Enviando respuesta exitosa al cliente:', responseData);
+    
+    return jsonResponse(responseData, 200);
 
   } catch (error: any) {
-    console.error('❌ Error en bulk upload:', error);
+    console.error('❌ [API] Error en bulk upload:', error);
+    console.error('❌ [API] Stack trace:', error?.stack);
+    console.error('❌ [API] Tipo de error:', error?.constructor?.name);
+    
+    // Intentar guardar el error en Firestore (sin leer request de nuevo)
     try {
       const adminMod = (await import('firebase-admin')).default;
-      if (adminMod?.apps?.length) {
+      if (adminMod?.apps?.length && file) {
         const db = adminMod.firestore();
-        const jobId = ((await (async () => { try { const form = await (await request.formData()); return (form.get('jobId') as string) || ''; } catch { return ''; } })()) as string) || `import-grades-error-${Date.now()}`;
+        // Usar el jobId de formData si está disponible
+        const jobId = formData?.get('jobId') as string || `import-grades-error-${Date.now()}`;
         const progressRef = db.doc(`imports/${jobId}`);
         await progressRef.set({
           id: jobId,
           type: 'grades',
           status: 'failed',
           message: error?.message || 'Error desconocido durante la importación',
+          errorDetails: error?.stack || String(error),
           updatedAt: adminMod.firestore.Timestamp.now(),
         }, { merge: true });
+        console.log('✅ [API] Error registrado en Firestore');
       }
-    } catch {}
-    return NextResponse.json(
-      { error: error?.message || 'Error al procesar la carga masiva' },
-      { status: 500 }
-    );
+    } catch (progressError) {
+      console.error('❌ [API] Error al actualizar progreso:', progressError);
+    }
+    
+    const errorResponse = {
+      error: error?.message || 'Error al procesar la carga masiva',
+      details: error?.stack || String(error),
+      type: error?.constructor?.name || 'UnknownError'
+    };
+    
+    console.error('📤 [API] Enviando respuesta de error:', errorResponse);
+    
+    return jsonResponse(errorResponse, 500);
   }
 }

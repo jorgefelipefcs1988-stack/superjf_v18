@@ -20,8 +20,31 @@ export default function GradesDeleteProgress({ open, onOpenChange, year, progres
     if (!deleteProgress) return 0;
     const total = deleteProgress.total || 0;
     const current = deleteProgress.current || 0;
-    if (total <= 0) return deleteProgress.phase === 'completado' ? 100 : 5;
-    return Math.min(100, Math.round((current / total) * 100));
+
+    // 1) Progreso real basado en conteo si lo tenemos
+    const real = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : null;
+
+    // 2) Heurística de avance visual por fases para evitar quedarse en 0%
+    const phase = deleteProgress.phase || 'conectando';
+    const logs = deleteProgress.logs || [];
+    const has = (s: string) => logs.some(l => l.toLowerCase().includes(s));
+
+    let heuristic = 5; // base mínima visible
+    if (phase === 'conectando') heuristic = 8;
+    else if (phase === 'procesando') {
+      heuristic = 18; // conectados y preparando
+      if (has('actividades')) heuristic = Math.max(heuristic, 25);
+      if (has('eliminando calificaciones')) heuristic = Math.max(heuristic, 35);
+      if (has('método directo') || has('usando método')) heuristic = Math.max(heuristic, 45);
+      if (current > 0 && total > 0) heuristic = Math.max(heuristic, real || 0);
+    }
+    else if (phase === 'finalizando') heuristic = 90;
+    else if (phase === 'completado') heuristic = 100;
+    else if (phase === 'error') heuristic = Math.max(real ?? 0, 95);
+
+    // 3) Si hay valor real, nunca bajar del real; si no hay, usar heurística
+    const value = real == null || real === 0 ? heuristic : Math.max(heuristic, real);
+    return Math.min(100, Math.max(0, value));
   }, [deleteProgress]);
 
   useEffect(() => {
@@ -37,8 +60,9 @@ export default function GradesDeleteProgress({ open, onOpenChange, year, progres
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="sm:max-w-md"
-        onEscapeKeyDown={() => onOpenChange(false)}
-        onPointerDownOutside={() => onOpenChange(false)}
+        onEscapeKeyDown={(e) => e.preventDefault()}
+        onPointerDownOutside={(e) => e.preventDefault()}
+        onInteractOutside={(e) => e.preventDefault()}
       >
         <DialogHeader>
           <DialogTitle>Eliminando datos del año {year}</DialogTitle>

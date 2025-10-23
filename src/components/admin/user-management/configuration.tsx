@@ -25,8 +25,6 @@ import {
   Crown,
   Mail,
   Trash2,
-  BookOpen,
-  Calendar,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { LocalStorageManager, UsernameGenerator, EducationCodeGenerator, EducationAutomation } from '@/lib/education-utils';
@@ -71,7 +69,7 @@ export default function Configuration() {
   });
   const [availableYears, setAvailableYears] = useState<number[]>(() => LocalStorageManager.listYears());
   const [showGradesProgress, setShowGradesProgress] = useState(false);
-  const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string; logs?: string[]; success?: number; startTime?: number; elapsedTime?: number }>({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo', logs: [] });
+  const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string }>({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
   const gradesImportCancelRef = useRef(false);
   // Estados para ventanas de progreso de Exportar / Importar
   const [showExportModal, setShowExportModal] = useState(false);
@@ -97,6 +95,9 @@ export default function Configuration() {
     countAllGrades,
   } = useGradesSQL();
   const [showSQLModal, setShowSQLModal] = useState(false);
+  // Overrides locales para reflejar contadores de Firebase obtenidos vía API Admin
+  const [firebaseYearCountOverride, setFirebaseYearCountOverride] = useState<number | null>(null);
+  const [firebaseTotalOverride, setFirebaseTotalOverride] = useState<number | null>(null);
   // Estados para Asistencia SQL
   const {
     isConnected: isAttendanceSQLConnected,
@@ -115,10 +116,6 @@ export default function Configuration() {
     clearAllAttendance,
   } = useAttendanceSQL();
   const [showAttendanceSQLModal, setShowAttendanceSQLModal] = useState(false);
-  // Suscripción en tiempo real al documento de progreso (para Firebase bulk)
-  const progressUnsubRef = useRef<null | (() => void)>(null);
-  // Guardar último progreso enviado para evitar spam de eventos
-  const progressLastSentRef = useRef<number>(0);
   
   // Detección del proveedor de base de datos (Firebase/Supabase/IDB)
   const [dbProvider, setDbProvider] = useState<string>('');
@@ -249,33 +246,14 @@ export default function Configuration() {
 
   // Cargar contadores de calificaciones SQL al inicio y cuando cambie el año
   useEffect(() => {
-    let cancelled = false;
-    const loadCounters = async () => {
-      try {
-        if (isSQLConnected && !cancelled) {
-          console.log(`[SQL Counters] Recargando contadores para año ${selectedYear}...`);
-          await countGradesByYear(selectedYear);
-          await countAllGrades();
-          console.log(`[SQL Counters] Calificaciones actualizadas para año ${selectedYear}`);
-        }
-        if (isAttendanceSQLConnected && !cancelled) {
-          console.log(`[SQL Counters] Recargando asistencia para año ${selectedYear}...`);
-          await countAttendanceByYear(selectedYear);
-          await countAllAttendance();
-          console.log(`[SQL Counters] Asistencia actualizada para año ${selectedYear}`);
-        }
-      } catch (error) {
-        console.error('[SQL Counters] Error al recargar contadores:', error);
-      }
-    };
-    
-    // Pequeño delay para asegurar que la conexión esté lista
-    const timer = setTimeout(loadCounters, 300);
-    
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
+    if (isSQLConnected) {
+      countGradesByYear(selectedYear);
+      countAllGrades();
+    }
+    if (isAttendanceSQLConnected) {
+      countAttendanceByYear(selectedYear);
+      countAllAttendance();
+    }
   }, [isSQLConnected, isAttendanceSQLConnected, selectedYear, countGradesByYear, countAllGrades, countAttendanceByYear, countAllAttendance]);
 
   
@@ -512,6 +490,80 @@ export default function Configuration() {
     return { headers, rows };
   };
 
+  // Helper global: parsear JSON de localStorage con fallback sin lanzar excepción
+  const safeParseLS = <T,>(key: string, fallback: T): T => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const val = JSON.parse(raw);
+      return (val ?? fallback) as T;
+    } catch {
+      return fallback;
+    }
+  };
+
+  // Sondeo en segundo plano para refrescar contadores desde Firebase después de cargas largas
+  // Útil cuando el proxy corta la respuesta (Content-Type nulo) pero el servidor sigue procesando.
+  const getFirebaseCounters = async (year: number) => {
+    try {
+      const res = await fetch(`/api/firebase/grade-counters?year=${encodeURIComponent(year)}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (typeof data?.yearCount === 'number') setFirebaseYearCountOverride(Number(data.yearCount));
+      if (typeof data?.totalGrades === 'number') setFirebaseTotalOverride(Number(data.totalGrades));
+      return { yearCount: Number(data?.yearCount || 0), total: Number(data?.totalGrades || 0) };
+    } catch (e) {
+      console.warn('[Counters] No se pudo obtener contadores desde API Firebase:', e);
+      // Fallback a método actual
+      const yr = await countGradesByYear(year);
+      const tt = await countAllGrades();
+      const yc = yr?.count ?? 0;
+      const tot = tt?.total ?? 0;
+      setFirebaseYearCountOverride(null);
+      setFirebaseTotalOverride(null);
+      return { yearCount: yc, total: tot };
+    }
+  };
+
+  const pollGradesCountersAfterUpload = async (opts?: { timeoutMs?: number; intervalMs?: number }) => {
+    const timeoutMs = opts?.timeoutMs ?? 12 * 60 * 1000; // 12 minutos
+    const intervalMs = opts?.intervalMs ?? 15 * 1000; // 15s
+    const start = Date.now();
+
+    try {
+      // Medir baseline
+  const baseline = await getFirebaseCounters(selectedYear);
+  let lastYear = baseline.yearCount;
+  let lastTotal = baseline.total;
+
+      console.log(`🔎 [Sondeo] Iniciando verificación de contadores. Baseline año ${selectedYear}: ${lastYear}, total: ${lastTotal}`);
+      toast({ title: 'Verificando carga en segundo plano', description: 'Actualizando contadores desde Firebase...', variant: 'default' });
+
+      while (Date.now() - start < timeoutMs) {
+        await new Promise((r) => setTimeout(r, intervalMs));
+  const now = await getFirebaseCounters(selectedYear);
+  const y = now.yearCount;
+  const t = now.total;
+        console.log(`🔁 [Sondeo] Año ${selectedYear}: ${y} (antes ${lastYear}) • Total: ${t} (antes ${lastTotal})`);
+
+        // Si detectamos incremento, damos por buena la carga
+        if (y > lastYear || t > lastTotal) {
+          toast({ title: 'Carga detectada en Firebase', description: `Año ${selectedYear}: ${y} • Total: ${t}`, variant: 'default' });
+          console.log('✅ [Sondeo] Cambios detectados en contadores. Sondeo finalizado.');
+          return true;
+        }
+      }
+
+      // Tiempo agotado, informar pero no como error crítico
+      toast({ title: 'Verificación finalizada', description: 'No se detectaron cambios automáticos. Puedes usar "Actualizar" para forzar la lectura desde Firebase.', variant: 'default' });
+      console.warn('⏱️ [Sondeo] Tiempo agotado sin cambios en contadores.');
+      return false;
+    } catch (e) {
+      console.error('⚠️ [Sondeo] Error durante la verificación de contadores:', e);
+      return false;
+    }
+  };
+
   const handleUploadGradesSQL = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target?.files?.[0]; 
     if (!file) return;
@@ -519,316 +571,325 @@ export default function Configuration() {
     try {
       setShowSQLModal(true);
       
-      // 🔥 PASO 0: Sincronizar cursos de LocalStorage a Firebase antes de cargar calificaciones
+      // 🔥 NUEVO: Detectar si Firebase está habilitado
       const useFirebase = process.env.NEXT_PUBLIC_USE_FIREBASE === 'true';
+      
       if (useFirebase) {
-        console.log('📚 Sincronizando cursos de LocalStorage a Firebase...');
+        console.log('🔥 Firebase habilitado - Usando API para carga masiva');
+        
+        // Declarar la variable aquí para que esté disponible en todo el bloque
+        let progressUnsubscribe: (() => void) | undefined = undefined;
+        
         try {
-          const courses = LocalStorageManager.getCoursesForYear(selectedYear) || [];
-          if (courses.length > 0) {
-            const { getFirestoreInstance } = await import('@/lib/firebase-config');
-            const { collection, doc, setDoc, Timestamp } = await import('firebase/firestore');
-            const db = getFirestoreInstance();
-            if (!db) throw new Error('Firestore no inicializado');
-            
-            for (const course of courses) {
-              const courseRef = doc(db, 'courses', course.id);
-              await setDoc(courseRef, {
-                id: course.id,
-                name: course.name,
-                year: selectedYear,
-                createdAt: Timestamp.now(),
-                updatedAt: Timestamp.now()
-              }, { merge: true });
-            }
-            console.log(`✅ ${courses.length} cursos sincronizados a Firebase`);
-          } else {
-            console.warn('⚠️ No hay cursos en LocalStorage para el año', selectedYear);
-            toast({
-              title: 'Advertencia: Sin cursos',
-              description: `No hay cursos registrados en LocalStorage para ${selectedYear}. Las calificaciones se guardarán pero podrían no mostrarse correctamente.`,
-              variant: 'default'
-            });
-          }
-        } catch (syncError) {
-          console.warn('⚠️ Error sincronizando cursos:', syncError);
-        }
-      }
-      
-      // 🔥 PASO 1: Detectar si Firebase está habilitado
-      const useFirebaseAPI = process.env.NEXT_PUBLIC_USE_FIREBASE === 'true';
-      
-      if (useFirebaseAPI) {
-        console.log('🔥 Firebase habilitado - Verificando diagnóstico Admin antes de carga');
-        let apiOk = false;
-        let canUseAdmin = false;
-        try {
-          const diagResp = await fetch('/api/firebase/admin-diagnostics', {
-            method: 'GET',
-            headers: { 'Content-Type': 'application/json' }
+          // Usar API endpoint con Firebase Admin SDK
+          const formData = new FormData();
+          formData.append('file', file);
+          formData.append('year', String(selectedYear));
+          
+          // Generar un jobId único para monitorear el progreso
+          const jobId = `import-grades-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+          formData.append('jobId', jobId);
+          
+          console.log('📤 Preparando envío de archivo:', {
+            fileName: file.name,
+            fileSize: file.size,
+            fileType: file.type,
+            year: selectedYear,
+            jobId
           });
-          if (diagResp.ok) {
-            const diag = await diagResp.json();
-            canUseAdmin = !!diag?.firebase?.initialized && !!diag?.firebase?.hasProjectId && !diag?.firebase?.error;
-            console.log('[Diagnóstico Admin]', diag);
-          } else {
-            console.warn('[Diagnóstico Admin] Respuesta no OK:', diagResp.status);
-          }
-        } catch (dErr) {
-          console.warn('[Diagnóstico Admin] Endpoint no disponible o error de red:', dErr);
-          // Continuar sin Firebase - no es error crítico
-        }
-        if (canUseAdmin) {
-          try {
-            console.log('✅ Admin SDK listo - usando endpoint bulk-upload-grades');
-            console.log(`📁 Archivo: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
-            console.log(`📅 Año: ${selectedYear}`);
-            console.log(`🚀 Iniciando carga masiva a Firebase...`);
-            
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('year', String(selectedYear));
-            // jobId para progreso en tiempo real
-            const jobId = `import-grades-${Date.now()}`;
-            formData.append('jobId', jobId);
-            setGradesProgress({ 
-              current: 0, 
-              total: 1, 
-              created: 0, 
-              errors: 0, 
-              phase: 'Subiendo archivo a Firebase...', 
-              logs: [
-                '📁 Archivo seleccionado: ' + file.name,
-                '📅 Año: ' + selectedYear,
-                '🚀 Iniciando carga masiva a Firebase...',
-                '📤 Subiendo archivo al servidor...'
-              ],
-              startTime: Date.now()
-            });
-            console.log('⏳ Esperando respuesta del servidor (esto puede tomar varios minutos para archivos grandes)...');
-            setGradesProgress(prev => ({ 
-              ...prev,
-              phase: 'Procesando en servidor Firebase...', 
-              logs: [...(prev.logs || []), '⏳ Esperando respuesta del servidor...']
-            }));
-
-            // Suscripción al documento de progreso en Firestore
+          
+          // Inicializar con valores seguros para evitar NaN
+          setGradesProgress({ current: 0, total: 100, created: 0, errors: 0, phase: 'Subiendo archivo a servidor...' });
+          
+          // 🔥 NUEVO: Configurar listener de progreso en tiempo real desde Firestore
+          const setupProgressListener = async () => {
             try {
+              const { doc, onSnapshot, setDoc } = await import('firebase/firestore');
               const { getFirestoreInstance } = await import('@/lib/firebase-config');
-              const { doc, onSnapshot } = await import('firebase/firestore');
+              
               const db = getFirestoreInstance();
-              if (!db) throw new Error('Firestore no inicializado');
-              const progressDoc = doc(db, 'imports', jobId);
-              // Guardar para cancelar luego
-              progressUnsubRef.current?.();
-              progressUnsubRef.current = onSnapshot(progressDoc, (snap) => {
-                const d = snap.data() as any;
-                if (!d) return;
-                const total = Number(d.totalRows || 1);
-                // Mostrar avance considerando éxitos + errores, así la barra llega a 100% al finalizar
-                const successes = Number(d.processed || 0);
-                const errs = Number(d.errors || 0);
-                const current = Math.min(total, successes + errs);
-
-                // Construir mensaje de log legible
-                const msg = (d.message && typeof d.message === 'string')
-                  ? d.message
-                  : `✔️ ${successes}/${total} procesadas${errs ? ` • ❌ ${errs} errores` : ''}`;
-
-                // Mantener logs anteriores y añadir el nuevo (evitar spam si no cambia el progreso)
-                setGradesProgress(prev => {
-                  const prevLogs = (prev as any)?.logs || [];
-                  const last = prevLogs[prevLogs.length - 1];
-                  const nextLogs = msg && last !== msg ? [...prevLogs, msg] : prevLogs;
-                  // Limitar a 120 entradas para no crecer indefinidamente
-                  const LIMITED = nextLogs.length > 120 ? nextLogs.slice(nextLogs.length - 120) : nextLogs;
-                  return {
-                    ...(prev as any),
-                    current,
-                    total,
-                    created: successes,
-                    errors: errs,
-                    phase: d.message || 'Procesando…',
-                    logs: LIMITED
-                  } as any;
-                });
-
-                // Emitir evento público para que otras pestañas/componentes muestren progreso
-                try {
-                  const pct = Math.round((current / Math.max(1, total)) * 100);
-                  // Throttle eventos al menos 300ms y si cambia el porcentaje
-                  const now = Date.now();
-                  if (pct !== progressLastSentRef.current && now - (progressLastSentRef.current || 0) > 300) {
-                    progressLastSentRef.current = pct;
-                    window.dispatchEvent(new CustomEvent('sqlImportProgress', { detail: { year: selectedYear, current, total, percent: pct, timestamp: Date.now(), source: 'firebase-admin' } }));
-                  }
-                } catch (evErr) {
-                  // no bloquear si falla
-                }
-
-                // NO auto-cerrar aquí - se cerrará después de actualizar contadores en respuesta API
-                if (d.status === 'completed' || current >= total) {
-                  try { progressUnsubRef.current?.(); progressUnsubRef.current = null; } catch {}
-                  // No cerrar el modal aún, esperaremos a que la respuesta API actualice los contadores
-                  setGradesProgress(prev => ({
-                    ...(prev as any),
-                    phase: 'Finalizando y actualizando estadísticas...',
-                    logs: [
-                      ...((prev as any)?.logs || []),
-                      '📦 Procesamiento en servidor finalizado',
-                      '🔄 Actualizando estadísticas locales...'
-                    ]
-                  }) as any);
-                }
+              if (!db) {
+                console.warn('⚠️ Firestore no disponible para monitoreo de progreso');
+                return;
+              }
+              
+              console.log(`🎯 Configurando listener para documento: imports/${jobId}`);
+              
+              // Crear documento inicial para asegurar que existe
+              const progressRef = doc(db, `imports/${jobId}`);
+              await setDoc(progressRef, {
+                processed: 0,
+                total: 0,
+                errors: 0,
+                percent: 0,
+                status: 'initializing',
+                message: 'Iniciando carga...',
+                createdAt: new Date().toISOString()
               });
-            } catch (subErr) {
-              console.warn('⚠️ No se pudo suscribir a progreso en tiempo real:', subErr);
+              
+              console.log('✅ Documento inicial creado en Firestore');
+              
+              progressUnsubscribe = onSnapshot(progressRef, (snapshot) => {
+                console.log(`📡 Snapshot recibido: exists=${snapshot.exists()}, metadata.hasPendingWrites=${snapshot.metadata.hasPendingWrites}`);
+                
+                if (snapshot.exists()) {
+                  const data = snapshot.data();
+                  console.log('📊 RAW DATA desde Firestore:', JSON.stringify(data, null, 2));
+                  
+                  // Calcular el porcentaje real basado en los datos recibidos
+                  const processed = Number(data.processed) || 0;
+                  // El servidor puede escribir 'total' o 'totalRows'
+                  const totalFromData = Number(data.total) || Number(data.totalRows) || 0;
+                  const safTotal = totalFromData > 0 ? Math.max(totalFromData, processed) : (processed > 0 ? processed : 1);
+                  const percent = data.percent || (safTotal > 0 ? Math.round((processed / safTotal) * 100) : 0);
+                  
+                  console.log(`🔢 Valores parseados: processed=${processed}, totalFromData=${totalFromData}, safTotal=${safTotal}, percent=${percent}`);
+                  
+                  const saved = Number((data as any).saved) || processed;
+                  setGradesProgress({
+                    current: saved,
+                    total: safTotal,
+                    created: saved,
+                    errors: Number(data.errors) || 0,
+                    phase: data.message || data.status || 'Procesando...'
+                  });
+                  
+                  console.log(`📈 UI actualizada: ${percent}% (${processed}/${safTotal} registros, ${data.errors || 0} errores)`);
+                  
+                  // Si se completó, detener el listener después de un momento
+                  if (data.status === 'completed' || data.status === 'failed') {
+                    console.log('✅ Carga completada, cerrando listener en 2s...');
+                    setTimeout(() => {
+                      const unsub = progressUnsubscribe;
+                      if (unsub && typeof unsub === 'function') {
+                        try {
+                          // @ts-ignore - TypeScript inference issue with callback cleanup
+                          unsub();
+                        } catch (err) {
+                          console.warn('⚠️ Error al detener listener:', err);
+                        }
+                      }
+                      progressUnsubscribe = undefined;
+                    }, 2000);
+                  }
+                }
+              }, (error) => {
+                console.error('❌ Error en listener de progreso:', error);
+              });
+            } catch (error) {
+              console.error('❌ Error configurando listener de progreso:', error);
             }
+          };
+          
+          // Iniciar listener antes de enviar el archivo
+          await setupProgressListener();
+          
+          console.log('📡 Enviando fetch a /api/firebase/bulk-upload-grades...');
+          
+          // Crear AbortController para timeout
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => {
+            controller.abort();
+            console.error('⏱️ Request timeout después de 15 minutos');
+          }, 900000); // 15 minutos timeout para archivos grandes (110K registros)
+          
+          let response;
+          try {
+            response = await fetch('/api/firebase/bulk-upload-grades', {
+              method: 'POST',
+              body: formData,
+              signal: controller.signal,
+            });
+            clearTimeout(timeoutId);
+          } catch (fetchError: any) {
+            clearTimeout(timeoutId);
+            console.error('❌ Error en fetch:', fetchError);
+            console.error('❌ Tipo de error:', fetchError.constructor?.name);
+            console.error('❌ Mensaje:', fetchError.message);
+            
+            if (fetchError.name === 'AbortError') {
+              throw new Error('La carga tomó demasiado tiempo y fue cancelada (timeout de 15 minutos). Para archivos muy grandes (>100K registros), considera dividirlos en partes más pequeñas.');
+            }
+            
+            throw new Error(`Error de red al conectar con el servidor: ${fetchError.message}`);
+          }
+          
+          console.log('📨 Respuesta recibida, status:', response.status);
+          console.log('📨 Response headers:', {
+            contentType: response.headers.get('content-type'),
+            contentLength: response.headers.get('content-length')
+          });
+
+          // NOTA: En entornos con proxy (Codespaces) puede faltar Content-Type
+          // No fallar por Content-Type nulo; intentamos parsear texto igualmente.
+          const contentType = response.headers.get('content-type');
+          if (!contentType || !contentType.includes('application/json')) {
+            console.warn('⚠️ Respuesta sin Content-Type JSON. Intentando parseo por texto de todas formas...');
+          }
+          
+          // 🔥 CRÍTICO: Clonar la respuesta antes de leerla para evitar "body stream already read"
+          const responseClone = response.clone();
+          
+          if (!response.ok) {
+            let errorMessage = 'Error al procesar la carga';
+            let errorDetails = null;
             
             try {
-              const response = await fetch('/api/firebase/bulk-upload-grades', { 
-                method: 'POST', 
-                body: formData,
-                signal: AbortSignal.timeout(120000) // 2 minutos timeout
-              });
-            
-              if (response.ok) {
-                const result = await response.json();
-                apiOk = true; // <- marcar éxito para evitar fallback
-                console.log(`✅ Respuesta del servidor recibida:`);
-                console.log(`   📊 Procesadas: ${result.processed} calificaciones`);
-                console.log(`   🗂️ Actividades: ${result.activities} generadas`);
-                console.log(`   ❌ Errores: ${result.totalErrors || 0}`);
-              
-              // Actualizar progreso mostrando que se están actualizando contadores
-              setGradesProgress(prev => ({
-                ...(prev as any),
-                current: result.processed,
-                total: result.processed,
-                created: result.processed,
-                errors: result.totalErrors || 0,
-                phase: 'Actualizando contadores de base de datos...',
-                logs: [
-                  ...(((prev as any)?.logs) || []),
-                  `✅ Resultado API: ${result.processed} procesadas`,
-                  `🫧 Actividades generadas: ${result.activities ?? 0}`,
-                  `❌ Errores: ${result.totalErrors || 0}`
-                ].slice(-120)
-              } as any));
-              
-              // ✅ Refrescar contadores después de la carga por API - ANTES de cerrar modal
-              console.log(`🔄 Refrescando contadores de calificaciones (API)...`);
+              // Intentar parsear como JSON
+              const error = await responseClone.json();
+              errorMessage = error.error || error.message || errorMessage;
+              errorDetails = error.details || null;
+              console.error('❌ Error del servidor (JSON):', error);
+            } catch (jsonError) {
+              // Si falla JSON, intentar como texto
               try {
-                await countGradesByYear(selectedYear);
-                await countAllGrades();
-                console.log(`✅ Contadores actualizados correctamente`);
-              } catch (refreshError) {
-                console.warn('⚠️ Error al refrescar contadores:', refreshError);
+                const textError = await response.text();
+                const textErrorPreview = (textError || '').slice(0, 200);
+                
+                // Detectar escenarios de proxy/gateway sin cuerpo utilizable
+                const status = response.status;
+                const isGatewayTimeoutLike = [0, 408, 499, 500, 502, 503, 504].includes(status);
+                const noContent = !textError || textError.trim().length === 0;
+                const ct = response.headers.get('content-type');
+                const missingCT = !ct || ct.trim() === '';
+
+                if ((isGatewayTimeoutLike && (noContent || missingCT)) || (missingCT && noContent)) {
+                  console.warn('⚠️ Respuesta no OK sin cuerpo y/o sin Content-Type. Status:', status, 'Content-Type:', ct);
+                  console.warn('⚠️ Asumiendo procesamiento en servidor. Iniciando sondeo, manteniendo modal abierto...');
+                  toast({ title: 'Procesando en servidor', description: 'No se recibió respuesta. Verificando contadores desde Firebase...', variant: 'default' });
+                  // Mantener la ventana de progreso abierta y actualizar el texto de fase
+                  setGradesProgress(prev => ({
+                    ...prev,
+                    phase: 'Procesando en servidor... Monitoreando progreso desde Firebase'
+                  }));
+                  void pollGradesCountersAfterUpload();
+                  // Limpiar input de archivo pero NO cerrar el modal
+                  e.target.value = '';
+                  return; // No lanzar error: dejamos que el listener/sondeo actualicen el estado
+                }
+
+                // Si hay contenido textual, usarlo como mensaje de error (solo log de warning, no error)
+                if (textErrorPreview) {
+                  console.warn('⚠️ Respuesta de texto:', textErrorPreview);
+                } else {
+                  console.warn('⚠️ Respuesta vacía recibida');
+                }
+                errorMessage = textError || errorMessage;
+              } catch (textError) {
+                console.warn('⚠️ No se pudo leer la respuesta:', textError);
               }
-              
-              // 🔔 Emitir eventos para que la UI se actualice
-              console.log(`🔔 Emitiendo eventos de actualización para calificaciones y actividades...`);
-              try {
-                // Evento para calificaciones SQL/Firestore
-                window.dispatchEvent(new CustomEvent('sqlGradesUpdated', { 
-                  detail: { 
-                    year: selectedYear, 
-                    count: result.processed,
-                    timestamp: Date.now(),
-                    source: 'firebase-admin'
-                  } 
-                }));
-                
-                // Evento para actividades SQL/Firestore
-                window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { 
-                  detail: { 
-                    year: selectedYear, 
-                    count: result.activities ?? 0,
-                    timestamp: Date.now(),
-                    source: 'firebase-admin'
-                  } 
-                }));
-                
-                // Evento genérico de actualización de datos
-                window.dispatchEvent(new CustomEvent('dataUpdated', { 
-                  detail: { 
-                    type: 'grades', 
-                    year: selectedYear,
-                    timestamp: Date.now(),
-                    source: 'firebase-admin'
-                  } 
-                }));
-                
-                // Evento para actualizar estadísticas en pestaña Configuración
-                window.dispatchEvent(new CustomEvent('dataImported', { 
-                  detail: { 
-                    type: 'grades', 
-                    year: selectedYear, 
-                    count: result.processed,
-                    timestamp: Date.now(),
-                    source: 'firebase-admin'
-                  } 
-                }));
-                
-                // Forzar actualización de estadísticas del sistema
-                window.dispatchEvent(new StorageEvent('storage', { 
-                  key: 'force-stats-update', 
-                  newValue: String(Date.now()) 
-                }));
-                
-                console.log(`✅ Eventos de actualización emitidos correctamente`);
-              } catch (eventError) {
-                console.warn('⚠️ Error al emitir eventos de actualización:', eventError);
-              }
-              
-              // Actualizar progreso a completado después de actualizar contadores
-              setGradesProgress(prev => ({
-                ...(prev as any),
-                current: result.processed,
-                total: result.processed,
-                created: result.processed,
-                errors: result.totalErrors || 0,
-                phase: 'Completado',
-                logs: [...(((prev as any)?.logs) || []), '🎉 Carga finalizada correctamente', `✅ ${result.processed} registros procesados`, `❌ Errores: ${result.totalErrors || 0}`].slice(-120)
-              } as any));
-              
-              toast({ 
-                title: result.totalErrors > 0 ? 'Carga parcial completada' : '✅ Carga completada exitosamente', 
-                description: `Importadas ${result.processed} calificaciones y ${result.activities ?? 0} actividades a Firebase. ${result.totalErrors > 0 ? `Errores: ${result.totalErrors}` : ''}`, 
-                variant: result.totalErrors > 0 ? 'default' : 'default',
-                duration: 8000
-              });
-              
-              // Cancelar suscripción
-              try { progressUnsubRef.current?.(); progressUnsubRef.current = null; } catch {}
-              
-              // Cerrar modal después de una pausa para que el usuario vea "Completado"
-              setTimeout(() => {
-                setShowSQLModal(false);
-                setGradesProgress({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
-              }, 1500);
-              
-                e.target.value = '';
-                return; // éxito
-              } else {
-                const error = await response.json().catch(() => ({ error: 'Error desconocido en API' }));
-                console.warn('⚠️ API bulk-upload-grades falló, fallback cliente:', error);
-              }
-            } catch (apiErr: any) {
-              console.warn('⚠️ Excepción en bulk-upload-grades, fallback cliente:', apiErr?.message || apiErr);
             }
-          } catch (canUseAdminErr) {
-            console.error('❌ Error al verificar Admin SDK:', canUseAdminErr);
+            
+            const fullErrorMessage = errorDetails 
+              ? `${errorMessage}\n\nDetalles: ${errorDetails}`
+              : errorMessage;
+            
+            throw new Error(fullErrorMessage);
           }
-        } else {
-          console.warn('⚠️ Admin SDK no inicializado o sin projectId -> fallback cliente');
-        }
-        if (!apiOk) {
-          toast({
-            title: 'Usando fallback de carga',
-            description: 'Admin SDK no disponible. Se cargará sólo calificaciones desde el navegador (sin actividades en Firestore).',
-            variant: 'default'
+          
+          console.log('📦 Parseando respuesta exitosa...');
+          let result: any = null;
+          let responseText = '';
+          try {
+            responseText = await response.text();
+            console.log('📝 Respuesta en texto (primeros 200 chars):', responseText.substring(0, 200));
+            if (responseText && responseText.trim().length > 0) {
+              try { result = JSON.parse(responseText); } catch {}
+            }
+          } catch (parseError: any) {
+            console.warn('⚠️ No se pudo leer el cuerpo de la respuesta:', parseError?.message || parseError);
+          }
+
+          if (!result) {
+            // En ausencia de JSON válido, asumir procesamiento en servidor y activar sondeo
+            console.warn('⚠️ Respuesta sin JSON válido. Mantener modal abierto para monitoreo de progreso...');
+            setGradesProgress(prev => ({ ...prev, phase: 'Procesando en servidor... Monitoreando progreso...' }));
+            // NO cerrar el modal - el listener de Firestore se encargará de actualizarlo
+            e.target.value = '';
+            return;
+          }
+          
+          // 🔥 CAMBIO: No cerrar el modal inmediatamente - esperar a que el listener confirme finalización
+          console.log('✅ Respuesta recibida del servidor:', result);
+          setGradesProgress({ 
+            current: (result.saved ?? result.processed) || 0, 
+            total: (result.saved ?? result.processed) || 1, 
+            created: (result.saved ?? result.processed) || 0, 
+            errors: result.totalErrors || 0, 
+            phase: 'Completado - Sincronizando contadores...' 
           });
+          
+          toast({
+            title: result.totalErrors > 0 ? 'Carga parcial completada' : 'Carga completada',
+            description: result.message,
+            variant: result.totalErrors > 0 ? 'destructive' : 'default'
+          });
+          
+          // 🔥 IMPORTANTE: Actualizar contadores desde Firebase
+          console.log('🔄 Actualizando contadores desde Firebase...');
+          try {
+            await countGradesByYear(selectedYear);
+            await countAllGrades();
+            console.log('✅ Contadores actualizados correctamente');
+          } catch (countError) {
+            console.error('⚠️ Error al actualizar contadores:', countError);
+            // No fallar si los contadores no se actualizan
+          }
+          
+          // Cerrar el modal después de un breve delay para que el usuario vea el 100%
+          setTimeout(() => {
+            setShowSQLModal(false);
+            const unsub = progressUnsubscribe;
+            if (unsub && typeof unsub === 'function') {
+              try {
+                // @ts-ignore - TypeScript inference issue with callback cleanup
+                unsub();
+              } catch (err) {
+                console.warn('⚠️ Error al detener listener:', err);
+              }
+            }
+          }, 2000);
+          
+          e.target.value = '';
+          return;
+        } catch (firebaseError: any) {
+          const errorMsg = firebaseError?.message || 'Error desconocido al procesar el archivo';
+          const isEmptyError = !errorMsg || errorMsg.trim() === '';
+          
+          if (!isEmptyError) {
+            console.error('❌ Error en carga Firebase:', firebaseError);
+          }
+          
+          toast({
+            title: 'Error en carga masiva',
+            description: isEmptyError ? 'Error de red o timeout. Verificando contadores en servidor...' : errorMsg,
+            variant: 'destructive'
+          });
+          
+          // Limpiar listener de progreso si existe
+          const unsub = progressUnsubscribe;
+          if (unsub && typeof unsub === 'function') {
+            try {
+              // @ts-ignore - TypeScript inference issue with callback cleanup
+              unsub();
+            } catch (err) {
+              console.warn('⚠️ Error al limpiar listener:', err);
+            }
+          }
+          
+          // Incluso con error de respuesta, el servidor podría seguir procesando.
+          // Activamos sondeo para reflejar cambios si ocurren.
+          try {
+            console.warn('🔁 Activando verificación de contadores tras error de respuesta...');
+            void pollGradesCountersAfterUpload();
+          } catch {}
+          
+          setShowSQLModal(false);
+          
+          // Solo lanzar el error si tiene contenido significativo
+          if (!isEmptyError) {
+            throw firebaseError;
+          }
         }
       }
       
@@ -838,6 +899,17 @@ export default function Configuration() {
       console.log(`📁 Archivo cargado: ${file.name} (${(file.size / 1024).toFixed(1)}KB)`);
       
       const { headers, rows } = parseCSVforSQL(text);
+      // Helper robusto para parsear JSON desde localStorage sin fallar
+      const safeParseLS = <T,>(key: string, fallback: T): T => {
+        try {
+          const raw = localStorage.getItem(key);
+          if (!raw) return fallback;
+          const val = JSON.parse(raw);
+          return (val ?? fallback) as T;
+        } catch {
+          return fallback;
+        }
+      };
 
       // Construir catálogos por año seleccionado para mapear a IDs internos
       const norm = (s: any) => String(s || '')
@@ -1184,61 +1256,18 @@ export default function Configuration() {
         }
       });
 
-      // 📊 REPORTE DETALLADO DE ERRORES
-      const totalRows = rows.length;
-      const successRate = ((grades.length / totalRows) * 100).toFixed(1);
-      
       if (rowErrors.length) {
-        console.warn(`\n⚠️ ============ REPORTE DE ERRORES ============`);
-        console.warn(`📊 Total filas procesadas: ${totalRows.toLocaleString()}`);
-        console.warn(`✅ Calificaciones válidas: ${grades.length.toLocaleString()} (${successRate}%)`);
-        console.warn(`❌ Filas con errores: ${rowErrors.length.toLocaleString()} (${(100 - parseFloat(successRate)).toFixed(1)}%)`);
-        
-        // Categorizar errores por tipo
-        const errorCategories = {
-          'Falta Nombre o RUT': rowErrors.filter(e => e.includes('Falta Nombre o RUT')).length,
-          'Falta Curso/Asignatura/Nota': rowErrors.filter(e => e.includes('Falta Curso/Asignatura/Nota')).length,
-          'Nota inválida': rowErrors.filter(e => e.includes('Nota inválida')).length,
-          'Nota fuera de rango': rowErrors.filter(e => e.includes('Nota fuera de rango')).length,
-          'Estudiante no encontrado': rowErrors.filter(e => e.includes('Estudiante no encontrado')).length,
-          'Curso no encontrado': rowErrors.filter(e => e.includes('Curso no encontrado')).length,
-          'Otros': rowErrors.filter(e => 
-            !e.includes('Falta Nombre o RUT') && 
-            !e.includes('Falta Curso/Asignatura/Nota') &&
-            !e.includes('Nota inválida') &&
-            !e.includes('Nota fuera de rango') &&
-            !e.includes('Estudiante no encontrado') &&
-            !e.includes('Curso no encontrado')
-          ).length
-        };
-        
-        console.warn(`\n📋 ERRORES POR CATEGORÍA:`);
-        Object.entries(errorCategories).forEach(([category, count]) => {
-          if (count > 0) {
-            console.warn(`   • ${category}: ${count.toLocaleString()} (${((count / rowErrors.length) * 100).toFixed(1)}%)`);
-          }
-        });
-        
-        console.warn(`\n🔍 PRIMEROS 20 ERRORES DETALLADOS:`);
-        rowErrors.slice(0, 20).forEach((error, idx) => {
-          console.warn(`   ${idx + 1}. ${error}`);
-        });
-        
-        if (rowErrors.length > 20) {
-          console.warn(`   ... y ${(rowErrors.length - 20).toLocaleString()} errores más.`);
-        }
-        console.warn(`⚠️ ============================================\n`);
+        console.warn(`⚠️ Filas con error: ${rowErrors.length}`);
+        console.warn(`📋 Primeros 10 errores:`, rowErrors.slice(0, 10));
       }
-      
-      console.log(`✅ ${grades.length.toLocaleString()} calificaciones procesadas correctamente (${successRate}%)`);
-      console.log(`🫧 ${activities.length.toLocaleString()} actividades generadas`);
+      console.log(`✅ ${grades.length} calificaciones procesadas correctamente`);
+      console.log(`🫧 ${activities.length} actividades generadas`);
       
       if (grades.length === 0) {
         toast({
           title: 'No se procesaron calificaciones',
-          description: `No se pudieron procesar las calificaciones. Total errores: ${rowErrors.length.toLocaleString()} (100%). Revisa la consola para más detalles.`,
-          variant: 'destructive',
-          duration: 10000
+          description: `No se pudieron procesar las calificaciones. Errores: ${rowErrors.length}. Revisa la consola para más detalles.`,
+          variant: 'destructive'
         });
         setShowSQLModal(false);
         return;
@@ -1256,95 +1285,11 @@ export default function Configuration() {
         await uploadGradesToSQL(grades as any);
       }
       
-      // ✅ Refrescar contadores después de la carga exitosa
-      console.log(`🔄 Refrescando contadores de calificaciones...`);
-      try {
-        await countGradesByYear(selectedYear);
-        await countAllGrades();
-        console.log(`✅ Contadores actualizados correctamente`);
-      } catch (refreshError) {
-        console.warn('⚠️ Error al refrescar contadores:', refreshError);
-      }
-      
-      // 🔔 Emitir eventos para que la UI se actualice INMEDIATAMENTE
-      console.log(`🔔 Emitiendo eventos de actualización para calificaciones y actividades...`);
-      try {
-        // Evento para calificaciones SQL/Firestore
-        const gradesEvent = new CustomEvent('sqlGradesUpdated', { 
-          detail: { 
-            year: selectedYear, 
-            count: grades.length,
-            timestamp: Date.now(),
-            source: 'bulk-upload'
-          } 
-        });
-        window.dispatchEvent(gradesEvent);
-        console.log(`✅ Evento sqlGradesUpdated emitido para ${grades.length} calificaciones`);
-        
-        // Evento para actividades SQL/Firestore
-        const activitiesEvent = new CustomEvent('sqlActivitiesUpdated', { 
-          detail: { 
-            year: selectedYear, 
-            added: activities.length,
-            timestamp: Date.now(),
-            source: 'bulk-upload'
-          } 
-        });
-        window.dispatchEvent(activitiesEvent);
-        console.log(`✅ Evento sqlActivitiesUpdated emitido para ${activities.length} actividades`);
-        
-        // Evento genérico de actualización de datos
-        const dataUpdatedEvent = new CustomEvent('dataUpdated', { 
-          detail: { 
-            type: 'grades', 
-            year: selectedYear,
-            timestamp: Date.now(),
-            source: 'bulk-upload'
-          } 
-        });
-        window.dispatchEvent(dataUpdatedEvent);
-        console.log(`✅ Evento dataUpdated emitido`);
-        
-        // Evento para actualizar estadísticas en pestaña Configuración
-        const dataImportedEvent = new CustomEvent('dataImported', { 
-          detail: { 
-            type: 'grades', 
-            year: selectedYear, 
-            count: grades.length,
-            timestamp: Date.now(),
-            source: 'bulk-upload'
-          } 
-        });
-        window.dispatchEvent(dataImportedEvent);
-        console.log(`✅ Evento dataImported emitido`);
-        
-        // Forzar actualización de estadísticas del sistema
-        window.dispatchEvent(new StorageEvent('storage', { 
-          key: 'force-stats-update', 
-          newValue: String(Date.now()),
-          storageArea: localStorage
-        }));
-        console.log(`✅ Evento storage emitido`);
-        
-        // Pequeño delay para asegurar que los listeners tengan tiempo de procesar
-        await new Promise(r => setTimeout(r, 100));
-        
-        console.log(`✅ TODOS los eventos de actualización emitidos correctamente con timestamp ${Date.now()}`);
-      } catch (eventError) {
-        console.warn('⚠️ Error al emitir eventos de actualización:', eventError);
-      }
-      
-      // Toast con reporte detallado
-      const successRateFinal = ((grades.length / totalRows) * 100).toFixed(1);
-      const errorRate = (100 - parseFloat(successRateFinal)).toFixed(1);
-      
+      try { window.dispatchEvent(new CustomEvent('sqlActivitiesUpdated', { detail: { year: selectedYear, added: activities.length } })); } catch {}
       toast({
-        title: rowErrors.length ? `⚠️ Carga parcial: ${successRateFinal}% exitoso` : '✅ Carga 100% exitosa',
-        description: rowErrors.length 
-          ? `✅ Importadas: ${grades.length.toLocaleString()} / ${totalRows.toLocaleString()} (${successRateFinal}%)\n❌ Errores: ${rowErrors.length.toLocaleString()} (${errorRate}%)\n📊 Revisa la consola para detalles de errores.`
-          : `✅ ${grades.length.toLocaleString()} calificaciones importadas correctamente.\n🫧 ${activities.length.toLocaleString()} actividades generadas.\n📊 Contadores actualizados.`,
-        variant: rowErrors.length > (totalRows * 0.1) ? 'destructive' : 'default', // destructive si >10% errores
-        duration: rowErrors.length ? 15000 : 8000
+        title: rowErrors.length ? 'Carga parcial completada' : 'Carga completada',
+        description: `Calificaciones importadas: ${grades.length}. Errores: ${rowErrors.length}`,
+        variant: rowErrors.length ? 'destructive' : 'default'
       });
       
     } catch (e: any) {
@@ -1549,7 +1494,8 @@ export default function Configuration() {
   const studentByRut = new Map<string, any>(students.map((s: any) => [String(s.rut || '').replace(/\./g, '').toLowerCase(), s] as const));
   const studentByName = new Map<string, any>(students.map((s: any) => [normalize(s.name), s] as const));
 
-  const existing: any[] = LocalStorageManager.getTestGradesForYear(year) || [];
+  let existing: any[] = [];
+  try { existing = LocalStorageManager.getTestGradesForYear(year) || []; } catch { existing = []; }
   const updatedGrades: any[] = [...existing];
   const gradeIndex = new Map<string, number>();
   updatedGrades.forEach((g: any, i: number) => gradeIndex.set(`${g.testId}-${g.studentId}`, i));
@@ -1711,27 +1657,27 @@ export default function Configuration() {
   // Generar actividades
   try {
     if (generatedTasks.length) {
-      const prev = JSON.parse(localStorage.getItem('smart-student-tasks') || '[]');
+      const prev = safeParseLS<any[]>('smart-student-tasks', []);
       const merged = [...prev, ...generatedTasks];
       localStorage.setItem('smart-student-tasks', JSON.stringify(merged));
       window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-tasks', newValue: JSON.stringify(merged) }));
     }
     if (generatedEvaluations.length) {
-      const prev = JSON.parse(localStorage.getItem('smart-student-evaluations') || '[]');
+      const prev = safeParseLS<any[]>('smart-student-evaluations', []);
       const merged = [...prev, ...generatedEvaluations];
       localStorage.setItem('smart-student-evaluations', JSON.stringify(merged));
       window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-evaluations', newValue: JSON.stringify(merged) }));
       const evalResults: any[] = [];
       generatedEvaluations.forEach(ev => { Object.entries(ev.evaluationResults || {}).forEach(([u, r]: any) => evalResults.push({ taskId: ev.id, studentUsername: u, percentage: r.completionPercentage, completedAt: r.completedAt })); });
       if (evalResults.length) {
-        const prevRes = JSON.parse(localStorage.getItem('smart-student-evaluation-results') || '[]');
+        const prevRes = safeParseLS<any[]>('smart-student-evaluation-results', []);
         const mergedRes = [...prevRes, ...evalResults];
         localStorage.setItem('smart-student-evaluation-results', JSON.stringify(mergedRes));
         window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-evaluation-results', newValue: JSON.stringify(mergedRes) }));
       }
     }
     if (generatedTests.length) {
-      const prev = JSON.parse(localStorage.getItem('smart-student-tests') || '[]');
+      const prev = safeParseLS<any[]>('smart-student-tests', []);
       const merged = [...prev, ...generatedTests];
       localStorage.setItem('smart-student-tests', JSON.stringify(merged));
       window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-tests', newValue: JSON.stringify(merged) }));
@@ -1774,6 +1720,8 @@ export default function Configuration() {
   const [showConfirmDeleteSQL, setShowConfirmDeleteSQL] = useState(false);
   const [showConfirmDeleteAttendanceSQL, setShowConfirmDeleteAttendanceSQL] = useState(false);
   const [showDeleteSQLProgress, setShowDeleteSQLProgress] = useState(false);
+  // Progreso local para borrado cuando se usa Firebase en lugar de SQL
+  const [firebaseDeleteProgress, setFirebaseDeleteProgress] = useState<any | null>(null);
   const [showAttendanceDeleteSQLProgress, setShowAttendanceDeleteSQLProgress] = useState(false);
   // Nuevo: confirmación de importación dentro del proyecto (no Chrome)
   const [showImportConfirmDialog, setShowImportConfirmDialog] = useState(false);
@@ -4024,21 +3972,6 @@ export default function Configuration() {
     const file = event.target.files?.[0];
     if (!file) return;
 
-    // Guardas: exigir cursos y secciones creados antes de permitir la carga
-    try {
-      const coursesCheck = LocalStorageManager.getCoursesForYear(selectedYear) || [];
-      const sectionsCheck = LocalStorageManager.getSectionsForYear(selectedYear) || [];
-      if (!coursesCheck.length || !sectionsCheck.length) {
-        toast({
-          title: translate('error') || 'Error',
-          description: 'Primero crea los Cursos y Secciones en el año seleccionado para poder asignar estudiantes y profesores correctamente.',
-          variant: 'destructive'
-        });
-        event.target.value = '';
-        return;
-      }
-    } catch {}
-
     // Validar extensión del archivo
     if (!file.name.endsWith('.xlsx') && !file.name.endsWith('.xls') && !file.name.endsWith('.csv')) {
       toast({
@@ -4176,48 +4109,6 @@ export default function Configuration() {
       // Ahora procesar el mapa consolidado y crear/actualizar usuarios
       console.log(`📊 [CARGA EXCEL] Usuarios consolidados: ${userMap.size}`);
       
-      // Contexto por año para reflejar en el proyecto (claves año→ students/teachers)
-      const year = selectedYear;
-      const norm = (s: any) => String(s || '')
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .replace(/\bsecci[oó]n\b/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const courses = LocalStorageManager.getCoursesForYear(year) || [];
-      const sections = LocalStorageManager.getSectionsForYear(year) || [];
-      const courseByName = new Map<string, any>(courses.map((c: any) => [norm(c.name), c] as const));
-      const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => String(s.courseId) === String(c.id))]));
-
-      // Cargar y mapear colecciones por año existentes para merge
-      let studentsYear: any[] = LocalStorageManager.getStudentsForYear(year) || [];
-      let teachersYear: any[] = LocalStorageManager.getTeachersForYear(year) || [];
-      let studentAssignmentsYear: any[] = LocalStorageManager.getStudentAssignmentsForYear(year) || [];
-      let teacherAssignmentsYear: any[] = LocalStorageManager.getTeacherAssignmentsForYear(year) || [];
-      const byStudentUsername = new Map<string, any>(studentsYear.map((s: any) => [String(s.username || '').toLowerCase(), s] as const));
-      const byTeacherUsername = new Map<string, any>(teachersYear.map((t: any) => [String(t.username || '').toLowerCase(), t] as const));
-      const hasAssignment = (studentId: string, sectionId?: string | null) =>
-        studentAssignmentsYear.some((a: any) => String(a.studentId) === String(studentId) && (!sectionId || String(a.sectionId) === String(sectionId)));
-      const hasTeacherAssignment = (teacherId: string, sectionId: string, subjectName: string) =>
-        teacherAssignmentsYear.some((a: any) => String(a.teacherId) === String(teacherId) && String(a.sectionId) === String(sectionId) && String(a.subjectName) === String(subjectName));
-
-      // Mapa de materias: abreviatura/nombre → nombre completo (para que coincida con UI)
-      const allSubjects = getAllAvailableSubjects();
-      const abbrToName = new Map<string, string>();
-      const normNameToName = new Map<string, string>();
-      for (const s of allSubjects) {
-        if (s.abbreviation) abbrToName.set(String(s.abbreviation).toLowerCase(), s.name);
-        normNameToName.set(norm(s.name), s.name);
-      }
-      const resolveSubjectName = (val: string): string => {
-        const raw = String(val || '').trim();
-        if (!raw) return '';
-        const low = raw.toLowerCase();
-        if (abbrToName.has(low)) return abbrToName.get(low)!;
-        const n = norm(raw);
-        return normNameToName.get(n) || raw; // fallback raw
-      };
-
       for (const [userKey, userData] of userMap.entries()) {
         try {
           // Verificar si el usuario ya existe
@@ -4227,15 +4118,7 @@ export default function Configuration() {
             id: existingUser?.id || `user-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
             ...userData,
             createdAt: existingUser?.createdAt || new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            // Activar por defecto salvo que venga explícitamente inactivo en el Excel
-            isActive: (() => {
-              const explicit = (userData as any)?.isActive;
-              const statusTxt = String((userData as any)?.status || '').toLowerCase();
-              if (explicit === false) return false;
-              if (statusTxt === 'inactive' || statusTxt === 'inactivo' || statusTxt === '0' || statusTxt === 'false') return false;
-              return true;
-            })()
+            updatedAt: new Date().toISOString()
           };
 
           // Agregar o actualizar usuario
@@ -4253,99 +4136,6 @@ export default function Configuration() {
             else if (newUser.role === 'student') createdUsers.students++;
             console.log(`✨ [CARGA EXCEL] Usuario creado: ${userData.username} (${newUser.role})`);
           }
-
-          // --- Persistencia real del proyecto por año ---
-          const usernameLc = String(newUser.username || '').toLowerCase();
-          if (newUser.role === 'student') {
-            // Mapear curso/sección por nombre a IDs del año
-            const cObj = newUser.course ? courseByName.get(norm(newUser.course)) : null;
-            const secs = cObj ? (sectionsByCourse.get(String(cObj.id)) || []) : [];
-            const sObj = newUser.section ? secs.find((s: any) => norm(s.name) === norm(newUser.section)) : null;
-            const studentObj = {
-              id: newUser.id,
-              username: newUser.username,
-              name: newUser.name,
-              displayName: newUser.displayName || newUser.name,
-              email: newUser.email || '',
-              rut: newUser.rut || '',
-              courseId: cObj?.id ?? null,
-              sectionId: sObj?.id ?? null,
-              role: 'student'
-            } as any;
-            if (byStudentUsername.has(usernameLc)) {
-              const idx = studentsYear.findIndex((s: any) => String(s.username || '').toLowerCase() === usernameLc);
-              if (idx >= 0) studentsYear[idx] = { ...studentsYear[idx], ...studentObj, isActive: true };
-            } else {
-              studentsYear.push({ ...studentObj, isActive: true });
-              byStudentUsername.set(usernameLc, studentObj);
-            }
-            // Asegurar asignación estudiante→sección si hay IDs
-            if (studentObj.courseId && studentObj.sectionId && !hasAssignment(studentObj.id, String(studentObj.sectionId))) {
-              studentAssignmentsYear.push({
-                id: `as-${studentObj.id}-${studentObj.sectionId}`,
-                studentId: studentObj.id,
-                courseId: String(studentObj.courseId),
-                sectionId: String(studentObj.sectionId),
-                assignedAt: new Date().toISOString(),
-                isActive: true
-              });
-            }
-          } else if (newUser.role === 'teacher') {
-            const teacherObj = {
-              id: newUser.id,
-              username: newUser.username,
-              name: newUser.name,
-              displayName: newUser.displayName || newUser.name,
-              email: newUser.email || '',
-              role: 'teacher',
-              assignedSections: [] as any[],
-              isActive: true
-            } as any;
-            if (byTeacherUsername.has(usernameLc)) {
-              const idx = teachersYear.findIndex((t: any) => String(t.username || '').toLowerCase() === usernameLc);
-              if (idx >= 0) teachersYear[idx] = { ...teachersYear[idx], ...teacherObj, isActive: true };
-            } else {
-              teachersYear.push({ ...teacherObj, isActive: true });
-              byTeacherUsername.set(usernameLc, teacherObj);
-            }
-
-            // Si vienen materias, crear asignaciones profesor → (curso/ sección) × materia
-            const subjects = Array.isArray(newUser.subjects) ? newUser.subjects : String(newUser.subjects || '').split(',').map((s: string) => s.trim()).filter(Boolean);
-            if (subjects.length > 0) {
-              // Determinar cursos objetivo (todos o el especificado en la fila)
-              let targetCourses = courses as any[];
-              if (newUser.course) {
-                const cObj = courseByName.get(norm(newUser.course));
-                if (cObj) targetCourses = [cObj]; else targetCourses = [];
-              }
-              for (const course of targetCourses) {
-                const courseSections = sectionsByCourse.get(String(course.id)) || [];
-                // Determinar secciones objetivo (todas o la específica)
-                let targetSections = courseSections;
-                if (newUser.section) {
-                  const sObj = courseSections.find((s: any) => norm(s.name) === norm(newUser.section));
-                  targetSections = sObj ? [sObj] : [];
-                }
-                for (const section of targetSections) {
-                  for (const sub of subjects) {
-                    const subjectName = resolveSubjectName(String(sub));
-                    if (!subjectName) continue;
-                    if (!hasTeacherAssignment(teacherObj.id, String(section.id), subjectName)) {
-                      teacherAssignmentsYear.push({
-                        id: `ta-${teacherObj.id}-${section.id}-${subjectName.replace(/\s+/g,'_').toLowerCase()}`,
-                        teacherId: teacherObj.id,
-                        sectionId: String(section.id),
-                        subjectName,
-                        createdAt: new Date().toISOString(),
-                        isActive: true,
-                        source: 'excel-import'
-                      });
-                    }
-                  }
-                }
-              }
-            }
-          }
         } catch (error: any) {
           createdUsers.errors++;
           createdUsers.errorMessages.push(`Error procesando usuario ${userData.username}: ${error.message}`);
@@ -4355,19 +4145,96 @@ export default function Configuration() {
       // Guardar usuarios actualizados
       localStorage.setItem('smart-student-users', JSON.stringify(existingUsers));
 
-      // Guardar colecciones por año (clave fuente real que usa el proyecto)
+      // 🔄 Sincronizar colecciones por año (estudiantes/profesores/asignaciones)
       try {
+        const year = selectedYear;
+        // Mapas curso/sección por nombre → id del año activo
+        const normalize = (s: string) => String(s || '')
+          .toLowerCase()
+          .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+          .replace(/[º°]/g, '')
+          .replace(/(\d+)\s*(ro|do|to)/g, '$1')
+          .replace(/\s+/g, ' ').trim();
+        const courses = LocalStorageManager.getCoursesForYear(year) || [];
+        const sections = LocalStorageManager.getSectionsForYear(year) || [];
+        const courseByName = new Map<string, any>(courses.map((c: any) => [normalize(c.name), c] as const));
+        const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => String(s.courseId) === String(c.id))]));
+
+        // Construir colecciones por año a partir de los usuarios globales importados
+        const studentsYear: any[] = [];
+        const teachersYear: any[] = [];
+        const studentAssignmentsToAdd: any[] = [];
+
+        for (const u of existingUsers) {
+          const role = String(u.role || '').toLowerCase();
+          if (role === 'student' || role === 'estudiante') {
+            // Resolver curso/sección por nombre si están presentes en el Excel
+            const courseName = normalize(u.course || u.courseName || (Array.isArray(u.activeCourses) ? u.activeCourses[0] : ''));
+            const sectionLetter = String(u.section || u.sectionName || '').trim();
+            const course = courseName ? courseByName.get(courseName) : null;
+            const secs = course ? (sectionsByCourse.get(String(course.id)) || []) : [];
+            const section = sectionLetter ? secs.find((s: any) => normalize(s.name) === normalize(sectionLetter)) : null;
+
+            const studentRec = {
+              id: u.id,
+              username: u.username,
+              rut: u.rut,
+              name: u.displayName || u.name,
+              displayName: u.displayName || u.name,
+              email: u.email || '',
+              role: 'student',
+              courseId: course?.id || u.courseId || '',
+              sectionId: section?.id || u.sectionId || '',
+            };
+            studentsYear.push(studentRec);
+
+            // Crear asignación estudiante→sección si tenemos ids
+            if (studentRec.id && studentRec.sectionId) {
+              studentAssignmentsToAdd.push({
+                id: `sa-${studentRec.id}-${studentRec.sectionId}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                studentId: String(studentRec.id),
+                courseId: String(studentRec.courseId || ''),
+                sectionId: String(studentRec.sectionId),
+                isActive: true,
+                assignedAt: new Date().toISOString(),
+                source: 'bulk-users-import'
+              });
+            }
+          } else if (role === 'teacher' || role === 'profesor') {
+            const teacherRec = {
+              id: u.id,
+              username: u.username,
+              name: u.displayName || u.name,
+              displayName: u.displayName || u.name,
+              email: u.email || '',
+              role: 'teacher',
+              assignedSections: u.assignedSections || []
+            };
+            teachersYear.push(teacherRec);
+          }
+        }
+
+        // Guardar en claves segmentadas por año
         LocalStorageManager.setStudentsForYear(year, studentsYear);
         LocalStorageManager.setTeachersForYear(year, teachersYear);
-        LocalStorageManager.setStudentAssignmentsForYear(year, studentAssignmentsYear);
-        LocalStorageManager.setTeacherAssignmentsForYear(year, teacherAssignmentsYear);
-        console.log(`✅ [CARGA EXCEL] Persistencia por año ${year}: estudiantes=${studentsYear.length}, profesores=${teachersYear.length}, asignacionesEst=${studentAssignmentsYear.length}, asignacionesProf=${teacherAssignmentsYear.length}`);
-        // Notificar a otras vistas
-        try { window.dispatchEvent(new CustomEvent('studentAssignmentsUpdated')); } catch {}
-        try { window.dispatchEvent(new CustomEvent('teacherAssignmentsUpdated')); } catch {}
-        try { window.dispatchEvent(new CustomEvent('usersChanged')); } catch {}
-      } catch (e) {
-        console.warn('⚠️ [CARGA EXCEL] No se pudo guardar colecciones por año:', e);
+
+        // Mezclar asignaciones nuevas con existentes evitando duplicados
+        if (studentAssignmentsToAdd.length > 0) {
+          const existingSA: any[] = LocalStorageManager.getStudentAssignmentsForYear(year) || [];
+          const keySet = new Set(existingSA.map((a: any) => `${a.studentId}:${a.sectionId}`));
+          const toAdd = studentAssignmentsToAdd.filter((a: any) => !keySet.has(`${a.studentId}:${a.sectionId}`));
+          if (toAdd.length > 0) {
+            LocalStorageManager.setStudentAssignmentsForYear(year, [...existingSA, ...toAdd]);
+            try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { year, added: toAdd.length } })); } catch {}
+          }
+        }
+
+        // Recalcular contadores de secciones y propagar eventos
+        try { EducationAutomation.recalculateSectionCounts(translate, year); } catch {}
+        try { window.dispatchEvent(new CustomEvent('usersChanged', { detail: { year, source: 'bulk-users-excel' } })); } catch {}
+        try { window.dispatchEvent(new CustomEvent('sectionsChanged', { detail: { year } })); } catch {}
+      } catch (syncErr) {
+        console.warn('No se pudo sincronizar colecciones por año después de la carga masiva de usuarios:', syncErr);
       }
 
       // Actualizar resumen
@@ -4385,14 +4252,8 @@ export default function Configuration() {
         variant: createdUsers.errors > 0 ? 'default' : 'default'
       });
 
-  // Reasignar y recalcular contadores inmediatamente tras la importación
-  try { EducationAutomation.reassignStudentsToExistingSections?.(selectedYear); } catch {}
-  // Fallback robusto: si quedaron estudiantes sin courseId/sectionId, asignar por índice 24x45
-  try { EducationAutomation.assignStudentsByIndex?.(selectedYear); } catch {}
-  try { EducationAutomation.recalculateSectionCounts?.(translate, selectedYear); } catch {}
-  // Disparar eventos para actualizar otras vistas
-  try { window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import' } })); } catch {}
-  try { window.dispatchEvent(new CustomEvent('updateDashboardCounts', { detail: { source: 'bulk-excel-users', year: selectedYear } })); } catch {}
+      // Disparar evento para actualizar otras vistas
+      window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import' } }));
       setRefreshUsers(prev => prev + 1);
 
     } catch (error: any) {
@@ -5395,7 +5256,7 @@ export default function Configuration() {
                 dbProvider === 'firebase' 
                   ? 'Firebase + LocalStorage (IndexedDB fallback)'
                   : connected 
-                    ? (isFirebaseEnabled() ? t('sqlConnectedFirebase','Conectado (Firebase)') : t('sqlConnected','SQL Conectado (Supabase)')) 
+                    ? t('sqlConnected','SQL Conectado (Supabase)') 
                     : t('sqlDisconnected','SQL Desconectado')
               }
             >
@@ -5497,7 +5358,7 @@ export default function Configuration() {
               }>
                 {dbProvider === 'firebase' 
                   ? '🔥 Firebase + LocalStorage' 
-                  : (connected ? (isFirebaseEnabled() ? t('connectedFirebase','✅ Firebase') : t('connected','✅ SQL (Supabase)')) : t('disconnected','❌ Desconectado'))}
+                  : (connected ? t('connected','✅ SQL (Supabase)') : t('disconnected','❌ Desconectado'))}
               </span>
               <span>• {t('year','Año')}: {selectedYear}</span>
             </div>
@@ -5811,7 +5672,6 @@ export default function Configuration() {
   const students: any[] = LocalStorageManager.getStudentsForYear(selectedYear);
   const teachers: any[] = LocalStorageManager.getTeachersForYear(selectedYear);
   const teacherAssignments: any[] = LocalStorageManager.getTeacherAssignmentsForYear(selectedYear);
-  const studentAssignments: any[] = LocalStorageManager.getStudentAssignmentsForYear(selectedYear);
       const admins: any[] = JSON.parse(localStorage.getItem('smart-student-administrators') || '[]');
       const allUsers: any[] = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
 
@@ -5821,7 +5681,6 @@ export default function Configuration() {
       let createdAdmins = 0;
       let errors: string[] = [];
       let createdTeacherAssignments = 0;
-      let createdStudentAssignments = 0;
 
       // Asignaciones pendientes cuando el curso/sección aún no existe en el momento de leer la fila
       const pendingTeacherAssignments: Array<{
@@ -5905,6 +5764,7 @@ export default function Configuration() {
       const clearedTeachers = new Set<string>();
 
       let rowIndex = 1; // para mensajes (1 = encabezado), datos inician en 2
+      let autoFixedUsernames = 0; // conteo de usernames corregidos automáticamente
       for (const row of rows) {
         rowIndex++;
         const role = normRole(getByAliases(row, ['role','rol']));
@@ -5931,12 +5791,60 @@ export default function Configuration() {
           console.log(`🔧 Username auto-generado para "${name}": ${username}`);
         }
         
-        // Validaciones de formato (mantenidas)
+        // Validaciones y corrección automática de formato
         const usernamePattern = /^[a-zA-Z0-9._-]{3,}$/; // username simple
         const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/; // email válido
+        const makeSafe = (s: string) => {
+          const cleaned = String(s || '')
+            .toLowerCase()
+            .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // quitar tildes
+            .replace(/[^a-z0-9._-]/g, '.') // reemplazar caracteres no permitidos por punto
+            .replace(/\.{2,}/g, '.') // colapsar puntos múltiples
+            .replace(/^\.|\.$/g, ''); // quitar punto inicial/final
+          return cleaned;
+        };
+        const ensureUnique = (base: string) => {
+          let candidate = base;
+          if (!candidate || candidate.length < 3) candidate = (makeSafe(name).slice(0,6) || 'user') + (rut ? rut.replace(/[^0-9]/g, '').slice(-4) : Math.random().toString().slice(2,6));
+          let idx = 0;
+          while (isUsernameTaken(candidate)) {
+            idx++;
+            const suffix = rut ? rut.replace(/[^0-9]/g, '').slice(-2) : String(idx).padStart(2,'0');
+            const basePart = candidate.replace(/[-._]?[0-9]*$/, '');
+            candidate = `${basePart}-${suffix}`;
+            if (idx > 50) break; // evitar bucle infinito
+          }
+          return candidate;
+        };
+
+        // Si no cumple patrón ni es email, intentar corregir
         if (!usernamePattern.test(username) && !emailPattern.test(username)) {
-          errors.push(`Fila ${rowIndex}: Username inválido "${username}" (usa letras/números . _ - o un email válido)`);
-          continue;
+          const original = username;
+          let fixed = makeSafe(original);
+          if (!usernamePattern.test(fixed)) {
+            fixed = ensureUnique(fixed);
+          }
+          if (usernamePattern.test(fixed)) {
+            username = fixed;
+            autoFixedUsernames++;
+            console.log(`🧹 Username corregido automáticamente (fila ${rowIndex}): "${original}" → "${username}"`);
+          } else {
+            // Como último intento, usar parte local del email válida
+            if (email && email.includes('@')) {
+              const local = makeSafe(email.split('@')[0]);
+              const uniqueLocal = ensureUnique(local);
+              if (usernamePattern.test(uniqueLocal)) {
+                username = uniqueLocal;
+                autoFixedUsernames++;
+              } else {
+                errors.push(`Fila ${rowIndex}: Username inválido "${original}" (usa letras/números . _ - o un email válido)`);
+                continue;
+              }
+            } else {
+              errors.push(`Fila ${rowIndex}: Username inválido "${original}" (usa letras/números . _ - o un email válido)`);
+              continue;
+            }
+          }
         }
         const password = getByAliases(row, ['password','contraseña','contrasena']);
         const courseName = getByAliases(row, ['course','curso']);
@@ -5960,8 +5868,8 @@ export default function Configuration() {
           updatedAt: new Date()
         } as any;
 
-        // El username puede ser un email o un nombre simple; no mutamos el valor entregado
-        // Asegurar displayName consistente basado en name
+  // El username puede ser un email o un nombre simple; ahora se corrige automáticamente si trae caracteres inválidos
+  // Asegurar displayName consistente basado en name
         baseUser.displayName = baseUser.displayName || name;
 
   if (role === 'student') {
@@ -6010,31 +5918,6 @@ export default function Configuration() {
             allUsers.push({ ...studentRecord, role: 'student', password, displayName: name, email: baseUser.email, username: baseUser.username });
           }
           createdStudents++;
-
-          // 🆕 CREAR ASIGNACIONES AUTOMÁTICAS DE ESTUDIANTE A MATERIAS
-          // Por cada asignatura permitida, crear una asignación para este estudiante
-          for (const subjectName of allowedSubjects) {
-            // Verificar que no exista ya esta asignación
-            const existingAssignment = studentAssignments.find((sa: any) =>
-              sa.studentId === idToUse &&
-              sa.sectionId === section.id &&
-              sa.subjectName === subjectName
-            );
-            
-            if (!existingAssignment) {
-              studentAssignments.push({
-                id: `sa-${idToUse}-${section.id}-${subjectName}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-                studentId: idToUse,
-                studentUsername: studentRecord.username,
-                courseId: course.id,
-                sectionId: section.id,
-                subjectName,
-                isActive: true,
-                createdAt: new Date().toISOString()
-              });
-              createdStudentAssignments++;
-            }
-          }
         } else if (role === 'teacher') {
           // Permitir múltiples filas para el mismo profesor (merge), pero bloquear si el username pertenece a OTRO rol
           const existingUser = findUserByUsername(username);
@@ -6192,14 +6075,10 @@ export default function Configuration() {
   }
       try { window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-excel-users-dedup', total: uniqueUsers.length } })); } catch {}
   LocalStorageManager.setTeacherAssignmentsForYear(selectedYear, teacherAssignments);
-  LocalStorageManager.setStudentAssignmentsForYear(selectedYear, studentAssignments);
   // Espejo global para compatibilidad con páginas que leen sin año
   try { localStorage.setItem('smart-student-teacher-assignments', JSON.stringify(teacherAssignments)); } catch {}
-  try { localStorage.setItem('smart-student-student-assignments', JSON.stringify(studentAssignments)); } catch {}
   try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-teacher-assignments', newValue: JSON.stringify(teacherAssignments) })); } catch {}
-  try { window.dispatchEvent(new StorageEvent('storage', { key: 'smart-student-student-assignments', newValue: JSON.stringify(studentAssignments) })); } catch {}
   try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'bulk-import-excel-initial' } })); } catch {}
-  try { window.dispatchEvent(new CustomEvent('studentAssignmentsChanged', { detail: { action: 'bulk-import-excel-initial' } })); } catch {}
 
       // Auto: crear cursos/Secciones estándar si faltan y recalcular contadores
       try {
@@ -6307,7 +6186,7 @@ export default function Configuration() {
 
       toast({
         title: 'Carga masiva completada',
-        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}, Asignaciones estudiante: ${createdStudentAssignments}. Errores: ${errors.length}${shortSummary}`,
+        description: `Estudiantes: ${createdStudents}, Profesores: ${createdTeachers}, Admins: ${createdAdmins}. Asignaciones profesor: ${createdTeacherAssignments}. Usernames corregidos: ${autoFixedUsernames}. Errores: ${errors.length}${shortSummary}`,
         variant: errors.length ? 'destructive' : 'default'
       });
 
@@ -6443,39 +6322,57 @@ export default function Configuration() {
       const STEP_TOTAL = 13;
       setShowResetProgressModal(true);
       setResetSystemProgress({ phase: t('configResetStarting', 'Iniciando reinicio…'), current: 0, total: STEP_TOTAL });
+      // Helper: avanzar un paso con mensaje
       const advance = async (phase: string) => {
         setResetSystemProgress(prev => ({ phase, current: Math.min(prev.current + 1, STEP_TOTAL), total: STEP_TOTAL }));
-        // Pequeña espera para permitir renderizar el avance y no bloquear la UI
-        await new Promise(res => setTimeout(res, 50));
+        await new Promise(res => setTimeout(res, 50)); // ceder al render
       };
+      // Helper: actualizar únicamente el texto de fase (subprogreso)
+      const updatePhase = async (phase: string) => {
+        setResetSystemProgress(prev => ({ ...prev, phase }));
+        await new Promise(res => setTimeout(res, 0));
+      };
+      const yieldUI = async () => { await new Promise(res => setTimeout(res, 0)); };
 
       // Cerrar diálogo de confirmación si estaba abierto
       try { setShowResetDialog(false); } catch {}
 
-      // 1) Limpiar SQL (Firestore/Supabase/IndexedDB) antes que localStorage
+      // 1) Limpiar SQL (IndexedDB/Supabase) antes que localStorage
       try {
   await advance(t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…'));
         // Calificaciones + actividades
         if (clearAllSQLData) {
+          // Intentar obtener progreso desde el limpiador si lo soporta
           try {
+            const maybeProgress = (p: number, total?: number) => {
+              if (p && total) {
+                updatePhase(`${t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…')} ${p}/${total}`);
+              }
+            };
+            const res = await (clearAllSQLData as unknown as (...args: any[]) => any)(maybeProgress);
+            if (res && typeof res === 'object' && 'total' in res) {
+              console.log('🗑️ SQL clean result:', res);
+            }
+          } catch (e) {
+            console.warn('clearAllSQLData sin progreso granular, usando espera estándar:', e);
             await clearAllSQLData();
-          } catch (err: any) {
-            console.warn('⚠️ No se pudo limpiar SQL usando backend actual. Reintentando con IndexedDB…', err?.message || err);
-            try { __setForceIDB(true as any); } catch {}
-            // Reintentar forzando IDB
-            try { await clearAllSQLData(); } catch (e2) { console.warn('Fallback IDB también falló:', e2); }
           }
+          await yieldUI();
         }
         // Asistencia (si el hook lo soporta)
         if (typeof clearAllAttendance === 'function') {
-          await clearAllAttendance();
+          try {
+            await clearAllAttendance();
+          } finally {
+            await yieldUI();
+          }
         } else {
           // Fallback: si el backend tiene método directo
           try { if ((__sqlDatabase as any).clearAllAttendance) await (__sqlDatabase as any).clearAllAttendance(); } catch (e) { console.warn('No se pudo limpiar asistencia SQL global:', e); }
         }
         // También intentar limpiar todas las actividades explícitamente si backend lo soporta (ya lo hicimos via clearAllSQLData)
-      } catch (e: any) {
-        console.warn('Advertencia: no se pudo limpiar por completo la base SQL antes del reset:', e?.message || e);
+      } catch (e) {
+        console.warn('Advertencia: no se pudo limpiar por completo la base SQL antes del reset:', e);
       }
 
   await advance(t('configResetPhaseMainKeys', 'Eliminando datos principales…'));
@@ -6493,20 +6390,46 @@ export default function Configuration() {
         } catch {}
       };
 
-      // Clear all main data
-      localStorage.removeItem('smart-student-courses');
-      localStorage.removeItem('smart-student-sections');
-      localStorage.removeItem('smart-student-subjects');
-      localStorage.removeItem('smart-student-students');
-      localStorage.removeItem('smart-student-teachers');
-      localStorage.removeItem('smart-student-assignments');
-      localStorage.removeItem('smart-student-config');
+      // Clear all main data (mostrar subprogreso)
+      try {
+        const mainKeys = [
+          'smart-student-courses',
+          'smart-student-sections',
+          'smart-student-subjects',
+          'smart-student-students',
+          'smart-student-teachers',
+          'smart-student-assignments',
+          'smart-student-config'
+        ];
+        for (let i = 0; i < mainKeys.length; i++) {
+          const k = mainKeys[i];
+          await updatePhase(`${t('configResetPhaseMainKeys', 'Eliminando datos principales…')} ${i + 1}/${mainKeys.length}`);
+          try { localStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
+      } catch {}
 
   await advance(t('configResetPhaseAdditional', 'Eliminando datos adicionales…'));
       // Clear additional data (nuevo)
-      localStorage.removeItem('smart-student-administrators');
-      localStorage.removeItem('smart-student-teacher-assignments');
-  localStorage.removeItem('smart-student-communications');
+      try {
+        const addKeys = [
+          'smart-student-administrators',
+          'smart-student-teacher-assignments',
+          'smart-student-communications',
+          'smart-student-semesters',
+          'smart-student-attendance-capacity',
+          'smart-student-auth',
+          'smart-student-user',
+          'smart-student-current-user',
+          'smart-student-chat-messages',
+          'admin-selected-year'
+        ];
+        for (let i = 0; i < addKeys.length; i++) {
+          await updatePhase(`${t('configResetPhaseAdditional', 'Eliminando datos adicionales…')} ${i + 1}/${addKeys.length}`);
+          try { localStorage.removeItem(addKeys[i]); } catch {}
+          await yieldUI();
+        }
+      } catch {}
 
   await advance(t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…'));
       // Also clear legacy data
@@ -6524,14 +6447,24 @@ export default function Configuration() {
           const k = localStorage.key(i);
           if (k && /^smart-student-attendance-summary-\d{4}$/.test(k)) summaryKeys.push(k);
         }
-        summaryKeys.forEach(k => { try { localStorage.removeItem(k); } catch {} });
+        for (let i = 0; i < summaryKeys.length; i++) {
+          await updatePhase(`${t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…')} ${i + 1}/${summaryKeys.length}`);
+          const k = summaryKeys[i];
+          try { localStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
         // También limpiar en sessionStorage si existiera
         const sKeys: string[] = [];
         for (let i = 0; i < sessionStorage.length; i++) {
           const k = sessionStorage.key(i);
           if (k && /^smart-student-attendance-summary-\d{4}$/.test(k)) sKeys.push(k);
         }
-        sKeys.forEach(k => { try { sessionStorage.removeItem(k); } catch {} });
+        for (let i = 0; i < sKeys.length; i++) {
+          await updatePhase(`${t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…')} ${i + 1 + (summaryKeys.length)}/${summaryKeys.length + sKeys.length}`);
+          const k = sKeys[i];
+          try { sessionStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
       } catch (e) {
         console.warn('No se pudieron limpiar resúmenes de asistencia:', e);
       }
@@ -6547,7 +6480,12 @@ export default function Configuration() {
             testsRemoval.push(k);
           }
         }
-        testsRemoval.forEach(k => localStorage.removeItem(k));
+        for (let i = 0; i < testsRemoval.length; i++) {
+          await updatePhase(`${t('configResetPhaseTests', 'Eliminando datos de pruebas…')} ${i + 1}/${testsRemoval.length}`);
+          const k = testsRemoval[i];
+          try { localStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
         // grades base key
         localStorage.removeItem('smart-student-test-grades');
       } catch (e) {
@@ -6572,7 +6510,11 @@ export default function Configuration() {
           const k = localStorage.key(i);
           if (k && k.startsWith('smart-student-slides-')) toRemove.push(k);
         }
-        toRemove.forEach(k => localStorage.removeItem(k));
+        for (let i = 0; i < toRemove.length; i++) {
+          await updatePhase(`${t('configResetPhaseSlides', 'Eliminando presentaciones…')} ${i + 1}/${toRemove.length}`);
+          try { localStorage.removeItem(toRemove[i]); } catch {}
+          await yieldUI();
+        }
       } catch (e) {
         console.warn('No se pudieron limpiar presentaciones por usuario:', e);
       }
@@ -6587,7 +6529,11 @@ export default function Configuration() {
             keysToRemove.push(key);
           }
         }
-        keysToRemove.forEach(k => localStorage.removeItem(k));
+        for (let i = 0; i < keysToRemove.length; i++) {
+          await updatePhase(`${t('configResetPhaseCalendar', 'Eliminando configuraciones de calendario…')} ${i + 1}/${keysToRemove.length}`);
+          try { localStorage.removeItem(keysToRemove[i]); } catch {}
+          await yieldUI();
+        }
       } catch (e) {
         console.warn('No se pudieron limpiar las configuraciones del calendario admin:', e);
       }
@@ -6595,7 +6541,7 @@ export default function Configuration() {
   await advance(t('configResetPhaseYearly', 'Eliminando colecciones por año…'));
       // ✅ NUEVO: Eliminar colecciones por año (YYYY) para cursos, secciones, materias, usuarios, asignaciones y calificaciones
       try {
-        const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments|test-grades))-\d{4}$/;
+  const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments|test-grades|attendance))-\d{4}$/;
         const toRemoveYear: string[] = [];
         // Recolectar claves base por año y sus artefactos chunked
         for (let i = 0; i < localStorage.length; i++) {
@@ -6603,16 +6549,13 @@ export default function Configuration() {
           if (!k) continue;
           if (yearKeysPattern.test(k)) {
             toRemoveYear.push(k);
-            // También considerar posibles sufijos de chunking y sharding
             const parts = [`${k}__parts`, `${k}__where`, `${k}__meta`];
             parts.forEach(p => { if (localStorage.getItem(p) !== null) toRemoveYear.push(p); });
-            // Sufijos de chunking clásico (__part_N)
             let idx = 0;
             while (localStorage.getItem(`${k}__part_${idx}`) !== null) {
               toRemoveYear.push(`${k}__part_${idx}`);
               idx++;
             }
-            // Sufijos de sharding (__shard_N)
             idx = 0;
             while (localStorage.getItem(`${k}__shard_${idx}`) !== null) {
               toRemoveYear.push(`${k}__shard_${idx}`);
@@ -6620,7 +6563,12 @@ export default function Configuration() {
             }
           }
         }
-        toRemoveYear.forEach(k => { try { localStorage.removeItem(k); } catch {} });
+        for (let i = 0; i < toRemoveYear.length; i++) {
+          await updatePhase(`${t('configResetPhaseYearly', 'Eliminando colecciones por año…')} ${i + 1}/${toRemoveYear.length}`);
+          const k = toRemoveYear[i];
+          try { localStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
         
         // También limpiar sessionStorage para calificaciones por año
         const sessionKeysToRemove: string[] = [];
@@ -6639,7 +6587,12 @@ export default function Configuration() {
             }
           }
         }
-        sessionKeysToRemove.forEach(k => { try { sessionStorage.removeItem(k); } catch {} });
+        for (let i = 0; i < sessionKeysToRemove.length; i++) {
+          await updatePhase(`${t('configResetPhaseYearly', 'Eliminando colecciones por año…')} ${i + 1 + toRemoveYear.length}/${toRemoveYear.length + sessionKeysToRemove.length}`);
+          const k = sessionKeysToRemove[i];
+          try { sessionStorage.removeItem(k); } catch {}
+          await yieldUI();
+        }
       } catch (e) {
         console.warn('No se pudieron limpiar las claves por año:', e);
       }
@@ -6683,13 +6636,10 @@ export default function Configuration() {
       // LIMPIEZA EXHAUSTIVA: Eliminar TODAS las claves que contengan test-grades, calificaciones o cualquier resto
       try {
         const allKeysToRemove: string[] = [];
-        
         // Recopilar todas las claves de localStorage que contengan patrones relacionados
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
           if (!k) continue;
-          
-          // Eliminar cualquier clave que contenga test-grades, grades, attendance, etc.
           if (k.includes('test-grades') || 
               k.includes('smart-student-grades') ||
               k.includes('smart-student-attendance') ||
@@ -6701,16 +6651,17 @@ export default function Configuration() {
             allKeysToRemove.push(k);
           }
         }
-        
-        // Eliminar todas las claves encontradas
-        allKeysToRemove.forEach(k => {
+        for (let i = 0; i < allKeysToRemove.length; i++) {
+          const k = allKeysToRemove[i];
+          await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1}/${allKeysToRemove.length}`);
           try { 
             localStorage.removeItem(k); 
             console.log(`Eliminada clave: ${k}`);
           } catch (e) { 
             console.warn(`No se pudo eliminar ${k}:`, e); 
           }
-        });
+          if (i % 50 === 0) await yieldUI();
+        }
         
         // También limpiar sessionStorage completamente de claves relacionadas
         const sessionKeysToRemove: string[] = [];
@@ -6726,15 +6677,17 @@ export default function Configuration() {
             sessionKeysToRemove.push(k);
           }
         }
-        
-        sessionKeysToRemove.forEach(k => {
+        for (let i = 0; i < sessionKeysToRemove.length; i++) {
+          const k = sessionKeysToRemove[i];
+          await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1 + allKeysToRemove.length}/${allKeysToRemove.length + sessionKeysToRemove.length}`);
           try { 
             sessionStorage.removeItem(k); 
             console.log(`Eliminada clave sessionStorage: ${k}`);
           } catch (e) { 
             console.warn(`No se pudo eliminar de sessionStorage ${k}:`, e); 
           }
-        });
+          if (i % 50 === 0) await yieldUI();
+        }
         
         console.log(`Limpieza exhaustiva completada: ${allKeysToRemove.length} claves de localStorage y ${sessionKeysToRemove.length} de sessionStorage eliminadas`);
         
@@ -7186,78 +7139,82 @@ export default function Configuration() {
         </div>
       </div>
 
-      {/* Tarjetas de Estadísticas del Sistema */}
+      {/* System Statistics */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Tarjeta de Estudiantes */}
-        <Card className="border-blue-200 dark:border-blue-800">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-medium flex items-center text-blue-600 dark:text-blue-400">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium flex items-center">
               <Users className="w-4 h-4 mr-2" />
-              {translate('configTotalStudents') || 'Total Estudiantes'}
+              {translate('configTotalUsersTitle') || 'Usuarios Totales'}
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-blue-700 dark:text-blue-300">{stats.students || 0}</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              {translate('configRegisteredStudents') || 'Registrados en el sistema'}
-            </p>
-          </CardContent>
-        </Card>
-
-        {/* Tarjeta de Profesores */}
-        <Card className="border-green-200 dark:border-green-800">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-medium flex items-center text-green-600 dark:text-green-400">
-              <GraduationCap className="w-4 h-4 mr-2" />
-              {translate('configTotalTeachers') || 'Total Profesores'}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-green-700 dark:text-green-300">{stats.teachers || 0}</div>
-            <p className="text-xs text-muted-foreground mt-1">
-              {translate('configActiveTeachers') || 'Activos en el sistema'}
-            </p>
-          </CardContent>
-        </Card>
-
-        {/* Tarjeta de Asignaciones */}
-        <Card className="border-purple-200 dark:border-purple-800">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-medium flex items-center text-purple-600 dark:text-purple-400">
-              <BookOpen className="w-4 h-4 mr-2" />
-              {translate('configTotalAssignments') || 'Total Asignaciones'}
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-purple-700 dark:text-purple-300">
-              {(stats.assignedStudents || 0) + (stats.teacherAssignments || 0)}
+            <div className="text-2xl font-bold">{stats.totalUsers}</div>
+            <div className="text-xs text-muted-foreground mt-1">
+              {stats.students} {translate('configStudentsTeachersText')?.replace('{{teachers}}', String(stats.teachers)) || `estudiantes, ${stats.teachers} profesores`}
             </div>
-            <p className="text-xs text-muted-foreground mt-1">
-              {translate('configStudentsAndTeachers') || 'Estudiantes y profesores'}
-            </p>
           </CardContent>
         </Card>
 
-        {/* Tarjeta de Asistencia */}
-        <Card className="border-amber-200 dark:border-amber-800">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-medium flex items-center text-amber-600 dark:text-amber-400">
-              <Calendar className="w-4 h-4 mr-2" />
-              {translate('configAttendanceRate') || '% Asistencia'}
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium flex items-center">
+              <Database className="w-4 h-4 mr-2" />
+              {translate('configAcademicStructureTitle') || 'Estructura Académica'}
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-amber-700 dark:text-amber-300">
-              {stats.attendancePercent !== undefined && stats.attendancePercent !== null ? `${stats.attendancePercent}%` : '0%'}
+            <div className="text-2xl font-bold">{stats.courses}</div>
+            <div className="text-xs text-muted-foreground mt-1">
+              {translate('configSectionsSubjectsText')?.replace('{{sections}}', String(stats.sections)).replace('{{subjects}}', String(stats.subjects)) || `${stats.sections} secciones, ${stats.subjects} asignaturas`}
             </div>
-            <p className="text-xs text-muted-foreground mt-1">
-              {translate('configOverallAttendance') || 'Promedio general'}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1 pt-1 border-t border-amber-200 dark:border-amber-700">
-              {stats.attendanceTotal || 0} {translate('configAttendanceRecords') || 'registros cargados'}
-            </p>
           </CardContent>
         </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium flex items-center">
+              <CheckCircle className="w-4 h-4 mr-2" />
+              {translate('configAssignmentsTitle') || 'Asignaciones'}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{stats.assignments}</div>
+            <div className="text-xs text-muted-foreground mt-1">
+              {translate('configAssignedText')?.replace('{{students}}', String(stats.assignedStudents)).replace('{{teachers}}', String(stats.assignedTeachers)) || `${stats.assignedStudents} est. asignados, ${stats.assignedTeachers} prof. asignados`}
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Nueva tarjeta: Asistencia % (filtrada por año) */}
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium flex items-center">
+              <CheckCircle className="w-4 h-4 mr-2" />
+              {translate('configAttendanceTitle') || 'Asistencia %'}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold">{(stats.attendancePercent ?? 0)}%</div>
+            <div className="text-xs text-muted-foreground mt-1">
+              {(stats.attendancePresent ?? 0)} / {(stats.attendanceTotal ?? 0)} ({translate('configAttendanceRecords') || 'presentes / total'})
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Botón temporal de debug para asistencia */}
+      <div className="mb-4">
+        <Button 
+          onClick={() => {
+            console.log('=== RECALCULANDO ESTADÍSTICAS ===');
+            setSystemStats(getSystemStatistics());
+          }}
+          variant="outline"
+          size="sm"
+        >
+          🔍 Debug Asistencia (Temporal)
+        </Button>
       </div>
 
       {/* System Configuration */}
@@ -7624,23 +7581,10 @@ export default function Configuration() {
               <input
                 type="file"
                 accept=".xlsx,.xls,.csv"
-                onChange={handleBulkUsersExcelUpload}
+                onChange={handleBulkExcelUpload}
                 className="hidden"
                 id="excel-file"
               />
-              {/* Mensaje preventivo si faltan cursos/secciones */}
-              <div className="text-xs text-amber-600 dark:text-amber-400 mb-2">
-                {(() => {
-                  try {
-                    const hasCourses = (LocalStorageManager.getCoursesForYear(selectedYear) || []).length > 0;
-                    const hasSections = (LocalStorageManager.getSectionsForYear(selectedYear) || []).length > 0;
-                    if (!hasCourses || !hasSections) {
-                      return 'Antes de subir el Excel, crea los Cursos y Secciones para este año.';
-                    }
-                  } catch {}
-                  return null;
-                })()}
-              </div>
               <div className="flex flex-col sm:flex-row gap-2 mt-auto">
                 <Button 
                   onClick={downloadUsersExcelTemplate}
@@ -7654,7 +7598,7 @@ export default function Configuration() {
                 <Button 
                   onClick={() => document.getElementById('excel-file')?.click()}
                   variant="outline"
-                  disabled={isExcelProcessing || (LocalStorageManager.getCoursesForYear(selectedYear) || []).length === 0 || (LocalStorageManager.getSectionsForYear(selectedYear) || []).length === 0}
+                  disabled={isExcelProcessing}
                   className="flex-1 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200"
                 >
                   <Upload className="w-4 h-4 mr-2" />
@@ -8069,7 +8013,7 @@ export default function Configuration() {
                 dbProvider === 'firebase' 
                   ? 'Firebase + LocalStorage (IndexedDB fallback)'
                   : isSQLConnected 
-                    ? (isFirebaseEnabled() ? t('sqlConnectedFirebase','Conectado (Firebase)') : t('sqlConnected','SQL Conectado (Supabase)')) 
+                    ? t('sqlConnected','SQL Conectado (Supabase)') 
                     : t('sqlDisconnected','SQL Desconectado')
               }
             >
@@ -8098,42 +8042,44 @@ export default function Configuration() {
               </div>
             </div>
 
-            {/* Contador de calificaciones cargadas - Conectado a Firebase/SQL */}
+            {/* Contador de calificaciones cargadas */}
             <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <GraduationCap className="w-4 h-4 text-emerald-600" />
                   <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                    {t('gradesCounter', 'Calificaciones en Base de Datos')}
+                    {t('gradesCounter', 'Calificaciones en SQL')}
                   </span>
-                  {!isSQLConnected && (
-                    <RefreshCw 
-                      className="w-3 h-3 text-emerald-600 animate-spin cursor-pointer" 
-                      onClick={() => {
-                        countGradesByYear(selectedYear);
-                        countAllGrades();
-                      }}
-                    />
-                  )}
                 </div>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-emerald-600 dark:text-emerald-400">
-                    <strong>{selectedYear}:</strong> {isSQLConnected ? (gradesCount?.year === selectedYear ? gradesCount.count.toLocaleString() : '0') : '...'} registros
+                    <strong>{selectedYear}:</strong> {(firebaseYearCountOverride ?? (gradesCount?.year === selectedYear ? gradesCount.count : 0)).toLocaleString()} registros
                   </span>
-                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 dark:border-emerald-700 pl-3">
-                    <strong>Total:</strong> {isSQLConnected ? (totalGrades || 0).toLocaleString() : '...'} registros
+                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
+                    <strong>Total:</strong> {((firebaseTotalOverride ?? totalGrades) || 0).toLocaleString()} registros
                   </span>
+                  <button
+                    onClick={async () => {
+                      console.log('🔄 Actualizando contadores manualmente...');
+                      try {
+                        const res = await getFirebaseCounters(selectedYear);
+                        toast({ title: 'Contadores actualizados', description: `Año ${selectedYear}: ${res.yearCount.toLocaleString()} • Total: ${res.total.toLocaleString()}` });
+                      } catch (error: any) {
+                        console.error('Error al actualizar contadores:', error);
+                        toast({ title: 'Error', description: 'No se pudieron actualizar los contadores', variant: 'destructive' });
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 text-xs text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900 rounded transition-colors"
+                    title="Refrescar contadores desde base de datos"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Actualizar
+                  </button>
                 </div>
               </div>
-              {isSQLConnected && (gradesCount?.count || 0) === 0 && (
+              {Number(firebaseYearCountOverride ?? (gradesCount?.year === selectedYear ? gradesCount.count : 0)) === 0 && (
                 <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1 ml-6">
                   {t('noGradesFound', 'No hay calificaciones cargadas para este año')}
-                </p>
-              )}
-              {!isSQLConnected && (
-                <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 ml-6 flex items-center gap-1">
-                  <Database className="w-3 h-3" />
-                  {t('connectingToDatabase', 'Conectando a la base de datos...')}
                 </p>
               )}
             </div>
@@ -8142,26 +8088,33 @@ export default function Configuration() {
             
             {/* Modal de progreso SQL con focus permanente, logs y cronómetro */}
             <GradesImportProgress
-              open={showSQLModal}
-              progress={(sqlProgress || gradesProgress) as any}
-              onClose={() => { 
-                try { progressUnsubRef.current?.(); progressUnsubRef.current = null; } catch {}
-                setShowSQLModal(false); 
-                setGradesProgress({ current: 0, total: 0, created: 0, errors: 0, phase: 'Esperando archivo' });
-                try { resetProgress(); } catch {} 
-              }}
-              title={t('sqlGradesImportTitle','🗄️ Carga Masiva: Calificaciones → Firebase/SQL')}
+              open={showSQLModal || Boolean(sqlProgress)}
+              progress={showSQLModal && gradesProgress.phase !== 'Esperando archivo' ? {
+                // El componente espera 'current' y 'total'
+                current: Number(gradesProgress.current) || 0,
+                total: Number(gradesProgress.total) || Number(gradesProgress.current) || 1,
+                phase: gradesProgress.phase,
+                errors: Number(gradesProgress.errors) || 0,
+                message: gradesProgress.phase,
+                // Proveer percent ya calculado, aunque el componente no lo requiere
+                percent: (Number(gradesProgress.total) || 0) > 0
+                  ? Math.round((Number(gradesProgress.current) / Math.max(1, Number(gradesProgress.total))) * 100)
+                  : 0
+              } as any : sqlProgress as any}
+              onClose={() => { setShowSQLModal(false); try { resetProgress(); } catch {} }}
+              title={t('sqlGradesImportTitle','🗄️ Carga Masiva: Calificaciones → SQL')}
             />
             <GradesDeleteProgress
               open={showDeleteSQLProgress}
               onOpenChange={(v) => {
                 setShowDeleteSQLProgress(v);
                 if (!v) {
+                  setFirebaseDeleteProgress(null);
                   try { resetDeleteProgress(); } catch {}
                 }
               }}
               year={selectedYear}
-              progress={sqlDeleteProgress as any}
+              progress={(process.env.NEXT_PUBLIC_USE_FIREBASE === 'true' ? firebaseDeleteProgress : (sqlDeleteProgress as any)) as any}
             />
             {/* Modales SQL para Asistencia */}
             <GradesImportProgress
@@ -8226,7 +8179,7 @@ export default function Configuration() {
                 }>
                   {dbProvider === 'firebase' 
                     ? '🔥 Firebase + LocalStorage' 
-                    : (isSQLConnected ? (isFirebaseEnabled() ? t('connectedFirebase','✅ Firebase') : t('connected','✅ SQL (Supabase)')) : t('disconnected','❌ Desconectado'))}
+                    : (isSQLConnected ? t('connected','✅ SQL (Supabase)') : t('disconnected','❌ Desconectado'))}
                 </span>
                 <span>• {t('year','Año')}: {selectedYear}</span>
               </div>
@@ -8253,7 +8206,7 @@ export default function Configuration() {
                 dbProvider === 'firebase' 
                   ? 'Firebase + LocalStorage (IndexedDB fallback)'
                   : isAttendanceSQLConnected 
-                    ? (isFirebaseEnabled() ? t('sqlConnectedFirebase','Conectado (Firebase)') : t('sqlConnected','SQL Conectado (Supabase)')) 
+                    ? t('sqlConnected','SQL Conectado (Supabase)') 
                     : t('sqlDisconnected','SQL Desconectado')
               }
             >
@@ -8282,42 +8235,27 @@ export default function Configuration() {
               </div>
             </div>
 
-            {/* Contador de asistencia cargada - Conectado a Firebase/SQL */}
+            {/* Contador de asistencia cargada */}
             <div className="bg-emerald-50 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 rounded-md p-3 mb-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <CheckCircle className="w-4 h-4 text-emerald-600" />
                   <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                    {t('attendanceCounter', 'Asistencia en Base de Datos')}
+                    {t('attendanceCounter', 'Asistencia en SQL')}
                   </span>
-                  {!isAttendanceSQLConnected && (
-                    <RefreshCw 
-                      className="w-3 h-3 text-emerald-600 animate-spin cursor-pointer" 
-                      onClick={() => {
-                        countAttendanceByYear(selectedYear);
-                        countAllAttendance();
-                      }}
-                    />
-                  )}
                 </div>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-emerald-600 dark:text-emerald-400">
-                    <strong>{selectedYear}:</strong> {isAttendanceSQLConnected ? (attYearCount?.year === selectedYear ? (attYearCount.count || 0).toLocaleString() : '0') : '...'} registros
+                    <strong>{selectedYear}:</strong> {attYearCount?.year === selectedYear ? (attYearCount.count || 0).toLocaleString() : '0'} registros
                   </span>
-                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 dark:border-emerald-700 pl-3">
-                    <strong>Total:</strong> {isAttendanceSQLConnected ? (attTotal || 0).toLocaleString() : '...'} registros
+                  <span className="text-emerald-600 dark:text-emerald-400 border-l border-emerald-300 pl-3">
+                    <strong>Total:</strong> {(attTotal || 0).toLocaleString()} registros
                   </span>
                 </div>
               </div>
-              {isAttendanceSQLConnected && (attYearCount?.count || 0) === 0 && (
+              {(attYearCount?.count || 0) === 0 && (
                 <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1 ml-6">
                   {t('noAttendanceFound', 'No hay asistencia cargada para este año')}
-                </p>
-              )}
-              {!isAttendanceSQLConnected && (
-                <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 ml-6 flex items-center gap-1">
-                  <Database className="w-3 h-3" />
-                  {t('connectingToDatabase', 'Conectando a la base de datos...')}
                 </p>
               )}
             </div>
@@ -8369,7 +8307,7 @@ export default function Configuration() {
                 }>
                   {dbProvider === 'firebase' 
                     ? '🔥 Firebase + LocalStorage' 
-                    : (isAttendanceSQLConnected ? (isFirebaseEnabled() ? t('connectedFirebase','✅ Firebase') : t('connected','✅ SQL (Supabase)')) : t('disconnected','❌ Desconectado'))}
+                    : (isAttendanceSQLConnected ? t('connected','✅ SQL (Supabase)') : t('disconnected','❌ Desconectado'))}
                 </span>
                 <span>• {t('year','Año')}: {selectedYear}</span>
               </div>
@@ -8437,11 +8375,58 @@ export default function Configuration() {
             try {
               setShowConfirmDeleteSQL(false);
               setShowDeleteSQLProgress(true);
-              const result = await deleteSQLByYear(selectedYear);
-              if (result) {
-                await countGradesByYear(selectedYear);
-                await countAllGrades();
-                toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
+              const useFirebase = process.env.NEXT_PUBLIC_USE_FIREBASE === 'true';
+              if (useFirebase) {
+                const start = Date.now();
+                setFirebaseDeleteProgress({
+                  phase: 'conectando', current: 0, total: 0, success: 0, errors: 0, logs: [`Conectando a Firebase...`], startTime: start
+                });
+                try {
+                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'procesando', logs: [...(p?.logs||[]), `Eliminando calificaciones del año ${selectedYear}...`] }));
+                  let cursor: string | undefined = undefined;
+                  let totalDeleted = 0;
+                  let loops = 0;
+                  while (true) {
+                    loops++;
+                    // Evitar bucles infinitos por seguridad
+                    if (loops > 500) throw new Error('Demasiadas iteraciones de borrado; abortado por seguridad.');
+                    const url = `/api/firebase/delete-grades-by-year?year=${encodeURIComponent(selectedYear)}&doit=1&paged=1&limit=1200&courseBatch=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+                    const res = await fetch(url, { method: 'POST' });
+                    const txt = await res.text();
+                    let data: any = null;
+                    try { data = txt ? JSON.parse(txt) : null; } catch { data = null; }
+                    if (!res.ok || data?.ok === false) {
+                      const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+                      throw new Error(`Fallo en borrado paginado: ${msg}`);
+                    }
+                    const deletedBatch = Number(data?.deleted || 0);
+                    totalDeleted += deletedBatch;
+                    cursor = data?.nextCursor || undefined;
+                    setFirebaseDeleteProgress((p: any) => ({
+                      ...p,
+                      phase: data?.phase === 'group' ? 'procesando' : 'procesando',
+                      success: totalDeleted,
+                      current: totalDeleted,
+                      total: Math.max(1, totalDeleted),
+                      logs: [...(p?.logs || []), `➖ Borrados ${deletedBatch} (acum: ${totalDeleted.toLocaleString()})`]
+                    }));
+                    if (!data?.more || deletedBatch === 0) break;
+                  }
+                  try { await getFirebaseCounters(selectedYear); } catch {}
+                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'completado', elapsedTime: Date.now() - start, logs: [...(p?.logs||[]), 'Completado'] }));
+                  toast({ title: t('deleted','Eliminado'), description: `Se eliminaron ${totalDeleted.toLocaleString()} calificaciones en Firebase (año ${selectedYear}).` });
+                } catch (err: any) {
+                  console.error('❌ Error borrando en Firebase:', err);
+                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'error', errors: 1, logs: [...(p?.logs||[]), `Error: ${err?.message || err}`] }));
+                  toast({ title: t('error','Error'), description: err?.message || 'No se pudieron borrar las calificaciones en Firebase', variant: 'destructive' });
+                }
+              } else {
+                const result = await deleteSQLByYear(selectedYear);
+                if (result) {
+                  await countGradesByYear(selectedYear);
+                  await countAllGrades();
+                  toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
+                }
               }
             } catch (e) {
               toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });

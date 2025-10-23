@@ -12,19 +12,52 @@ export function AIStatusIndicator() {
     const checkAIStatus = async () => {
       try {
         setAiStatus('checking');
-        const response = await fetch('/api/ai-status');
+        
+        // Usar la URL absoluta en lugar de relativa para evitar problemas en Codespaces
+        const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
+        const apiUrl = `${baseUrl}/api/ai-status`;
+        
+        console.log('🔍 Checking AI status at:', apiUrl);
+        
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 segundos de timeout
+        
+        const response = await fetch(apiUrl, {
+          method: 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          signal: controller.signal,
+        });
+        
+        clearTimeout(timeoutId);
+        
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
         }
+        
         const data = await response.json();
         setAiStatus(data.isActive ? 'active' : 'inactive');
         setStatusMessage(data.reason || 'Estado desconocido');
         setLastCheck(new Date().toLocaleTimeString());
-        console.log('🤖 AI Status Check:', data);
+        console.log('✅ AI Status Check:', data);
       } catch (error) {
         console.error('❌ Error checking AI status:', error);
+        
+        // Determinar el tipo de error para mensaje más específico
+        let errorMessage = 'Error de conexión';
+        if (error instanceof Error) {
+          if (error.name === 'AbortError') {
+            errorMessage = 'Timeout - Servidor no responde';
+          } else if (error.message.includes('Failed to fetch')) {
+            errorMessage = 'No se puede conectar al servidor';
+          } else {
+            errorMessage = error.message;
+          }
+        }
+        
         setAiStatus('inactive');
-        setStatusMessage('Error de conexión');
+        setStatusMessage(errorMessage);
         setLastCheck(new Date().toLocaleTimeString());
       }
     };

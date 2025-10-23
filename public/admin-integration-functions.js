@@ -371,16 +371,11 @@
 		}
 	}
 
-	function agregarBotonesUtilidad() {
-		// Función desactivada - panel de utilidades flotante eliminado
-		console.log('ℹ️ [INTEGRACIÓN] Panel de utilidades desactivado');
-	}
-
 	window.exportarDesdeAdmin = exportarDesdeAdmin;
 	window.importarDesdeAdmin = importarDesdeAdmin;
 	window.validarDesdeAdmin = validarDesdeAdmin;
 	window.aplicarCorreccionAutomatica = aplicarCorreccionAutomatica;
-	window.integrarConAdmin = function() { integrarBotonesEnAdmin(); agregarBotonesUtilidad(); };
+	window.integrarConAdmin = function() { integrarBotonesEnAdmin(); };
 
 	console.log('✅ [INTEGRACIÓN ADMIN] Inicializado');
 	if (document.readyState === 'loading') {

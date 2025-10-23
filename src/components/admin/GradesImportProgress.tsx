@@ -25,6 +25,22 @@ export function GradesImportProgress({
 }: Props) {
   const [timer, setTimer] = useState(0);
   const localStartRef = useState<number>(() => Date.now())[0];
+  
+  // Debug: registrar cambios de progreso para diagnosticar NaN/0%
+  useEffect(() => {
+    try {
+      if (progress) {
+        const dbg = {
+          current: (progress as any).current,
+          total: (progress as any).total,
+          percent: (progress as any).percent,
+          phase: (progress as any).phase,
+        };
+        // eslint-disable-next-line no-console
+        console.log('📦 [GradesImportProgress] progress:', dbg);
+      }
+    } catch {}
+  }, [progress]);
   // No permitir cerrar cuando aún no hay progreso (estado previo/franja) o mientras procesa
   const canClose = useMemo(() => {
     if (!progress) return false;
@@ -141,12 +157,20 @@ export function GradesImportProgress({
             {/* Barra de progreso */}
             <div className="space-y-2">
               <Progress 
-                value={progress.total ? (progress.current / progress.total) * 100 : 0} 
+                value={
+                  progress.total && progress.total > 0 && !isNaN(progress.total) && !isNaN(progress.current)
+                    ? Math.min(100, (progress.current / progress.total) * 100)
+                    : 0
+                } 
                 className="h-3" 
               />
               <div className="flex justify-between text-xs text-muted-foreground">
                 <span>
-                  {progress.total ? Math.round((progress.current / progress.total) * 100) : 0}% completado
+                  {
+                    progress.total && progress.total > 0 && !isNaN(progress.total) && !isNaN(progress.current)
+                      ? Math.min(100, Math.round((progress.current / progress.total) * 100))
+                      : 0
+                  }% completado
                 </span>
                 <span>
                   {(() => {

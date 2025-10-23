@@ -36,7 +36,7 @@ const nextConfig = {
 				'*.repl.co',
 				'*.app.github.dev',
 			],
-			bodySizeLimit: '2mb',
+			bodySizeLimit: '50mb', // Aumentado de 2mb a 50mb para carga masiva
 		},
 	},
 	images: {
