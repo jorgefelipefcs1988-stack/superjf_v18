@@ -33,6 +33,7 @@ import { getAllAvailableSubjects, getSubjectsForLevel, SubjectColor, getSubjectC
 import { SystemConfig } from '@/types/education';
 import { validateRut, cleanRut } from '@/lib/rut';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Progress } from '@/components/ui/progress';
 import { UserFormDialog } from './UserFormDialog';
 import NewYearDialog from './NewYearDialog';
@@ -88,6 +89,7 @@ export default function Configuration() {
     uploadGradesToSQL,
     uploadActivitiesToSQL,
     deleteGradesByYear: deleteSQLByYear,
+    deleteAllGrades: deleteAllSQLGrades,
     clearAllSQLData,
     resetProgress,
     resetDeleteProgress,
@@ -828,9 +830,8 @@ export default function Configuration() {
           // 🔥 IMPORTANTE: Actualizar contadores desde Firebase
           console.log('🔄 Actualizando contadores desde Firebase...');
           try {
-            await countGradesByYear(selectedYear);
-            await countAllGrades();
-            console.log('✅ Contadores actualizados correctamente');
+            await getFirebaseCounters(selectedYear);
+            console.log('✅ Contadores de Firebase actualizados correctamente');
           } catch (countError) {
             console.error('⚠️ Error al actualizar contadores:', countError);
             // No fallar si los contadores no se actualizan
@@ -1717,9 +1718,10 @@ export default function Configuration() {
   // Confirmaciones (modales) para borrado en Carga Masiva
   const [showConfirmDeleteActivities, setShowConfirmDeleteActivities] = useState(false);
   const [showConfirmDeleteAttendance, setShowConfirmDeleteAttendance] = useState(false);
-  const [showConfirmDeleteSQL, setShowConfirmDeleteSQL] = useState(false);
+  const [showConfirmDeleteAllSQL, setShowConfirmDeleteAllSQL] = useState(false);
   const [showConfirmDeleteAttendanceSQL, setShowConfirmDeleteAttendanceSQL] = useState(false);
   const [showDeleteSQLProgress, setShowDeleteSQLProgress] = useState(false);
+  const [isDeletingAllGrades, setIsDeletingAllGrades] = useState(false); // true = eliminar TODO, false = solo año
   // Progreso local para borrado cuando se usa Firebase en lugar de SQL
   const [firebaseDeleteProgress, setFirebaseDeleteProgress] = useState<any | null>(null);
   const [showAttendanceDeleteSQLProgress, setShowAttendanceDeleteSQLProgress] = useState(false);
@@ -8110,11 +8112,12 @@ export default function Configuration() {
                 setShowDeleteSQLProgress(v);
                 if (!v) {
                   setFirebaseDeleteProgress(null);
+                  setIsDeletingAllGrades(false);
                   try { resetDeleteProgress(); } catch {}
                 }
               }}
-              year={selectedYear}
-              progress={(process.env.NEXT_PUBLIC_USE_FIREBASE === 'true' ? firebaseDeleteProgress : (sqlDeleteProgress as any)) as any}
+              year={isDeletingAllGrades ? null : selectedYear}
+              progress={sqlDeleteProgress as any}
             />
             {/* Modales SQL para Asistencia */}
             <GradesImportProgress
@@ -8156,11 +8159,11 @@ export default function Configuration() {
                   <Download className="w-4 h-4 mr-2" /> {t('downloadAssignments','Descargar')}
                 </Button>
                 <Button
-                  onClick={() => setShowConfirmDeleteSQL(true)}
+                  onClick={() => setShowConfirmDeleteAllSQL(true)}
                   variant="outline"
                   disabled={isSQLUploading}
                   className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
-                  title={t('deleteSQLGrades','Borrar Calificaciones SQL (Año)')}
+                  title="⚠️ Borrar TODAS las calificaciones de Firebase (todos los años)"
                 >
                   <Trash2 className="w-4 h-4 mr-2" /> {t('deleteSQLGrades','Borrar SQL')}
                 </Button>
@@ -8352,95 +8355,6 @@ export default function Configuration() {
     </DialogContent>
   </Dialog>
 
-  {/* Dialogo de confirmación: Borrar Calificaciones en SQL (año seleccionado) */}
-  <Dialog open={showConfirmDeleteSQL} onOpenChange={setShowConfirmDeleteSQL}>
-    <DialogContent>
-      <DialogHeader>
-        <DialogTitle>{t('confirmDeleteSQLTitle','Borrar Calificaciones en SQL')}</DialogTitle>
-      </DialogHeader>
-      <p className="text-sm text-muted-foreground">
-        {t('confirmDeleteSQLDesc','Se eliminarán de la base de datos SQL todas las calificaciones del año seleccionado. Esta acción no se puede deshacer.')}
-      </p>
-      <div className="flex justify-end gap-2 mt-2">
-        <Button
-          variant="outline"
-          onClick={() => setShowConfirmDeleteSQL(false)}
-          className="border-border text-foreground hover:bg-muted/40 dark:hover:bg-muted/30 hover:text-foreground focus-visible:ring-0 focus-visible:outline-none"
-        >
-          {t('cancel','Cancelar')}
-        </Button>
-        <Button
-          variant="destructive"
-          onClick={async () => {
-            try {
-              setShowConfirmDeleteSQL(false);
-              setShowDeleteSQLProgress(true);
-              const useFirebase = process.env.NEXT_PUBLIC_USE_FIREBASE === 'true';
-              if (useFirebase) {
-                const start = Date.now();
-                setFirebaseDeleteProgress({
-                  phase: 'conectando', current: 0, total: 0, success: 0, errors: 0, logs: [`Conectando a Firebase...`], startTime: start
-                });
-                try {
-                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'procesando', logs: [...(p?.logs||[]), `Eliminando calificaciones del año ${selectedYear}...`] }));
-                  let cursor: string | undefined = undefined;
-                  let totalDeleted = 0;
-                  let loops = 0;
-                  while (true) {
-                    loops++;
-                    // Evitar bucles infinitos por seguridad
-                    if (loops > 500) throw new Error('Demasiadas iteraciones de borrado; abortado por seguridad.');
-                    const url = `/api/firebase/delete-grades-by-year?year=${encodeURIComponent(selectedYear)}&doit=1&paged=1&limit=1200&courseBatch=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-                    const res = await fetch(url, { method: 'POST' });
-                    const txt = await res.text();
-                    let data: any = null;
-                    try { data = txt ? JSON.parse(txt) : null; } catch { data = null; }
-                    if (!res.ok || data?.ok === false) {
-                      const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
-                      throw new Error(`Fallo en borrado paginado: ${msg}`);
-                    }
-                    const deletedBatch = Number(data?.deleted || 0);
-                    totalDeleted += deletedBatch;
-                    cursor = data?.nextCursor || undefined;
-                    setFirebaseDeleteProgress((p: any) => ({
-                      ...p,
-                      phase: data?.phase === 'group' ? 'procesando' : 'procesando',
-                      success: totalDeleted,
-                      current: totalDeleted,
-                      total: Math.max(1, totalDeleted),
-                      logs: [...(p?.logs || []), `➖ Borrados ${deletedBatch} (acum: ${totalDeleted.toLocaleString()})`]
-                    }));
-                    if (!data?.more || deletedBatch === 0) break;
-                  }
-                  try { await getFirebaseCounters(selectedYear); } catch {}
-                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'completado', elapsedTime: Date.now() - start, logs: [...(p?.logs||[]), 'Completado'] }));
-                  toast({ title: t('deleted','Eliminado'), description: `Se eliminaron ${totalDeleted.toLocaleString()} calificaciones en Firebase (año ${selectedYear}).` });
-                } catch (err: any) {
-                  console.error('❌ Error borrando en Firebase:', err);
-                  setFirebaseDeleteProgress((p: any) => ({ ...p, phase: 'error', errors: 1, logs: [...(p?.logs||[]), `Error: ${err?.message || err}`] }));
-                  toast({ title: t('error','Error'), description: err?.message || 'No se pudieron borrar las calificaciones en Firebase', variant: 'destructive' });
-                }
-              } else {
-                const result = await deleteSQLByYear(selectedYear);
-                if (result) {
-                  await countGradesByYear(selectedYear);
-                  await countAllGrades();
-                  toast({ title: t('deleted','Eliminado'), description: t('sqlGradesDeleted','Calificaciones SQL eliminadas del año seleccionado.') });
-                }
-              }
-            } catch (e) {
-              toast({ title: t('error','Error'), description: t('couldNotDelete','No se pudieron borrar las calificaciones SQL'), variant: 'destructive' });
-            } finally {
-              setTimeout(() => setShowDeleteSQLProgress(false), 1200);
-            }
-          }}
-        >
-          {t('delete','Eliminar')}
-        </Button>
-      </div>
-    </DialogContent>
-  </Dialog>
-
   {/* Dialogo de confirmación: Borrar Asistencia SQL (año seleccionado) */}
   <Dialog open={showConfirmDeleteAttendanceSQL} onOpenChange={setShowConfirmDeleteAttendanceSQL}>
     <DialogContent>
@@ -8513,6 +8427,89 @@ export default function Configuration() {
       </div>
     </DialogContent>
   </Dialog>
+
+  {/* AlertDialog de confirmación: Borrar TODAS las calificaciones de Firebase */}
+  <AlertDialog open={showConfirmDeleteAllSQL} onOpenChange={setShowConfirmDeleteAllSQL}>
+    <AlertDialogContent className="max-w-lg">
+      <AlertDialogHeader>
+        <AlertDialogTitle className="flex items-center gap-2 text-red-600 dark:text-red-400">
+          <AlertTriangle className="w-6 h-6" />
+          Confirmar Eliminación de Calificaciones
+        </AlertDialogTitle>
+        <AlertDialogDescription asChild>
+          <div className="space-y-3 pt-3">
+            <div className="bg-red-50 dark:bg-red-950 border-2 border-red-300 dark:border-red-800 rounded-lg p-4">
+              <p className="text-sm font-semibold text-red-800 dark:text-red-200 mb-2">
+                Esta acción eliminará TODAS las calificaciones almacenadas en Firebase:
+              </p>
+              <ul className="text-sm text-red-700 dark:text-red-300 space-y-1 list-disc list-inside">
+                <li><strong>TODOS los años</strong> (no solo {selectedYear})</li>
+                <li>Aproximadamente <strong>{(firebaseTotalOverride ?? totalGrades ?? 0).toLocaleString()} registros</strong></li>
+                <li><strong>Esta acción NO se puede deshacer</strong></li>
+              </ul>
+            </div>
+
+            <p className="text-sm text-muted-foreground font-medium pt-2">
+              ¿Estás seguro de que deseas eliminar todos los registros?
+            </p>
+          </div>
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      <AlertDialogFooter className="gap-2">
+        <AlertDialogCancel className="border-border text-foreground hover:bg-muted/40">
+          Cancelar
+        </AlertDialogCancel>
+        <AlertDialogAction
+          className="bg-red-600 hover:bg-red-700 text-white font-semibold"
+          onClick={async () => {
+            try {
+              setShowConfirmDeleteAllSQL(false);
+              setIsDeletingAllGrades(true); // Marcar que estamos eliminando TODO
+              setShowDeleteSQLProgress(true);
+              console.log('🗑️ Iniciando eliminación total de Firebase...');
+              const result = await deleteAllSQLGrades();
+              if (result) {
+                // Actualizar contadores de Firebase
+                await getFirebaseCounters(selectedYear);
+                toast({ 
+                  title: '✅ Eliminación Completada', 
+                  description: `Todos los registros de Firebase han sido eliminados exitosamente.`,
+                  variant: 'default'
+                });
+              } else {
+                toast({ 
+                  title: '⚠️ Eliminación Incompleta', 
+                  description: 'No se pudieron eliminar todos los registros. Revisa los logs.',
+                  variant: 'destructive'
+                });
+              }
+            } catch (e: any) {
+              console.error('❌ Error en eliminación total:', e);
+              toast({ 
+                title: '❌ Error', 
+                description: `No se pudieron eliminar los registros: ${e?.message || 'Error desconocido'}`,
+                variant: 'destructive'
+              });
+            } finally {
+              // Actualizar contadores inmediatamente
+              setTimeout(() => {
+                getFirebaseCounters(selectedYear);
+              }, 500);
+              
+              // Mantener el modal de progreso abierto un poco más para mostrar los logs
+              setTimeout(() => {
+                setShowDeleteSQLProgress(false);
+                setIsDeletingAllGrades(false);
+              }, 2000);
+            }
+          }}
+        >
+          <Trash2 className="w-4 h-4 mr-2" />
+          Sí, eliminar TODO
+        </AlertDialogAction>
+      </AlertDialogFooter>
+    </AlertDialogContent>
+  </AlertDialog>
   </div>
 
       {/* Todos los Usuarios del Sistema (ubicado al final) */}

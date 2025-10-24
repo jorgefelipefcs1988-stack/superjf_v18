@@ -236,9 +236,41 @@
                 console.warn('⚠️ [ADVERTENCIA] Se detectaron inconsistencias, pero se continúa con la corrección');
             }
             
-            // PASO 4: Guardar asignaciones de estudiantes
-            localStorage.setItem('smart-student-student-assignments', JSON.stringify(asignacionesEstudiantes));
-            console.log('💾 [GUARDADO] Asignaciones de estudiantes guardadas en localStorage');
+            // PASO 4: Guardar asignaciones de estudiantes con manejo de cuota
+            console.log('💾 [GUARDADO] Iniciando guardado seguro de asignaciones...');
+            
+            // Usar sistema de guardado seguro si está disponible
+            if (typeof window.guardarConSeguridad === 'function') {
+                const resultado = window.guardarConSeguridad('smart-student-student-assignments', asignacionesEstudiantes);
+                if (resultado.exito) {
+                    console.log(`✅ [GUARDADO] Asignaciones guardadas exitosamente (modo: ${resultado.modo})`);
+                } else {
+                    console.error('❌ [GUARDADO] Error al guardar:', resultado.error);
+                    throw new Error(`Error al guardar asignaciones: ${resultado.error}`);
+                }
+            } else {
+                // Fallback: intentar guardado normal con manejo de error
+                try {
+                    localStorage.setItem('smart-student-student-assignments', JSON.stringify(asignacionesEstudiantes));
+                    console.log('💾 [GUARDADO] Asignaciones guardadas en localStorage (modo normal)');
+                } catch (quotaError) {
+                    console.error('❌ [QUOTA ERROR] Excedió límite de localStorage');
+                    console.log('🔧 [SOLUCIÓN] Aplicando guardado en lotes...');
+                    
+                    // Dividir en lotes de 500
+                    const TAMANO_LOTE = 500;
+                    for (let i = 0; i < asignacionesEstudiantes.length; i += TAMANO_LOTE) {
+                        const lote = asignacionesEstudiantes.slice(0, i + TAMANO_LOTE);
+                        try {
+                            localStorage.setItem('smart-student-student-assignments', JSON.stringify(lote));
+                            console.log(`✅ [LOTE] Guardados ${lote.length} registros`);
+                        } catch (e) {
+                            console.error(`❌ [LOTE] Error en lote ${Math.floor(i / TAMANO_LOTE) + 1}:`, e);
+                            break;
+                        }
+                    }
+                }
+            }
             
             // PASO 5: Actualizar perfiles de usuarios
             actualizarPerfilesUsuarios(asignacionesEstudiantes, configuracion);
@@ -275,7 +307,15 @@
         console.log('🔍 [VERIFICACIÓN] Validando resultado de la corrección...');
         
         try {
-            const asignacionesGuardadas = JSON.parse(localStorage.getItem('smart-student-student-assignments') || '[]');
+            // Cargar con sistema seguro si está disponible
+            let asignacionesGuardadas;
+            if (typeof window.cargarConSeguridad === 'function') {
+                asignacionesGuardadas = window.cargarConSeguridad('smart-student-student-assignments') || [];
+                console.log('📥 [CARGA] Datos cargados con sistema seguro');
+            } else {
+                asignacionesGuardadas = JSON.parse(localStorage.getItem('smart-student-student-assignments') || '[]');
+            }
+            
             const usuariosActualizados = JSON.parse(localStorage.getItem('smart-student-users') || '[]');
             
             console.log('📊 [VERIFICACIÓN EXITOSA]:');

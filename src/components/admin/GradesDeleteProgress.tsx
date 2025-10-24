@@ -9,7 +9,7 @@ import type { UploadProgress } from "@/hooks/useGradesSQL";
 type Props = {
   open: boolean;
   onOpenChange: (v: boolean) => void;
-  year: number;
+  year: number | null; // null = eliminar TODO
   progress?: UploadProgress | null;
 };
 
@@ -34,16 +34,19 @@ export default function GradesDeleteProgress({ open, onOpenChange, year, progres
     else if (phase === 'procesando') {
       heuristic = 18; // conectados y preparando
       if (has('actividades')) heuristic = Math.max(heuristic, 25);
-      if (has('eliminando calificaciones')) heuristic = Math.max(heuristic, 35);
-      if (has('método directo') || has('usando método')) heuristic = Math.max(heuristic, 45);
-      if (current > 0 && total > 0) heuristic = Math.max(heuristic, real || 0);
+      if (has('eliminando calificaciones') || has('eliminando todas')) heuristic = Math.max(heuristic, 35);
+      if (has('método directo') || has('usando método') || has('lote')) heuristic = Math.max(heuristic, 45);
+      // Si hay progreso real, siempre usarlo
+      if (current > 0 && total > 0) {
+        heuristic = Math.max(heuristic, real || 0);
+      }
     }
-    else if (phase === 'finalizando') heuristic = 90;
+    else if (phase === 'finalizando') heuristic = 95;
     else if (phase === 'completado') heuristic = 100;
     else if (phase === 'error') heuristic = Math.max(real ?? 0, 95);
 
-    // 3) Si hay valor real, nunca bajar del real; si no hay, usar heurística
-    const value = real == null || real === 0 ? heuristic : Math.max(heuristic, real);
+    // 3) SIEMPRE preferir el valor real si existe y es mayor que 0
+    const value = (real != null && real > 0) ? real : heuristic;
     return Math.min(100, Math.max(0, value));
   }, [deleteProgress]);
 
@@ -51,10 +54,10 @@ export default function GradesDeleteProgress({ open, onOpenChange, year, progres
     if (!open) return;
     // Autocerrar cuando la fase está completada después de un pequeño delay
     if (deleteProgress?.phase === 'completado') {
-      const t = setTimeout(() => onOpenChange(false), 800);
+      const t = setTimeout(() => onOpenChange(false), 1500);
       return () => clearTimeout(t);
     }
-  }, [open]);
+  }, [open, deleteProgress?.phase, onOpenChange]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -65,7 +68,11 @@ export default function GradesDeleteProgress({ open, onOpenChange, year, progres
         onInteractOutside={(e) => e.preventDefault()}
       >
         <DialogHeader>
-          <DialogTitle>Eliminando datos del año {year}</DialogTitle>
+          <DialogTitle>
+            {year === null 
+              ? 'Eliminando datos de la Base de Firebase' 
+              : `Eliminando datos del año ${year}`}
+          </DialogTitle>
         </DialogHeader>
 
         <div className="space-y-3">

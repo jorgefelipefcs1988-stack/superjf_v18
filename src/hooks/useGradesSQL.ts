@@ -621,6 +621,189 @@ export function useGradesSQL() {
     }
   }, [isDeleting, isConnected, checkConnection, countGradesByYear, countAllGrades, toast]);
 
+  /**
+   * deleteAllGrades - Elimina TODAS las calificaciones de Firebase sin filtro de año
+   * Diseñado para eliminar ~107K+ registros usando el nuevo endpoint API
+   */
+  const deleteAllGrades = useCallback(async () => {
+    if (isDeleting) return false;
+    setIsDeleting(true);
+    try {
+      if (!isConnected) await checkConnection();
+
+      // Cargar el contador real de Firebase antes de iniciar
+      const startTime = Date.now();
+      let total = totalGrades || 0; // Valor inicial por si falla la carga
+      
+      setDeleteProgress({
+        current: 0,
+        total: 0,
+        phase: 'conectando',
+        logs: ['🔌 Conectando a Firebase...', '📊 Obteniendo conteo total de registros...'],
+        errors: 0,
+        success: 0,
+        startTime,
+        elapsedTime: 0
+      });
+
+      try {
+        console.log('📊 [HOOK] Cargando contador total de Firebase...');
+        const counterResponse = await fetch('/api/firebase/grade-counters');
+        if (counterResponse.ok) {
+          const counterData = await counterResponse.json();
+          if (counterData.ok && counterData.totalGrades > 0) {
+            total = counterData.totalGrades;
+            setTotalGrades(total); // Actualizar estado del hook
+            console.log(`📊 [HOOK] Total de registros a eliminar: ${total.toLocaleString()}`);
+          }
+        }
+      } catch (counterError) {
+        console.warn('⚠️ [HOOK] No se pudo cargar el contador de Firebase, usando valor actual:', counterError);
+        // Continuar con el valor por defecto
+      }
+
+      // Actualizar progreso con el total cargado
+      setDeleteProgress({
+        current: 0,
+        total,
+        phase: 'conectando',
+        logs: ['🔌 Conectando a Firebase...', '🗑️ Preparando eliminación de TODOS los registros', `⚠️ Se eliminarán aproximadamente ${total.toLocaleString()} registros`],
+        errors: 0,
+        success: 0,
+        startTime,
+        elapsedTime: 0
+      });
+
+      await new Promise(r => setTimeout(r, 300));
+      setDeleteProgress(prev => prev && ({
+        ...prev,
+        phase: 'procesando',
+        logs: [...prev.logs, '🔥 Eliminando TODAS las calificaciones de Firebase...']
+      }));
+
+      console.log('🗑️ [HOOK] Iniciando eliminación total de Firebase...');
+
+      const usingFirebase = isFirebaseEnabled();
+      if (!usingFirebase) {
+        throw new Error('Firebase no está habilitado. Esta función solo funciona con Firebase.');
+      }
+
+      // Modo paginado para evitar timeouts con grandes volúmenes
+      let totalDeleted = 0;
+      let more = true;
+      let cursor: string | null = null;
+      let iteration = 0;
+
+      while (more) {
+        iteration++;
+        console.log(`🗑️ [HOOK] Iteración ${iteration}, eliminados hasta ahora: ${totalDeleted}`);
+        
+        setDeleteProgress(prev => prev && ({
+          ...prev,
+          logs: [...prev.logs, `🔄 Lote ${iteration}: procesando...`]
+        }));
+
+        const url = new URL('/api/firebase/delete-all-grades', window.location.origin);
+        url.searchParams.set('doit', '1');
+        url.searchParams.set('paged', '1');
+        url.searchParams.set('limit', '1000');
+        if (cursor) {
+          url.searchParams.set('cursor', cursor);
+        }
+
+        const response = await fetch(url.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json();
+          throw new Error(errorData.error || 'Error al eliminar registros');
+        }
+
+        const result = await response.json();
+        totalDeleted += result.deleted || 0;
+        more = result.more || false;
+        cursor = result.nextCursor || null;
+
+        setDeleteProgress(prev => prev && ({
+          ...prev,
+          current: totalDeleted,
+          total, // Usar el total cargado al inicio
+          success: totalDeleted,
+          logs: [...prev.logs, `✅ Lote ${iteration}: ${result.deleted || 0} registros eliminados (Total: ${totalDeleted})`],
+          elapsedTime: Date.now() - startTime
+        }));
+
+        // Pequeño delay entre lotes para no saturar
+        if (more) {
+          await new Promise(r => setTimeout(r, 200));
+        }
+      }
+
+      console.log(`✅ [HOOK] Eliminación total completada: ${totalDeleted} registros eliminados`);
+
+      setDeleteProgress(prev => prev && ({
+        ...prev,
+        phase: 'finalizando',
+        current: totalDeleted,
+        success: totalDeleted,
+        logs: [...prev.logs, `🎉 Eliminación completada: ${totalDeleted.toLocaleString()} registros eliminados en ${iteration} lotes`],
+        elapsedTime: Date.now() - startTime
+      }));
+
+      // Actualizar contadores
+      setTotalGrades(0);
+      setGradesCount(null);
+
+      // Disparar evento de actualización
+      try {
+        window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
+          detail: { 
+            year: null, 
+            totalDeleted,
+            gradesCleared: true,
+            totalGrades: 0
+          }
+        }));
+      } catch {}
+
+      setDeleteProgress(prev => prev && ({
+        ...prev,
+        phase: 'completado',
+        current: totalDeleted,
+        elapsedTime: Date.now() - startTime,
+        logs: [...prev.logs, '✅ Proceso completado exitosamente']
+      }));
+
+      toast({
+        title: 'Eliminación total completada',
+        description: `${totalDeleted.toLocaleString()} registros eliminados de Firebase`,
+        variant: 'default'
+      });
+      return true;
+    } catch (e: any) {
+      console.error('❌ [HOOK] Error en eliminación total:', e);
+      setDeleteProgress(prev => prev && ({
+        ...prev,
+        phase: 'error',
+        errors: (prev?.errors || 0) + 1,
+        logs: [...(prev?.logs || []), `❌ Error: ${e?.message || 'Error desconocido'}`],
+        elapsedTime: prev ? (Date.now() - prev.startTime) : 0
+      }));
+      toast({
+        title: 'Error en eliminación total',
+        description: e?.message || 'No se pudieron eliminar todos los registros',
+        variant: 'destructive'
+      });
+      return false;
+    } finally {
+      setIsDeleting(false);
+    }
+  }, [isDeleting, isConnected, checkConnection, totalGrades, toast]);
+
   const clearAllSQLData = useCallback(async () => {
     try {
       const res = await sqlDatabase.clearAllData();
@@ -674,6 +857,7 @@ export function useGradesSQL() {
     uploadGradesToSQL,
     uploadActivitiesToSQL,
     deleteGradesByYear,
+    deleteAllGrades,
     clearAllSQLData,
     resetProgress,
     resetDeleteProgress,
