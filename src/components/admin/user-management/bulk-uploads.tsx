@@ -29,6 +29,7 @@ import { getCurrentProvider } from '@/lib/sql-config';
 import { toPercentFromConfigured } from '@/lib/grading';
 import { getSubjectColor } from '@/lib/subjects-colors';
 import { cleanRut } from '@/lib/rut';
+import { notifyGradesUpdated, notifyActivitiesUpdated, notifyAttendanceUpdated } from '@/lib/data-sync-events';
 
 export default function BulkUploads() {
   const { toast } = useToast();
@@ -441,6 +442,10 @@ export default function BulkUploads() {
       await countGradesByYear(selectedYear);
       await countAllGrades();
       
+      // 🔔 Notificar a otros componentes que los datos se actualizaron
+      notifyGradesUpdated({ year: selectedYear, count: res.yearCount });
+      console.log('🔔 Evento grades-updated emitido desde actualización manual de contadores');
+      
       // Mostrar resultado exitoso
       toast({
         title: t('countersUpdated', 'Contadores actualizados'),
@@ -690,8 +695,13 @@ export default function BulkUploads() {
           // Actualizar contadores desde Firebase
           console.log('🔄 Actualizando contadores desde Firebase...');
           try {
-            await getFirebaseCounters(selectedYear);
+            const counters = await getFirebaseCounters(selectedYear);
             console.log('✅ Contadores de Firebase actualizados correctamente');
+            
+            // 🔔 Notificar a todos los componentes que los datos se actualizaron
+            notifyGradesUpdated({ year: selectedYear, count: counters.yearCount });
+            notifyActivitiesUpdated({ year: selectedYear });
+            console.log('🔔 Eventos emitidos: grades-updated y activities-updated');
           } catch (countError) {
             console.error('⚠️ Error al actualizar contadores:', countError);
           }

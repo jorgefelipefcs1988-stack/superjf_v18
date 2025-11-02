@@ -6,6 +6,7 @@ import { firestoreDB } from '@/lib/firestore-database';
 import { writeKPIsSnapshot } from '@/lib/kpis-snapshot';
 import { getGradingConfig } from '@/lib/grading';
 import { initializeSQL, onSQLStatusChange, isSQLConnected } from '@/lib/sql-init';
+import { dataSyncEvents } from '@/lib/data-sync-events';
 
 export type UploadPhase = 'conectando' | 'procesando' | 'finalizando' | 'completado' | 'error';
 
@@ -845,6 +846,49 @@ export function useGradesSQL() {
       storageUsage: 'N/D'
     };
   }, [totalGrades]);
+
+  // 🔔 Escuchar eventos de actualización de datos desde otros componentes
+  useEffect(() => {
+    console.log('🎧 [useGradesSQL] Suscrito a eventos de actualización de calificaciones');
+    
+    const unsubscribeGradesUpdated = dataSyncEvents.on('grades-updated', async (data?: { year?: number; count?: number }) => {
+      console.log('🔔 [useGradesSQL] Evento grades-updated recibido:', data);
+      
+      try {
+        // Recargar contadores automáticamente
+        if (data?.year) {
+          await countGradesByYear(data.year);
+        }
+        await countAllGrades();
+        
+        console.log('✅ [useGradesSQL] Contadores actualizados después de evento');
+      } catch (e) {
+        console.error('❌ [useGradesSQL] Error al actualizar contadores:', e);
+      }
+    });
+
+    const unsubscribeActivitiesUpdated = dataSyncEvents.on('activities-updated', async (data?: { year?: number; count?: number }) => {
+      console.log('🔔 [useGradesSQL] Evento activities-updated recibido:', data);
+      
+      try {
+        // Recargar contadores de actividades
+        if (data?.year) {
+          await countGradesByYear(data.year);
+        }
+        await countAllGrades();
+        
+        console.log('✅ [useGradesSQL] Contadores actualizados después de evento de actividades');
+      } catch (e) {
+        console.error('❌ [useGradesSQL] Error al actualizar contadores de actividades:', e);
+      }
+    });
+
+    return () => {
+      console.log('👋 [useGradesSQL] Desuscrito de eventos de actualización');
+      unsubscribeGradesUpdated();
+      unsubscribeActivitiesUpdated();
+    };
+  }, [countGradesByYear, countAllGrades]);
 
   return {
     isConnected,
