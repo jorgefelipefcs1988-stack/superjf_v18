@@ -4002,7 +4002,7 @@ export default function Configuration() {
     }
   };
 
-  // Handler para procesar archivo Excel de usuarios
+  // Handler para procesar archivo Excel de usuarios (OPTIMIZADO - NO BLOQUEANTE)
   const handleBulkUsersExcelUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -4019,6 +4019,9 @@ export default function Configuration() {
     }
 
     setIsExcelProcessing(true);
+    
+    // ✅ Liberar el event loop para mostrar el estado de "Procesando..."
+    await new Promise(resolve => setTimeout(resolve, 100));
     
     try {
       const XLSX = await import('xlsx');
@@ -4061,8 +4064,17 @@ export default function Configuration() {
       // Mapa temporal para consolidar usuarios con múltiples filas (para profesores con varias materias)
       const userMap = new Map<string, any>();
 
-      for (let i = 1; i < jsonData.length; i++) {
-        const row = jsonData[i];
+      // ✅ OPTIMIZACIÓN: Procesar en lotes para no bloquear la UI
+      const BATCH_SIZE = 50; // Procesar 50 filas a la vez
+      
+      for (let batchStart = 1; batchStart < jsonData.length; batchStart += BATCH_SIZE) {
+        const batchEnd = Math.min(batchStart + BATCH_SIZE, jsonData.length);
+        const batchRows = jsonData.slice(batchStart, batchEnd);
+        
+        // Procesar el batch
+        for (let batchIndex = 0; batchIndex < batchRows.length; batchIndex++) {
+          const i = batchStart + batchIndex;
+          const row = batchRows[batchIndex];
         if (!row || row.length === 0) continue;
 
         try {
@@ -4138,6 +4150,12 @@ export default function Configuration() {
           createdUsers.errors++;
           createdUsers.errorMessages.push(`Fila ${i + 1}: ${error.message}`);
           console.error(`Error procesando fila ${i + 1}:`, error);
+        }
+      }
+        
+        // ✅ Liberar el event loop después de cada batch
+        if (batchEnd < jsonData.length) {
+          await new Promise(resolve => setTimeout(resolve, 0));
         }
       }
 
