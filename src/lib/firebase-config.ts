@@ -55,18 +55,30 @@ export function initializeFirebase(): { app: FirebaseApp | null; db: Firestore |
           auth = getAuth(app);
           // Persistencia local para mantener sesión anónima
           setPersistence(auth, browserLocalPersistence).catch(() => {});
-          // Iniciar sesión anónima si no hay usuario autenticado
+          // ✅ Iniciar sesión anónima si no hay usuario autenticado (con manejo de errores de permisos)
           onAuthStateChanged(auth, (user) => {
             if (!user) {
               signInAnonymously(auth!)
                 .then(() => console.info('🔐 Firebase Auth: sesión anónima iniciada'))
-                .catch((e) => console.warn('⚠️ No se pudo iniciar sesión anónima:', e?.message || e));
-            } else {
-              // Usuario ya autenticado
+                .catch((e) => {
+                  // ✅ Ignorar errores de permisos en auth
+                  if (e?.code === 'auth/operation-not-allowed' || 
+                      e?.message?.includes('permission') || 
+                      e?.message?.includes('insufficient')) {
+                    console.warn('⚠️ Firebase Auth: sin permisos para sesión anónima (continuando sin auth)');
+                  } else {
+                    console.warn('⚠️ No se pudo iniciar sesión anónima:', e?.message || e);
+                  }
+                });
             }
           });
-        } catch (e) {
-          console.warn('⚠️ Error inicializando Firebase Auth:', e);
+        } catch (e: any) {
+          // ✅ Si falla la inicialización de Auth, continuar sin ella
+          if (e?.message?.includes('permission') || e?.code === 'permission-denied') {
+            console.warn('⚠️ Firebase Auth: sin permisos (continuando sin auth)');
+          } else {
+            console.warn('⚠️ Error inicializando Firebase Auth:', e);
+          }
         }
       }
       
@@ -94,7 +106,14 @@ export function initializeFirebase(): { app: FirebaseApp | null; db: Firestore |
         try {
           auth = getAuth(app);
           if (!auth.currentUser) {
-            signInAnonymously(auth!).catch(() => {});
+            signInAnonymously(auth!).catch((e: any) => {
+              // ✅ Ignorar errores de permisos
+              if (e?.code === 'auth/operation-not-allowed' || 
+                  e?.message?.includes('permission') || 
+                  e?.message?.includes('insufficient')) {
+                console.warn('⚠️ Firebase Auth: sin permisos (continuando sin auth)');
+              }
+            });
           }
         } catch {}
       }

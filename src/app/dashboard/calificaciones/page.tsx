@@ -231,34 +231,17 @@ export default function GradesPage() {
         if (Number.isFinite(saved) && saved > 0 && saved !== selectedYear) setSelectedYear(saved);
       } catch {}
       
-      // 🚀 CARGA INSTANTÁNEA: Mostrar LocalStorage PRIMERO (no esperar SQL)
-      const localGrades = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
-      const cleanedLocal = Array.isArray(localGrades)
-        ? localGrades.filter(g => !String(g?.testId || '').startsWith('demo-'))
-        : [];
-      
-      console.log(`📊 [Calificaciones] Carga inicial para año ${selectedYear}:`, {
-        totalLocal: localGrades?.length || 0,
-        sinDemo: cleanedLocal.length,
-        isEmpty: cleanedLocal.length === 0
-      });
-      
-      // Mostrar datos locales INMEDIATAMENTE (incluso si está vacío para luego actualizarlo con SQL)
-      setGrades(cleanedLocal);
-      if (cleanedLocal.length > 0) {
-        console.log(`⚡ Carga instantánea: ${cleanedLocal.length} calificaciones desde LocalStorage`);
-      } else {
-        console.log(`⚠️ LocalStorage vacío - esperando SQL/Firebase`);
-      }
-      
-      // Debug: Estado de conexión SQL
-      console.log(`🔍 [DEBUG] SQL Connection State:`, {
+      // � PRIORIDAD: Cargar SIEMPRE desde SQL/Firebase primero (para grandes volúmenes)
+      console.log(`� [DEBUG] SQL Connection State:`, {
         isSQLConnected,
         hasGetGradesByYear: !!getGradesByYear,
         selectedYear
       });
       
-      // 🔄 CARGA EN SEGUNDO PLANO: Intentar SQL/Firebase sin bloquear UI
+      // Inicializar con array vacío mientras carga
+      setGrades([]);
+      
+      // 🔄 CARGA PRINCIPAL: SQL/Firebase (para manejar 100K+ registros)
       if (isSQLConnected && getGradesByYear) {
         // Ejecutar carga SQL en segundo plano (async sin await bloqueante)
         (async () => {
@@ -301,14 +284,9 @@ export default function GradesPage() {
               gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
             }));
             
-            // Solo actualizar si SQL tiene MÁS datos o datos diferentes
-            if (sqlGrades.length >= cleanedLocal.length) {
-              setGrades(sqlGrades);
-              console.log(`✅ Actualizando a datos SQL: ${sqlGrades.length} calificaciones`);
-              console.log(`📊 [DEBUG] Estado actualizado con ${sqlGrades.length} registros desde Firebase`);
-            } else {
-              console.log(`⚠️ SQL tiene menos datos (${sqlGrades.length}) que Local (${cleanedLocal.length}), manteniendo Local`);
-            }
+            // Actualizar con datos de SQL/Firebase
+            setGrades(sqlGrades);
+            console.log(`✅ Cargadas ${sqlGrades.length} calificaciones desde Firebase/SQL`);
             
             setSqlFetchDone(true);
           } catch (e) {
