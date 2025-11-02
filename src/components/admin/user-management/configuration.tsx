@@ -1791,10 +1791,25 @@ export default function Configuration() {
     setAvailableYears(LocalStorageManager.listYears());
   }, [selectedYear]);
 
-  // Recalcular contadores al cambiar de año
+  // Recalcular contadores al cambiar de año (OPTIMIZADO - NO BLOQUEANTE)
   useEffect(() => {
-    try { setGradeCount((LocalStorageManager.getTestGradesForYear(selectedYear) || []).length); } catch { setGradeCount(0); }
-    try { setAttendanceCount((LocalStorageManager.getAttendanceForYear(selectedYear) || []).length); } catch { setAttendanceCount(0); }
+    // Usar setTimeout para no bloquear el render
+    const timeoutId = setTimeout(() => {
+      try { 
+        const grades = LocalStorageManager.getTestGradesForYear(selectedYear) || [];
+        setGradeCount(grades.length); 
+      } catch { 
+        setGradeCount(0); 
+      }
+      try { 
+        const attendance = LocalStorageManager.getAttendanceForYear(selectedYear) || [];
+        setAttendanceCount(attendance.length); 
+      } catch { 
+        setAttendanceCount(0); 
+      }
+    }, 0);
+    
+    return () => clearTimeout(timeoutId);
   }, [selectedYear]);
 
   // Escuchar cambios relevantes en storage
@@ -1837,13 +1852,20 @@ export default function Configuration() {
     };
   }, [selectedYear]);
 
-  // Recalcular estadísticas del sistema cuando cambien datos relevantes
+  // Recalcular estadísticas del sistema cuando cambien datos relevantes (OPTIMIZADO)
   useEffect(() => {
     const updateStats = () => {
       try {
-        setSystemStats(getSystemStatistics());
+        // Usar setTimeout para no bloquear el render
+        setTimeout(() => {
+          try {
+            setSystemStats(getSystemStatistics());
+          } catch (error) {
+            console.warn('Error recalculando estadísticas del sistema:', error);
+          }
+        }, 0);
       } catch (error) {
-        console.warn('Error recalculando estadísticas del sistema:', error);
+        console.warn('Error iniciando recálculo de estadísticas:', error);
       }
     };
 
@@ -1856,8 +1878,8 @@ export default function Configuration() {
     try { window.addEventListener('sectionsChanged', onDataChanged); } catch {}
     try { window.addEventListener('usersChanged', onDataChanged); } catch {}
     
-    // Recalcular inmediatamente
-    updateStats();
+    // Recalcular después de un delay para no bloquear el mount inicial
+    setTimeout(() => updateStats(), 100);
     
     return () => {
       try { window.removeEventListener('attendanceChanged', onDataChanged); } catch {}
@@ -1868,10 +1890,10 @@ export default function Configuration() {
     };
   }, [selectedYear, attendanceCount, gradeCount, calendarTick]);
 
-  // ✅ NUEVO: Cargar scripts de corrección dinámica automáticamente
+  // ✅ NUEVO: Cargar scripts de corrección dinámica automáticamente (NO BLOQUEANTE)
   useEffect(() => {
-    const cargarScriptsCorrecion = async () => {
-      console.log('🚀 [CONFIGURACIÓN ADMIN] Cargando sistema de corrección dinámica...');
+    const cargarScriptsCorrecion = () => {
+      console.log('🚀 [CONFIGURACIÓN ADMIN] Iniciando carga de sistema de corrección...');
       
       try {
         // Verificar si ya están cargados los scripts
@@ -1879,37 +1901,40 @@ export default function Configuration() {
             typeof window.exportarBBDDConAsignaciones !== 'function' ||
             typeof window.validarAsignacionesManualmente !== 'function') {
           
-          console.log('📥 [CARGA AUTOMÁTICA] Cargando scripts de corrección...');
+          console.log('📥 [CARGA AUTOMÁTICA] Preparando scripts de corrección...');
           
-          // Cargar script principal de solución completa
+          // Cargar script principal de solución completa de forma NO BLOQUEANTE
           const scriptSolucion = document.createElement('script');
           scriptSolucion.src = '/solucion-completa-ejecutar.js';
+          scriptSolucion.async = true; // ✅ Asegurar carga asíncrona
           scriptSolucion.onerror = () => {
             console.warn('⚠️ [CARGA] No se pudo cargar desde archivo, ejecutando funciones básicas...');
-            crearFuncionesBasicasCorrecion();
+            setTimeout(() => crearFuncionesBasicasCorrecion(), 0);
           };
-          document.head.appendChild(scriptSolucion);
-          
-          // Esperar a que se cargue
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          
-          if (typeof window.regenerarAsignacionesDinamicas === 'function') {
+          scriptSolucion.onload = () => {
             console.log('✅ [CARGA EXITOSA] Sistema de corrección dinámica cargado');
-          } else {
-            console.log('⚠️ [FALLBACK] Creando funciones básicas de corrección...');
-            crearFuncionesBasicasCorrecion();
-          }
+          };
+          
+          // Verificar después de 3 segundos si se cargó, si no, crear funciones básicas
+          setTimeout(() => {
+            if (typeof window.regenerarAsignacionesDinamicas !== 'function') {
+              console.log('⚠️ [FALLBACK] Creando funciones básicas de corrección...');
+              crearFuncionesBasicasCorrecion();
+            }
+          }, 3000);
+          
+          document.head.appendChild(scriptSolucion);
         } else {
           console.log('✅ [YA CARGADO] Sistema de corrección ya disponible');
         }
       } catch (error) {
         console.error('❌ [ERROR CARGA] Error cargando scripts:', error);
-        crearFuncionesBasicasCorrecion();
+        setTimeout(() => crearFuncionesBasicasCorrecion(), 0);
       }
     };
     
-    // Cargar scripts después de un pequeño delay para asegurar que el DOM esté listo
-    setTimeout(cargarScriptsCorrecion, 1000);
+    // Cargar scripts de forma asíncrona sin bloquear la UI
+    setTimeout(() => cargarScriptsCorrecion(), 100);
   }, []);
 
   // ✅ NUEVA FUNCIÓN: Crear funciones básicas de corrección si no se pueden cargar los scripts
@@ -2010,19 +2035,27 @@ export default function Configuration() {
       try {
         const g = getGradingConfig();
         setConfig(prev => ({ ...prev, grading: { ...g } } as any));
-      } catch {}
+      } catch (e) {
+        console.warn('Error cargando configuración de calificaciones:', e);
+      }
       
-  // Load available options for form dropdowns (per year)
-  const courses = LocalStorageManager.getCoursesForYear(selectedYear);
-  const sections = LocalStorageManager.getSectionsForYear(selectedYear);
-  const subjects = LocalStorageManager.getSubjectsForYear(selectedYear);
-      
-      // Get subjects with colors from the subjects-colors library
-      const subjectsWithColors = getAllAvailableSubjects();
-      
-      setAvailableCourses(courses);
-      setAvailableSections(sections);
-      setAvailableSubjects(subjectsWithColors);
+      // Load available options for form dropdowns (per year) de manera diferida
+      setTimeout(() => {
+        try {
+          const courses = LocalStorageManager.getCoursesForYear(selectedYear);
+          const sections = LocalStorageManager.getSectionsForYear(selectedYear);
+          const subjects = LocalStorageManager.getSubjectsForYear(selectedYear);
+          
+          // Get subjects with colors from the subjects-colors library
+          const subjectsWithColors = getAllAvailableSubjects();
+          
+          setAvailableCourses(courses);
+          setAvailableSections(sections);
+          setAvailableSubjects(subjectsWithColors);
+        } catch (e) {
+          console.warn('Error cargando opciones de formularios:', e);
+        }
+      }, 0);
     } catch (error) {
       console.error('Error loading configuration:', error);
     }

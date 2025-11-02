@@ -7,12 +7,13 @@ import { useRouter } from 'next/navigation';
 import { useToast } from '@/hooks/use-toast';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Shield, GraduationCap, Users, Settings as SettingsIcon, UserCheck } from 'lucide-react';
+import { Shield, GraduationCap, Users, Settings as SettingsIcon, UserCheck, Upload } from 'lucide-react';
 
 // Import components for each tab
 import CoursesAndSections from '@/components/admin/user-management/courses-and-sections';
 import UserManagement from '@/components/admin/user-management/user-management';
 import Assignments from '@/components/admin/user-management/assignments';
+import BulkUploads from '@/components/admin/user-management/bulk-uploads';
 import Configuration from '@/components/admin/user-management/configuration';
 
 export default function UserManagementPage() {
@@ -59,6 +60,12 @@ export default function UserManagementPage() {
       description: translate('userManagementTabAssignmentsDesc') || 'Asignar usuarios a cursos y materias'
     },
     {
+      id: 'bulk-uploads',
+      label: translate('userManagementTabBulkUploads') || 'Carga Masiva',
+      icon: Upload,
+      description: translate('userManagementTabBulkUploadsDesc') || 'Importar calificaciones y asistencia'
+    },
+    {
       id: 'config',
       label: translate('userManagementTabConfiguration') || 'Configuración',
       icon: SettingsIcon,
@@ -84,7 +91,7 @@ export default function UserManagementPage() {
       {/* Navigation Cards */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
         {/* Tab Overview Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
           {tabs.map((tab) => {
             const IconComponent = tab.icon;
             const isActive = activeTab === tab.id;
@@ -125,6 +132,10 @@ export default function UserManagementPage() {
 
           <TabsContent value="assignments" className="space-y-6">
             <Assignments />
+          </TabsContent>
+
+          <TabsContent value="bulk-uploads" className="space-y-6">
+            <BulkUploads key={activeTab === 'bulk-uploads' ? 'active' : 'inactive'} />
           </TabsContent>
 
           <TabsContent value="config" className="space-y-6">
