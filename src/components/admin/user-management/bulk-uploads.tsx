@@ -3,6 +3,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 import { useLanguage } from '@/contexts/language-context';
 import {
@@ -14,6 +16,7 @@ import {
   CheckCircle,
   GraduationCap,
   AlertTriangle,
+  Calendar,
 } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -37,6 +40,10 @@ export default function BulkUploads() {
     return Number.isFinite(saved) && saved > 0 ? saved : new Date().getFullYear();
   });
 
+  const [availableYears, setAvailableYears] = useState<number[]>(() => 
+    LocalStorageManager.listYears()
+  );
+
   const [gradesProgress, setGradesProgress] = useState<{ current: number; total: number; created: number; errors: number; phase: string }>({
     current: 0,
     total: 0,
@@ -44,6 +51,16 @@ export default function BulkUploads() {
     errors: 0,
     phase: 'Esperando archivo',
   });
+
+  // Persistir año seleccionado en localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem('admin-selected-year', String(selectedYear));
+    } catch (e) {
+      console.warn('No se pudo guardar el año seleccionado:', e);
+    }
+    setAvailableYears(LocalStorageManager.listYears());
+  }, [selectedYear]);
 
   // SQL Hooks
   const {
@@ -784,6 +801,26 @@ export default function BulkUploads() {
 
   return (
     <div className="space-y-6">
+      {/* Selector de Año */}
+      <div className="flex items-center justify-end gap-2 mb-2">
+        <Calendar className="w-4 h-4 text-muted-foreground" />
+        <Label className="text-sm text-muted-foreground">
+          {t('calendarYear', 'Año')}:
+        </Label>
+        <Select value={String(selectedYear)} onValueChange={(v) => setSelectedYear(Number(v))}>
+          <SelectTrigger className="w-[120px]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {availableYears.map(y => (
+              <SelectItem key={y} value={String(y)}>
+                {y}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Card: Carga Masiva de Calificaciones */}
         <Card className="h-full">

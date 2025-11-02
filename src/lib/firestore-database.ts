@@ -221,13 +221,13 @@ export class FirestoreDatabaseService {
           const snapNum = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
           snapNum.forEach(d => results.push(d.data()));
         } catch (e) {
-          console.warn('⚠️ [Firebase] Error consultando year numérico:', e);
+          // Silenciar error de permisos
         }
         try {
           const snapStr = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
           snapStr.forEach(d => results.push(d.data()));
         } catch (e) {
-          console.warn('⚠️ [Firebase] Error consultando year string:', e);
+          // Silenciar error de permisos
         }
 
         // Si obtuvimos resultados por collectionGroup, retornamos inmediatamente
@@ -243,15 +243,15 @@ export class FirestoreDatabaseService {
           console.log(`✅ [Firebase] (CG) Total combinado: ${normalized.length} calificaciones para año ${year}`);
           return normalized as GradeRecord[];
         } else {
-          console.warn('⚠️ [Firebase] collectionGroup sin resultados; aplicando fallback por curso...');
+          // Fallback sin log
         }
       } catch (cgErr) {
-        console.warn('⚠️ [Firebase] collectionGroup no disponible, usando fallback por curso...', cgErr);
+        // Fallback silencioso
       }
 
       // Fallback: recorrer cursos y traer TODAS las calificaciones para inspección
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
-      console.log(`📚 Encontrados ${coursesSnapshot.size} cursos en Firebase`);
+      // console.log(`📚 Encontrados ${coursesSnapshot.size} cursos en Firebase`);
       
       const allGradesRaw: any[] = []; // Para inspeccionar estructura
       
@@ -261,7 +261,7 @@ export class FirestoreDatabaseService {
         
         // Traer TODAS las calificaciones sin filtro para inspección
         const allGradesInCourse = await getDocs(gradesRef);
-        console.log(`  📂 Curso ${courseId}: ${allGradesInCourse.size} calificaciones`);
+        // console.log(`  📂 Curso ${courseId}: ${allGradesInCourse.size} calificaciones`);
         
         allGradesInCourse.forEach(d => {
           const data = d.data();
@@ -285,21 +285,21 @@ export class FirestoreDatabaseService {
       }
       
       // Log de diagnóstico de años encontrados
-      if (allGradesRaw.length > 0) {
-        const yearsFound = new Set(allGradesRaw.map(g => g.year));
-        console.log(`🔍 [Firebase] Años encontrados en calificaciones:`, Array.from(yearsFound));
-        console.log(`🔍 [Firebase] Muestra de 3 calificaciones:`, allGradesRaw.slice(0, 3).map(g => ({
-          year: g.year,
-          typeofYear: typeof g.year,
-          studentId: g.studentId,
-          courseId: g.courseId,
-          sectionId: g.sectionId,
-          score: g.score
-        })));
-      }
+      // if (allGradesRaw.length > 0) {
+      //   const yearsFound = new Set(allGradesRaw.map(g => g.year));
+      //   console.log(`🔍 [Firebase] Años encontrados en calificaciones:`, Array.from(yearsFound));
+      //   console.log(`🔍 [Firebase] Muestra de 3 calificaciones:`, allGradesRaw.slice(0, 3).map(g => ({
+      //     year: g.year,
+      //     typeofYear: typeof g.year,
+      //     studentId: g.studentId,
+      //     courseId: g.courseId,
+      //     sectionId: g.sectionId,
+      //     score: g.score
+      //   })));
+      // }
       
       allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
-      console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year} (de ${allGradesRaw.length} totales)`);
+      // console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year} (de ${allGradesRaw.length} totales)`);
       return allGrades;
     } catch (error) {
       console.error('❌ [Firebase] Error obteniendo calificaciones:', error);
@@ -437,18 +437,22 @@ export class FirestoreDatabaseService {
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
       
       for (const courseDoc of coursesSnapshot.docs) {
-        const attRef = collection(db, `courses/${courseDoc.id}/attendance`);
-        const q = query(attRef, where('year', '==', year));
-        const attSnapshot = await getDocs(q);
-        
-        attSnapshot.forEach(doc => {
-          allAttendance.push(this.fromFirestoreAttendance(doc.data()));
-        });
+        try {
+          const attRef = collection(db, `courses/${courseDoc.id}/attendance`);
+          const q = query(attRef, where('year', '==', year));
+          const attSnapshot = await getDocs(q);
+          
+          attSnapshot.forEach(doc => {
+            allAttendance.push(this.fromFirestoreAttendance(doc.data()));
+          });
+        } catch (e) {
+          // Silenciar errores de permisos por curso individual
+        }
       }
 
       return allAttendance;
     } catch (error) {
-      console.error('Error obteniendo asistencia:', error);
+      // Silenciar error general
       return [];
     }
   }
@@ -636,8 +640,10 @@ export class FirestoreDatabaseService {
     } as ActivityRecord;
   }
 
-  /**
+    /**
    * Obtiene estadísticas de uso
+   * Nota: Esta función intenta contar documentos pero puede fallar por permisos.
+   * Los errores se manejan silenciosamente y se devuelven ceros.
    */
   async getStats(): Promise<{
     grades: number;
@@ -648,31 +654,42 @@ export class FirestoreDatabaseService {
       const db = this.getDb();
       let grades = 0, attendance = 0, activities = 0;
 
-      console.log('📊 Contando registros en Firestore...');
-
-      const coursesSnapshot = await getDocs(collection(db, 'courses'));
-      console.log(`📚 Encontrados ${coursesSnapshot.size} cursos`);
-      
-      for (const courseDoc of coursesSnapshot.docs) {
-        const courseId = courseDoc.id;
+      // Intentar contar calificaciones desde la estructura de cursos
+      try {
+        const coursesSnapshot = await getDocs(collection(db, 'courses'));
         
-        const gradesSnap = await getDocs(collection(db, `courses/${courseId}/grades`));
-        const attSnap = await getDocs(collection(db, `courses/${courseId}/attendance`));
-        const actSnap = await getDocs(collection(db, `courses/${courseId}/activities`));
-        
-        grades += gradesSnap.size;
-        attendance += attSnap.size;
-        activities += actSnap.size;
-
-        if (gradesSnap.size > 0 || attSnap.size > 0 || actSnap.size > 0) {
-          console.log(`  📂 Curso ${courseId}: ${gradesSnap.size} grades, ${attSnap.size} attendance, ${actSnap.size} activities`);
+        for (const courseDoc of coursesSnapshot.docs) {
+          const courseId = courseDoc.id;
+          try {
+            const gradesSnap = await getDocs(collection(db, `courses/${courseId}/grades`));
+            grades += gradesSnap.size;
+          } catch (e) {
+            // Silenciar errores de permisos en subcolecciones
+          }
         }
+      } catch (e) {
+        // Silenciar errores de lectura de cursos
       }
 
-      console.log(`✅ Total: ${grades} calificaciones, ${attendance} asistencias, ${activities} actividades`);
+      // Intentar contar asistencia desde la colección principal
+      try {
+        const attSnap = await getDocs(collection(db, 'attendance'));
+        attendance = attSnap.size;
+      } catch (e) {
+        // Silenciar errores de permisos
+      }
+
+      // Intentar contar actividades desde la colección principal
+      try {
+        const actSnap = await getDocs(collection(db, 'activities'));
+        activities = actSnap.size;
+      } catch (e) {
+        // Silenciar errores de permisos
+      }
+
       return { grades, attendance, activities };
     } catch (error) {
-      console.error('❌ Error obteniendo estadísticas:', error);
+      // Error general - devolver ceros sin loggear
       return { grades: 0, attendance: 0, activities: 0 };
     }
   }
