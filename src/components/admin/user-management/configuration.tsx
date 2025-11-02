@@ -606,6 +606,7 @@ export default function Configuration() {
           // 🔥 NUEVO: Configurar listener de progreso en tiempo real desde Firestore
           const setupProgressListener = async () => {
             try {
+              // ✅ Verificar permisos de Firebase antes de intentar crear listener
               const { doc, onSnapshot, setDoc } = await import('firebase/firestore');
               const { getFirestoreInstance } = await import('@/lib/firebase-config');
               
@@ -619,17 +620,27 @@ export default function Configuration() {
               
               // Crear documento inicial para asegurar que existe
               const progressRef = doc(db, `imports/${jobId}`);
-              await setDoc(progressRef, {
-                processed: 0,
-                total: 0,
-                errors: 0,
-                percent: 0,
-                status: 'initializing',
-                message: 'Iniciando carga...',
-                createdAt: new Date().toISOString()
-              });
               
-              console.log('✅ Documento inicial creado en Firestore');
+              // ✅ Intentar crear documento, ignorar si no hay permisos
+              try {
+                await setDoc(progressRef, {
+                  processed: 0,
+                  total: 0,
+                  errors: 0,
+                  percent: 0,
+                  status: 'initializing',
+                  message: 'Iniciando carga...',
+                  createdAt: new Date().toISOString()
+                });
+                
+                console.log('✅ Documento inicial creado en Firestore');
+              } catch (permError: any) {
+                if (permError.message?.includes('permission') || permError.code === 'permission-denied') {
+                  console.warn('⚠️ Sin permisos para crear documento de progreso en Firestore (continuando sin monitoreo en tiempo real)');
+                  return; // Salir sin configurar listener
+                }
+                throw permError; // Re-lanzar otros errores
+              }
               
               progressUnsubscribe = onSnapshot(progressRef, (snapshot) => {
                 console.log(`📡 Snapshot recibido: exists=${snapshot.exists()}, metadata.hasPendingWrites=${snapshot.metadata.hasPendingWrites}`);
@@ -678,12 +689,16 @@ export default function Configuration() {
               }, (error) => {
                 console.error('❌ Error en listener de progreso:', error);
               });
-            } catch (error) {
+            } catch (error: any) {
               console.error('❌ Error configurando listener de progreso:', error);
+              // ✅ Si es error de permisos, ignorar y continuar
+              if (error.message?.includes('permission') || error.message?.includes('insufficient permissions') || error.code === 'permission-denied') {
+                console.warn('⚠️ Sin permisos de Firebase (continuando sin monitoreo en tiempo real)');
+              }
             }
           };
           
-          // Iniciar listener antes de enviar el archivo
+          // Iniciar listener antes de enviar el archivo (puede fallar silenciosamente si no hay permisos)
           await setupProgressListener();
           
           console.log('📡 Enviando fetch a /api/firebase/bulk-upload-grades...');
@@ -2235,6 +2250,7 @@ export default function Configuration() {
           // Mostrar 0% y limpiar posibles artefactos huérfanos de asistencia de ese año
           attSummary = { days: 0, studentsCount: 0, total: 0, present: 0, percent: 0 } as any;
           // Limpieza profunda de asistencia (todas las representaciones)
+          // IMPORTANTE: NO disparar evento para evitar recursión infinita
           try {
             const deepClearAttendanceYear = (year: number) => {
               const yearKey = `smart-student-attendance-${year}`;
@@ -2278,8 +2294,8 @@ export default function Configuration() {
                 }
                 toRemove.forEach(k=> { try { localStorage.removeItem(k); } catch {} });
               } catch {}
-              // 6. Disparar evento
-              try { window.dispatchEvent(new CustomEvent('attendanceChanged', { detail: { action: 'deep-clear', year } })); } catch {}
+              // 6. NO disparar evento aquí para evitar recursión infinita
+              // El evento se disparará cuando sea necesario desde otras funciones
             };
             deepClearAttendanceYear(selectedYear);
           } catch {}
@@ -4004,11 +4020,18 @@ export default function Configuration() {
 
   // Handler para procesar archivo Excel de usuarios (OPTIMIZADO - NO BLOQUEANTE)
   const handleBulkUsersExcelUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    console.log('🎬 [CARGA EXCEL] Handler ejecutado');
     const file = event.target.files?.[0];
-    if (!file) return;
+    console.log('📁 [CARGA EXCEL] Archivo seleccionado:', file?.name, file?.size, 'bytes');
+    
+    if (!file) {
+      console.warn('⚠️ [CARGA EXCEL] No se seleccionó ningún archivo');
+      return;
+    }
 
     // Validar extensión del archivo
     if (!file.name.endsWith('.xlsx') && !file.name.endsWith('.xls') && !file.name.endsWith('.csv')) {
+      console.error('❌ [CARGA EXCEL] Extensión de archivo inválida:', file.name);
       toast({
         title: translate('configImportErrorTitle') || 'Error en importación',
         description: 'El archivo debe ser de tipo Excel (.xlsx, .xls) o CSV (.csv)',
@@ -4018,17 +4041,25 @@ export default function Configuration() {
       return;
     }
 
+    console.log('🚀 [CARGA EXCEL] Iniciando proceso de carga...');
     setIsExcelProcessing(true);
     
     // ✅ Liberar el event loop para mostrar el estado de "Procesando..."
     await new Promise(resolve => setTimeout(resolve, 100));
     
     try {
+      console.log('📦 [CARGA EXCEL] Importando biblioteca XLSX...');
       const XLSX = await import('xlsx');
+      
+      console.log('📖 [CARGA EXCEL] Leyendo archivo...');
       const data = await file.arrayBuffer();
+      
+      console.log('🔍 [CARGA EXCEL] Parseando workbook...');
       const workbook = XLSX.read(data, { type: 'array' });
       const sheetName = workbook.SheetNames[0];
       const worksheet = workbook.Sheets[sheetName];
+      
+      console.log('📋 [CARGA EXCEL] Convirtiendo a JSON...');
       const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
 
       console.log('📊 [CARGA EXCEL] Datos leídos:', jsonData.length, 'filas');
@@ -4039,8 +4070,19 @@ export default function Configuration() {
 
       // Procesar headers (primera fila)
       const rawHeaders = jsonData[0] as string[];
-      const headers = rawHeaders.map(h => String(h || '').toLowerCase().trim().replace(/\s+/g, ''));
+      // ✅ Limpiar BOM UTF-8 y espacios del primer header
+      const headers = rawHeaders.map((h, index) => {
+        let header = String(h || '');
+        // Remover BOM del primer header si existe
+        if (index === 0 && header.charCodeAt(0) === 0xFEFF) {
+          header = header.substring(1);
+        }
+        // Remover BOM alternativo
+        header = header.replace(/^\uFEFF/, '');
+        return header.toLowerCase().trim().replace(/\s+/g, '');
+      });
       console.log('📊 [CARGA EXCEL] Headers detectados:', headers);
+      console.log('📊 [CARGA EXCEL] Primer header (verificar BOM):', JSON.stringify(headers[0]));
 
       // Validar que tenga los campos mínimos requeridos
       const requiredFields = ['role', 'name'];
@@ -4066,10 +4108,13 @@ export default function Configuration() {
 
       // ✅ OPTIMIZACIÓN: Procesar en lotes para no bloquear la UI
       const BATCH_SIZE = 50; // Procesar 50 filas a la vez
+      console.log(`⚙️ [CARGA EXCEL] Iniciando procesamiento por batches (${BATCH_SIZE} filas/batch)...`);
       
       for (let batchStart = 1; batchStart < jsonData.length; batchStart += BATCH_SIZE) {
         const batchEnd = Math.min(batchStart + BATCH_SIZE, jsonData.length);
         const batchRows = jsonData.slice(batchStart, batchEnd);
+        
+        console.log(`🔄 [CARGA EXCEL] Procesando batch ${Math.ceil(batchStart/BATCH_SIZE)}: filas ${batchStart} a ${batchEnd-1}`);
         
         // Procesar el batch
         for (let batchIndex = 0; batchIndex < batchRows.length; batchIndex++) {
@@ -4080,15 +4125,24 @@ export default function Configuration() {
         try {
           const userData: any = {};
           headers.forEach((header, index) => {
-            userData[header] = row[index];
+            // ✅ Limpiar valores: remover \r, \n, y espacios extra
+            const rawValue = row[index];
+            const cleanValue = rawValue != null 
+              ? String(rawValue).replace(/\r/g, '').replace(/\n/g, '').trim()
+              : '';
+            userData[header] = cleanValue;
           });
 
           // Validar campos mínimos
           if (!userData.role || !userData.name) {
             createdUsers.errors++;
-            createdUsers.errorMessages.push(`Fila ${i + 1}: Faltan campos requeridos (role, name)`);
+            const errorMsg = `Fila ${i + 1}: Faltan campos requeridos (role=${userData.role}, name=${userData.name})`;
+            createdUsers.errorMessages.push(errorMsg);
+            console.warn(`⚠️ [CARGA EXCEL] ${errorMsg}`);
             continue;
           }
+
+          console.log(`✅ [CARGA EXCEL] Fila ${i + 1}: role=${userData.role}, name=${userData.name}, username=${userData.username}`);
 
           // Generar username si está vacío
           let username = String(userData.username || '').trim();
@@ -4118,9 +4172,11 @@ export default function Configuration() {
 
           // Obtener materias de esta fila
           const subjectsInRow = String(userData.subjects || '')
+            .replace(/\r/g, '')
+            .replace(/\n/g, '')
             .split(',')
             .map(s => s.trim())
-            .filter(Boolean);
+            .filter(s => s.length > 0); // ✅ Filtrar strings vacíos
 
           // Verificar si ya procesamos este usuario (para consolidar materias)
           const userKey = `${username}_${userData.course}_${userData.section}`;
@@ -4155,12 +4211,14 @@ export default function Configuration() {
         
         // ✅ Liberar el event loop después de cada batch
         if (batchEnd < jsonData.length) {
+          console.log(`⏸️ [CARGA EXCEL] Liberando event loop después del batch ${Math.ceil(batchStart/BATCH_SIZE)}...`);
           await new Promise(resolve => setTimeout(resolve, 0));
         }
       }
 
       // Ahora procesar el mapa consolidado y crear/actualizar usuarios
-      console.log(`📊 [CARGA EXCEL] Usuarios consolidados: ${userMap.size}`);
+      console.log(`📊 [CARGA EXCEL] Procesamiento de filas completado`);
+      console.log(`👥 [CARGA EXCEL] Usuarios consolidados: ${userMap.size}`);
       
       for (const [userKey, userData] of userMap.entries()) {
         try {
@@ -4196,9 +4254,28 @@ export default function Configuration() {
       }
 
       // Guardar usuarios actualizados
-      localStorage.setItem('smart-student-users', JSON.stringify(existingUsers));
+      console.log('💾 [CARGA EXCEL] Guardando usuarios en localStorage...');
+      console.log(`💾 [CARGA EXCEL] Total usuarios a guardar: ${existingUsers.length}`);
+      try {
+        const jsonString = JSON.stringify(existingUsers);
+        console.log(`💾 [CARGA EXCEL] Tamaño del JSON: ${jsonString.length} caracteres`);
+        localStorage.setItem('smart-student-users', jsonString);
+        
+        // ✅ Verificar que se guardó correctamente
+        const verification = localStorage.getItem('smart-student-users');
+        if (verification) {
+          const parsed = JSON.parse(verification);
+          console.log('✅ [CARGA EXCEL] Usuarios guardados exitosamente. Total en storage:', parsed.length);
+        } else {
+          throw new Error('No se pudo verificar el guardado en localStorage');
+        }
+      } catch (saveError: any) {
+        console.error('❌ [CARGA EXCEL] Error guardando usuarios:', saveError);
+        throw new Error(`No se pudieron guardar los usuarios: ${saveError.message}`);
+      }
 
       // 🔄 Sincronizar colecciones por año (estudiantes/profesores/asignaciones)
+      console.log('🔄 [CARGA EXCEL] Sincronizando colecciones por año...');
       try {
         const year = selectedYear;
         // Mapas curso/sección por nombre → id del año activo
@@ -4287,38 +4364,118 @@ export default function Configuration() {
         try { window.dispatchEvent(new CustomEvent('usersChanged', { detail: { year, source: 'bulk-users-excel' } })); } catch {}
         try { window.dispatchEvent(new CustomEvent('sectionsChanged', { detail: { year } })); } catch {}
       } catch (syncErr) {
-        console.warn('No se pudo sincronizar colecciones por año después de la carga masiva de usuarios:', syncErr);
+        console.warn('⚠️ [CARGA EXCEL] No se pudo sincronizar colecciones por año:', syncErr);
       }
 
+      console.log('📋 [CARGA EXCEL] Preparando resumen de importación...');
+      console.log('📊 [CARGA EXCEL] Resumen de importación:', {
+        admins: createdUsers.admins,
+        teachers: createdUsers.teachers,
+        students: createdUsers.students,
+        studentsUpdated: createdUsers.studentsUpdated,
+        errors: createdUsers.errors,
+        totalProcesado: userMap.size,
+        totalEnStorage: existingUsers.length
+      });
+      
       // Actualizar resumen
       setExcelImportSummary({
         ...createdUsers,
         timestamp: new Date().toISOString()
       });
       
+      console.log('✅ [CARGA EXCEL] Mostrando modal de resumen...');
       setShowExcelSummaryDialog(true);
 
+      console.log('🎉 [CARGA EXCEL] Proceso completado exitosamente!');
+      
+      // Calcular total de usuarios creados
+      const totalCreated = createdUsers.admins + createdUsers.teachers + createdUsers.students;
+      
+      console.log('=' .repeat(60));
+      console.log('📊 RESUMEN FINAL DE IMPORTACIÓN:');
+      console.log('=' .repeat(60));
+      console.log(`👥 USUARIOS CREADOS:`);
+      console.log(`   - Administradores: ${createdUsers.admins}`);
+      console.log(`   - Profesores: ${createdUsers.teachers}`);
+      console.log(`   - Estudiantes: ${createdUsers.students}`);
+      console.log(`   - TOTAL CREADOS: ${totalCreated}`);
+      console.log(`🔄 Estudiantes actualizados: ${createdUsers.studentsUpdated}`);
+      console.log(`❌ Errores: ${createdUsers.errors}`);
+      console.log(`💾 Total en sistema: ${existingUsers.length} usuarios`);
+      console.log('=' .repeat(60));
+      
       // Mostrar notificación
       toast({
         title: translate('configImportSuccessTitle') || 'Importación exitosa',
-        description: `Creados: ${createdUsers.admins + createdUsers.teachers + createdUsers.students} usuarios. Actualizados: ${createdUsers.studentsUpdated}. Errores: ${createdUsers.errors}`,
+        description: `Creados: ${totalCreated} usuarios. Actualizados: ${createdUsers.studentsUpdated}. Errores: ${createdUsers.errors}`,
         variant: createdUsers.errors > 0 ? 'default' : 'default'
       });
 
-      // Disparar evento para actualizar otras vistas
-      window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import' } }));
-      setRefreshUsers(prev => prev + 1);
+      // ✅ Disparar evento para actualizar otras vistas (sin bloquear si Firebase falla)
+      try {
+        console.log('📢 [CARGA EXCEL] Disparando evento usersUpdated...');
+        // Usar setTimeout para que los listeners no bloqueen este proceso
+        setTimeout(() => {
+          try {
+            window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import' } }));
+            console.log('✅ [CARGA EXCEL] Evento disparado correctamente');
+          } catch (e) {
+            console.warn('⚠️ [CARGA EXCEL] Error en listeners externos (ignorado):', e);
+          }
+        }, 100);
+        setRefreshUsers(prev => prev + 1);
+      } catch (eventError: any) {
+        console.warn('⚠️ [CARGA EXCEL] Error preparando eventos (ignorado):', eventError);
+      }
 
     } catch (error: any) {
-      console.error('❌ [CARGA EXCEL] Error:', error);
+      console.error('❌ [CARGA EXCEL] Error fatal:', error);
+      console.error('❌ [CARGA EXCEL] Stack:', error.stack);
+      
+      // Si el error es de Firebase pero los usuarios se guardaron, mostrar éxito parcial
+      try {
+        const usersInStorage = localStorage.getItem('smart-student-users');
+        if (usersInStorage && (error.message?.includes('Firebase') || error.message?.includes('permissions'))) {
+          console.log('✅ [CARGA EXCEL] Usuarios guardados en localStorage a pesar del error de Firebase');
+          
+          // Contar usuarios guardados
+          const savedUsers = JSON.parse(usersInStorage);
+          const count = Array.isArray(savedUsers) ? savedUsers.length : 0;
+          
+          toast({
+            title: 'Importación completada',
+            description: `${count} usuarios total en sistema (Firebase no disponible, usando localStorage).`,
+            variant: 'default'
+          });
+          
+          setExcelImportSummary({
+            admins: 0,
+            teachers: 0,
+            students: count,
+            studentsUpdated: 0,
+            errors: 0,
+            errorMessages: [],
+            timestamp: new Date().toISOString()
+          });
+          setShowExcelSummaryDialog(true);
+          return; // Salir sin mostrar error
+        }
+      } catch (checkError) {
+        console.warn('⚠️ [CARGA EXCEL] Error verificando localStorage:', checkError);
+      }
+      
+      // Error real que no es de Firebase
       toast({
         title: translate('configImportErrorTitle') || 'Error en importación',
         description: error.message || 'No se pudo procesar el archivo Excel',
         variant: 'destructive'
       });
     } finally {
+      console.log('🏁 [CARGA EXCEL] Finalizando proceso...');
       setIsExcelProcessing(false);
       event.target.value = '';
+      console.log('✅ [CARGA EXCEL] Proceso finalizado, estado limpiado');
     }
   };
 
@@ -6704,16 +6861,26 @@ export default function Configuration() {
             allKeysToRemove.push(k);
           }
         }
-        for (let i = 0; i < allKeysToRemove.length; i++) {
-          const k = allKeysToRemove[i];
+        
+        // ✅ OPTIMIZACIÓN: Eliminar en lotes pequeños para no congelar la UI
+        const DELETE_BATCH_SIZE = 20;
+        for (let i = 0; i < allKeysToRemove.length; i += DELETE_BATCH_SIZE) {
+          const batch = allKeysToRemove.slice(i, Math.min(i + DELETE_BATCH_SIZE, allKeysToRemove.length));
+          
           await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1}/${allKeysToRemove.length}`);
-          try { 
-            localStorage.removeItem(k); 
-            console.log(`Eliminada clave: ${k}`);
-          } catch (e) { 
-            console.warn(`No se pudo eliminar ${k}:`, e); 
+          
+          // Eliminar batch actual
+          for (const k of batch) {
+            try { 
+              localStorage.removeItem(k); 
+              console.log(`Eliminada clave: ${k}`);
+            } catch (e) { 
+              console.warn(`No se pudo eliminar ${k}:`, e); 
+            }
           }
-          if (i % 50 === 0) await yieldUI();
+          
+          // ✅ Liberar event loop cada batch
+          await yieldUI();
         }
         
         // También limpiar sessionStorage completamente de claves relacionadas
@@ -6730,16 +6897,25 @@ export default function Configuration() {
             sessionKeysToRemove.push(k);
           }
         }
-        for (let i = 0; i < sessionKeysToRemove.length; i++) {
-          const k = sessionKeysToRemove[i];
+        
+        // ✅ Eliminar sessionStorage en lotes
+        for (let i = 0; i < sessionKeysToRemove.length; i += DELETE_BATCH_SIZE) {
+          const batch = sessionKeysToRemove.slice(i, Math.min(i + DELETE_BATCH_SIZE, sessionKeysToRemove.length));
+          
           await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1 + allKeysToRemove.length}/${allKeysToRemove.length + sessionKeysToRemove.length}`);
-          try { 
-            sessionStorage.removeItem(k); 
-            console.log(`Eliminada clave sessionStorage: ${k}`);
-          } catch (e) { 
-            console.warn(`No se pudo eliminar de sessionStorage ${k}:`, e); 
+          
+          // Eliminar batch
+          for (const k of batch) {
+            try { 
+              sessionStorage.removeItem(k); 
+              console.log(`Eliminada clave sessionStorage: ${k}`);
+            } catch (e) { 
+              console.warn(`No se pudo eliminar de sessionStorage ${k}:`, e); 
+            }
           }
-          if (i % 50 === 0) await yieldUI();
+          
+          // ✅ Liberar event loop cada batch
+          await yieldUI();
         }
         
         console.log(`Limpieza exhaustiva completada: ${allKeysToRemove.length} claves de localStorage y ${sessionKeysToRemove.length} de sessionStorage eliminadas`);
@@ -7634,7 +7810,10 @@ export default function Configuration() {
               <input
                 type="file"
                 accept=".xlsx,.xls,.csv"
-                onChange={handleBulkExcelUpload}
+                onChange={(e) => {
+                  console.log('📂 [INPUT] onChange triggered');
+                  handleBulkUsersExcelUpload(e);
+                }}
                 className="hidden"
                 id="excel-file"
               />
@@ -7649,7 +7828,16 @@ export default function Configuration() {
                   {translate('configBulkExcelDownloadTpl') || 'Download template'}
                 </Button>
                 <Button 
-                  onClick={() => document.getElementById('excel-file')?.click()}
+                  onClick={() => {
+                    console.log('🖱️ [BUTTON] Click en Upload Excel');
+                    const input = document.getElementById('excel-file') as HTMLInputElement;
+                    console.log('🎯 [INPUT] Input encontrado:', !!input);
+                    if (input) {
+                      input.value = ''; // Limpiar para permitir resubir el mismo archivo
+                      input.click();
+                      console.log('✅ [INPUT] Click ejecutado en input');
+                    }
+                  }}
                   variant="outline"
                   disabled={isExcelProcessing}
                   className="flex-1 border-blue-300 text-blue-700 hover:bg-blue-50 hover:text-blue-800 dark:border-blue-500 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200"
