@@ -111,6 +111,22 @@ export default function Assignments() {
     }
   };
 
+  // Refrescar automáticamente cuando cambian asignaciones o usuarios
+  useEffect(() => {
+    const refresh = () => {
+      try {
+        const data = LocalStorageManager.getTeacherAssignmentsForYear(selectedYear);
+        setTeacherAssignments(data);
+      } catch {}
+    };
+    window.addEventListener('teacherAssignmentsChanged', refresh as any);
+    window.addEventListener('usersUpdated', refresh as any);
+    return () => {
+      window.removeEventListener('teacherAssignmentsChanged', refresh as any);
+      window.removeEventListener('usersUpdated', refresh as any);
+    };
+  }, [selectedYear]);
+
   // Get sections for a specific course
   const getSectionsForCourse = (courseId: string) => {
     return sections.filter(section => section.courseId === courseId);
@@ -418,7 +434,7 @@ export default function Assignments() {
                                           >
                                             <Trash2 className="w-3 h-3" />
                                           </Button>
-                                        ) : availableTeachers.length > 0 ? (
+                                        ) : (
                                           <Button
                                             size="sm"
                                             onClick={() => openAssignDialog(section.id, subject.name)}
@@ -426,10 +442,6 @@ export default function Assignments() {
                                           >
                                             <Plus className="w-3 h-3" />
                                           </Button>
-                                        ) : (
-                                          <Badge variant="destructive" className="text-xs px-2 py-1 dark:bg-red-900/60 dark:text-red-200">
-                                            {translate('userManagementNoTeachers') || 'Sin profesores'}
-                                          </Badge>
                                         )}
                                       </div>
                                     </div>
@@ -473,8 +485,11 @@ export default function Assignments() {
                 <SelectTrigger>
                   <SelectValue placeholder="Selecciona un profesor" />
                 </SelectTrigger>
-    <SelectContent>
-                  {getAvailableTeachersForSubject(selectedSubjectName).map(teacher => (
+                <SelectContent>
+                  {(getAvailableTeachersForSubject(selectedSubjectName).length > 0
+                    ? getAvailableTeachersForSubject(selectedSubjectName)
+                    : teachers
+                  ).map(teacher => (
                     <SelectItem key={teacher.id} value={teacher.id}>
                       <div className="flex items-center space-x-2">
                         <span>{teacher.name}</span>

@@ -9,7 +9,6 @@ import { getHeaderBgClass, getHeaderBorderClass, getTitleTextClass, getBodyTextC
 import { Badge } from '@/components/ui/badge';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
-import { dataSyncEvents } from '@/lib/data-sync-events';
 // Virtualización (carga condicional para no romper SSR si no está instalado)
 let FixedSizeList: any = null;
 try { FixedSizeList = require('react-window').FixedSizeList; } catch {}
@@ -231,17 +230,34 @@ export default function GradesPage() {
         if (Number.isFinite(saved) && saved > 0 && saved !== selectedYear) setSelectedYear(saved);
       } catch {}
       
-      // � PRIORIDAD: Cargar SIEMPRE desde SQL/Firebase primero (para grandes volúmenes)
-      console.log(`� [DEBUG] SQL Connection State:`, {
+      // 🚀 CARGA INSTANTÁNEA: Mostrar LocalStorage PRIMERO (no esperar SQL)
+      const localGrades = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
+      const cleanedLocal = Array.isArray(localGrades)
+        ? localGrades.filter(g => !String(g?.testId || '').startsWith('demo-'))
+        : [];
+      
+      console.log(`📊 [Calificaciones] Carga inicial para año ${selectedYear}:`, {
+        totalLocal: localGrades?.length || 0,
+        sinDemo: cleanedLocal.length,
+        isEmpty: cleanedLocal.length === 0
+      });
+      
+      // Mostrar datos locales INMEDIATAMENTE (incluso si está vacío para luego actualizarlo con SQL)
+      setGrades(cleanedLocal);
+      if (cleanedLocal.length > 0) {
+        console.log(`⚡ Carga instantánea: ${cleanedLocal.length} calificaciones desde LocalStorage`);
+      } else {
+        console.log(`⚠️ LocalStorage vacío - esperando SQL/Firebase`);
+      }
+      
+      // Debug: Estado de conexión SQL
+      console.log(`🔍 [DEBUG] SQL Connection State:`, {
         isSQLConnected,
         hasGetGradesByYear: !!getGradesByYear,
         selectedYear
       });
       
-      // Inicializar con array vacío mientras carga
-      setGrades([]);
-      
-      // 🔄 CARGA PRINCIPAL: SQL/Firebase (para manejar 100K+ registros)
+      // 🔄 CARGA EN SEGUNDO PLANO: Intentar SQL/Firebase sin bloquear UI
       if (isSQLConnected && getGradesByYear) {
         // Ejecutar carga SQL en segundo plano (async sin await bloqueante)
         (async () => {
@@ -284,9 +300,14 @@ export default function GradesPage() {
               gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
             }));
             
-            // Actualizar con datos de SQL/Firebase
-            setGrades(sqlGrades);
-            console.log(`✅ Cargadas ${sqlGrades.length} calificaciones desde Firebase/SQL`);
+            // Solo actualizar si SQL tiene MÁS datos o datos diferentes
+            if (sqlGrades.length >= cleanedLocal.length) {
+              setGrades(sqlGrades);
+              console.log(`✅ Actualizando a datos SQL: ${sqlGrades.length} calificaciones`);
+              console.log(`📊 [DEBUG] Estado actualizado con ${sqlGrades.length} registros desde Firebase`);
+            } else {
+              console.log(`⚠️ SQL tiene menos datos (${sqlGrades.length}) que Local (${cleanedLocal.length}), manteniendo Local`);
+            }
             
             setSqlFetchDone(true);
           } catch (e) {
@@ -828,65 +849,6 @@ export default function GradesPage() {
     };
   }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
 
-  // 🔔 Escuchar eventos del sistema de sincronización de datos
-  useEffect(() => {
-    console.log('🎧 [Calificaciones] Suscrito a eventos de actualización de datos');
-    
-    const unsubscribeGrades = dataSyncEvents.on('grades-updated', async (data?: { year?: number; count?: number }) => {
-      console.log('🔔 [Calificaciones] Evento grades-updated recibido:', data);
-      
-      // Resetear flag de carga inicial para forzar recarga
-      initialLoadDoneRef.current = false;
-      
-      try {
-        // Recargar calificaciones desde SQL/Firebase
-        if (isSQLConnected && getGradesByYear) {
-          const rawSqlGrades = await getGradesByYear(selectedYear);
-          
-          if (rawSqlGrades && Array.isArray(rawSqlGrades) && rawSqlGrades.length > 0) {
-            const sqlGrades = rawSqlGrades.map(grade => ({
-              ...grade,
-              gradedAt: new Date(grade.gradedAt).getTime()
-            }));
-            
-            setGrades(sqlGrades);
-            console.log(`✅ [Calificaciones] ${sqlGrades.length} registros actualizados automáticamente`);
-          }
-        }
-        
-        // Actualizar tick para forzar re-render de componentes memoizados
-        setRefreshTick(t => t + 1);
-      } catch (e) {
-        console.error('❌ [Calificaciones] Error al recargar después de evento:', e);
-      }
-    });
-
-    const unsubscribeActivities = dataSyncEvents.on('activities-updated', async (data?: { year?: number; count?: number }) => {
-      console.log('🔔 [Calificaciones] Evento activities-updated recibido:', data);
-      
-      try {
-        // Recargar actividades desde SQL/Firebase
-        if (isSQLConnected && getActivitiesByYear) {
-          const acts = await getActivitiesByYear(selectedYear);
-          if (Array.isArray(acts)) {
-            setActivitiesSQL(acts);
-            console.log(`✅ [Calificaciones] ${acts.length} actividades actualizadas automáticamente`);
-          }
-        }
-        
-        setRefreshTick(t => t + 1);
-      } catch (e) {
-        console.error('❌ [Calificaciones] Error al recargar actividades:', e);
-      }
-    });
-
-    return () => {
-      console.log('👋 [Calificaciones] Desuscrito de eventos de actualización');
-      unsubscribeGrades();
-      unsubscribeActivities();
-    };
-  }, [isSQLConnected, getGradesByYear, getActivitiesByYear, selectedYear]);
-
   // Resetear la bandera de carga inicial cuando cambie el año
   useEffect(() => {
     initialLoadDoneRef.current = false;
@@ -1008,132 +970,6 @@ export default function GradesPage() {
     const t = setTimeout(() => { try { syncTaskGrades(); } catch {} }, 0);
     return () => clearTimeout(t);
   }, [selectedYear]);
-
-  // 🔔 Escuchar eventos de actualización de calificaciones desde otros componentes (ej: Carga Masiva)
-  useEffect(() => {
-    console.log('🎧 [Calificaciones] Suscrito a eventos de actualización de datos');
-    
-    const unsubscribeGradesUpdated = dataSyncEvents.on('grades-updated', async (data?: { year?: number; count?: number }) => {
-      console.log('🔔 [Calificaciones] Evento grades-updated recibido:', data);
-      
-      // Solo recargar si el evento es para el año actual seleccionado
-      if (data?.year && data.year !== selectedYear) {
-        console.log(`⏭️ [Calificaciones] Evento para año ${data.year}, actual es ${selectedYear}. Ignorando.`);
-        return;
-      }
-      
-      try {
-        console.log(`🔄 [Calificaciones] Recargando calificaciones para año ${selectedYear}...`);
-        
-        // Recargar desde SQL/Firebase solo los datos filtrados
-        if (isSQLConnected && getGradesByYear) {
-          const rawSqlGrades = await getGradesByYear(selectedYear);
-          
-          if (rawSqlGrades && Array.isArray(rawSqlGrades) && rawSqlGrades.length > 0) {
-            // Convertir formato SQL a formato esperado por la UI
-            const sqlGrades = rawSqlGrades.map(grade => ({
-              id: String(grade.id || `${grade.studentId}-${grade.testId}`),
-              testId: String(grade.testId || ''),
-              studentId: String(grade.studentId || ''),
-              studentName: String(grade.studentName || ''),
-              score: Number(grade.score) || 0,
-              courseId: grade.courseId ? String(grade.courseId) : null,
-              sectionId: grade.sectionId ? String(grade.sectionId) : null,
-              subjectId: grade.subjectId ? String(grade.subjectId) : null,
-              title: String(grade.title || ''),
-              gradedAt: Number(grade.gradedAt) || Date.now()
-            }));
-            
-            console.log(`✅ [Calificaciones] ${sqlGrades.length} calificaciones recargadas desde SQL`);
-            
-            // 💾 Sincronizar con LocalStorage para persistencia
-            try {
-              const { LocalStorageManager } = require('@/lib/education-utils');
-              const currentKey = `smart-student-test-grades-${selectedYear}`;
-              
-              // Obtener calificaciones existentes en LocalStorage
-              const existingGrades = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[] || [];
-              
-              // Crear un mapa de calificaciones por ID para evitar duplicados
-              const gradesMap = new Map();
-              
-              // Agregar calificaciones existentes primero
-              existingGrades.forEach((g: TestGrade) => {
-                const key = `${g.studentId}-${g.testId}`;
-                gradesMap.set(key, g);
-              });
-              
-              // Sobrescribir/agregar con las nuevas de SQL
-              sqlGrades.forEach(g => {
-                const key = `${g.studentId}-${g.testId}`;
-                gradesMap.set(key, g);
-              });
-              
-              // Guardar en LocalStorage
-              const mergedGrades = Array.from(gradesMap.values());
-              localStorage.setItem(currentKey, JSON.stringify(mergedGrades));
-              
-              console.log(`💾 [Calificaciones] ${mergedGrades.length} calificaciones sincronizadas con LocalStorage (${sqlGrades.length} nuevas)`);
-            } catch (syncError) {
-              console.error('⚠️ Error sincronizando con LocalStorage:', syncError);
-            }
-            
-            setGrades(sqlGrades);
-            setSqlFetchDone(true);
-            
-            // Forzar actualización del refreshTick para re-computar filtros
-            setRefreshTick(prev => prev + 1);
-          } else {
-            console.log(`⚠️ [Calificaciones] SQL sin datos después de evento`);
-          }
-        } else {
-          console.log(`⚠️ [Calificaciones] SQL no conectado, recargando desde LocalStorage`);
-          
-          // Fallback: recargar desde LocalStorage
-          const { LocalStorageManager } = require('@/lib/education-utils');
-          const localGrades = LocalStorageManager.getTestGradesForYear(selectedYear) as TestGrade[];
-          const cleanedLocal = Array.isArray(localGrades)
-            ? localGrades.filter(g => !String(g?.testId || '').startsWith('demo-'))
-            : [];
-          
-          setGrades(cleanedLocal);
-          setRefreshTick(prev => prev + 1);
-          console.log(`✅ [Calificaciones] ${cleanedLocal.length} calificaciones recargadas desde LocalStorage`);
-        }
-        
-      } catch (e) {
-        console.error('❌ [Calificaciones] Error al recargar después de evento:', e);
-      }
-    });
-
-    const unsubscribeActivitiesUpdated = dataSyncEvents.on('activities-updated', async (data?: { year?: number; count?: number }) => {
-      console.log('🔔 [Calificaciones] Evento activities-updated recibido:', data);
-      
-      // Solo recargar si es para el año actual
-      if (data?.year && data.year !== selectedYear) {
-        return;
-      }
-      
-      try {
-        // Recargar actividades
-        if (isSQLConnected && getActivitiesByYear) {
-          const acts = await getActivitiesByYear(selectedYear);
-          if (Array.isArray(acts)) {
-            setActivitiesSQL(acts);
-            console.log(`✅ [Calificaciones] ${acts.length} actividades recargadas`);
-          }
-        }
-      } catch (e) {
-        console.error('❌ [Calificaciones] Error al recargar actividades:', e);
-      }
-    });
-
-    return () => {
-      console.log('👋 [Calificaciones] Desuscrito de eventos de actualización');
-      unsubscribeGradesUpdated();
-      unsubscribeActivitiesUpdated();
-    };
-  }, [selectedYear, isSQLConnected, getGradesByYear, getActivitiesByYear]);
 
   // Función para sincronizar calificaciones desde tareas/comentarios del profesor
   const syncTaskGrades = () => {
@@ -2341,9 +2177,19 @@ export default function GradesPage() {
   }, [comboSectionId, allowed.sections, levelFilter, sections, courseById, cascadeCourseId, cascadeSectionId, user]);
 
   const subjectOptions: Option[] = useMemo(() => {
+    console.log(`🔍 [subjectOptions] Computing...`, {
+      visibleSectionIdsCount: visibleSectionIds.size,
+      teacherAssignmentsCount: teacherAssignments.length,
+      activitiesSQLCount: activitiesSQL.length,
+      gradesCount: grades.length,
+      userRole: user?.role
+    });
+    
     const opts: Option[] = [{ value: 'all', label: translate('allSubjects') || 'Todas las asignaturas' }];
     const targetSectionIds = new Set<string>([...visibleSectionIds]);
     const nameSet = new Set<string>();
+    
+    // 1) Intentar desde teacherAssignments (fuente principal)
     teacherAssignments.forEach(a => {
       if (!a || !a.sectionId) return;
       if (!targetSectionIds.has(String(a.sectionId))) return;
@@ -2355,7 +2201,10 @@ export default function GradesPage() {
       const names: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
       names.forEach(n => { if (n) nameSet.add(String(n)); });
     });
-    // Incluir asignaturas detectadas desde actividades SQL para secciones visibles
+    
+    console.log(`📝 [subjectOptions] Subjects from teacherAssignments:`, Array.from(nameSet));
+    
+    // 2) Incluir asignaturas detectadas desde actividades SQL para secciones visibles
     if (isSQLConnected && Array.isArray(activitiesSQL) && activitiesSQL.length) {
       const subjectNameFromId = (sid?: string | number) => {
         if (!sid) return 'General';
@@ -2375,8 +2224,103 @@ export default function GradesPage() {
         const name = String(a.subjectName || subjectNameFromId(a.subjectId) || 'General');
         if (name) nameSet.add(name);
       });
+      
+      console.log(`📝 [subjectOptions] Subjects after activitiesSQL:`, Array.from(nameSet));
     }
+    
+    // 🆕 3) FALLBACK CRUCIAL: Si no hay subjects aún, extraerlos desde las calificaciones existentes
+    // Esto es vital cuando se hace carga masiva sin crear teacher-assignments
+    if (nameSet.size === 0 && grades.length > 0) {
+      console.log(`🔄 [subjectOptions] No subjects found, extracting from grades...`);
+      console.log(`📊 [subjectOptions] Sample grades to analyze:`, grades.slice(0, 3).map(g => ({
+        title: g.title,
+        subjectId: g.subjectId,
+        sectionId: g.sectionId
+      })));
+      
+      grades.forEach(g => {
+        // Filtrar por secciones visibles
+        const gSecId = g?.sectionId ? String(g.sectionId) : null;
+        if (!gSecId || !targetSectionIds.has(gSecId)) return;
+        
+        // En modo profesor, solo sus calificaciones
+        if (user?.role === 'teacher') {
+          // Las calificaciones no tienen teacherId, así que no podemos filtrar aquí
+          // Mejor confiar en que si hay calificaciones, el profesor debe verlas
+        }
+        
+        // ESTRATEGIA 1: Extraer desde subjectId (puede ser un ID normalizado o el nombre directo)
+        if (g.subjectId) {
+          const subjIdStr = String(g.subjectId).trim();
+          
+          // Si subjectId parece ser un ID numérico, buscar en el catálogo
+          if (subjIdStr.match(/^\d+$/)) {
+            const found = subjects.find(su => String(su.id) === subjIdStr);
+            if (found?.name) {
+              console.log(`✅ Found subject from catalog: ${found.name} (id: ${subjIdStr})`);
+              nameSet.add(found.name);
+              return;
+            }
+          }
+          
+          // Si subjectId es un ID normalizado tipo "lenguaje-y-comunicacion", buscar coincidencia normalizada
+          const normalizeForMatch = (s: string) => s.toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]/g, '');
+          
+          const normalizedSubjId = normalizeForMatch(subjIdStr);
+          const foundByNormalized = subjects.find(su => 
+            normalizeForMatch(su.name) === normalizedSubjId || 
+            normalizeForMatch(String(su.id)) === normalizedSubjId
+          );
+          
+          if (foundByNormalized?.name) {
+            console.log(`✅ Found subject by normalized match: ${foundByNormalized.name} (normalized: ${normalizedSubjId})`);
+            nameSet.add(foundByNormalized.name);
+            return;
+          }
+          
+          // Si no encontramos coincidencia pero parece ser un nombre (más de 3 chars, no solo números/guiones)
+          if (subjIdStr.length >= 4 && subjIdStr.match(/[a-záéíóúñ]/i)) {
+            console.log(`📝 Using subjectId as subject name: ${subjIdStr}`);
+            nameSet.add(subjIdStr);
+            return;
+          }
+        }
+        
+        // ESTRATEGIA 2: Extraer desde el título de la calificación
+        // Formato típico: "Matemática 2025-03-15" o "Lenguaje y Comunicación 2025-03-15"
+        if (g.title) {
+          // Quitar la fecha del final si existe (formato YYYY-MM-DD)
+          let titleClean = g.title.replace(/\s*\d{4}-\d{2}-\d{2}\s*$/, '').trim();
+          
+          // Quitar palabras como TAREA, PRUEBA, EVALUACION del final
+          titleClean = titleClean.replace(/\s*(tarea|prueba|evaluacion|evaluación)\s*$/i, '').trim();
+          
+          // Si quedó algo con longitud razonable, usarlo
+          if (titleClean.length >= 4 && titleClean.length <= 50) {
+            // Verificar si coincide con alguna asignatura del catálogo (case insensitive)
+            const matchInCatalog = subjects.find(su => 
+              su.name.toLowerCase() === titleClean.toLowerCase()
+            );
+            
+            if (matchInCatalog) {
+              console.log(`✅ Found subject from title in catalog: ${matchInCatalog.name}`);
+              nameSet.add(matchInCatalog.name);
+            } else {
+              console.log(`📝 Using title as subject name: ${titleClean}`);
+              nameSet.add(titleClean);
+            }
+          }
+        }
+      });
+      
+      console.log(`📝 [subjectOptions] Subjects extracted from grades:`, Array.from(nameSet));
+    }
+    
     let names = Array.from(nameSet);
+    
     // Profesor: no hacer fallback a catálogo global; solo mostrar sus asignaturas asignadas
     if (user?.role === 'teacher') {
       // mantener únicamente las asignadas; si no hay, se mostrará solo la opción "Todas"
@@ -2387,14 +2331,19 @@ export default function GradesPage() {
       }
       // En estudiante mantenemos 'all' pero si hay solo su sección y nombres presentes, no agregamos nada más
     } else {
+      // Admin: si aún no hay subjects, usar catálogo global
       if (names.length === 0) {
+        console.log(`🔄 [subjectOptions] Using global subjects catalog`);
         names = Array.from(new Set(subjects.map(su => su.name)));
       }
     }
+    
     names.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
     names.forEach(n => opts.push({ value: n, label: n }));
+    
+    console.log(`✅ [subjectOptions] Final subjects:`, names);
     return opts;
-  }, [translate, visibleSectionIds, teacherAssignments, user, allowed.subjects, subjects, isSQLConnected, activitiesSQL]);
+  }, [translate, visibleSectionIds, teacherAssignments, user, allowed.subjects, subjects, isSQLConnected, activitiesSQL, grades]);
 
   // Niveles permitidos para el profesor según sus secciones activas
   const teacherLevelsAllowed = useMemo(() => {

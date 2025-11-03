@@ -1104,7 +1104,7 @@ export default function UserManagement() {
                             <Badge variant="secondary" className="text-xs bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-900 dark:text-blue-200 dark:border-blue-700">
                               {courseName} - {sectionName}
                             </Badge>
-                            {!student.isActive && (
+                            {student.isActive === false && (
                               <Badge variant="destructive" className="text-xs">
                                 {translate('statusInactive') || 'Inactivo'}
                               </Badge>
@@ -1193,7 +1193,7 @@ export default function UserManagement() {
                 {translate('statusUnassigned') || 'No asignado'}
                             </Badge>
                           )}
-                          {!teacher.isActive && (
+                          {teacher.isActive === false && (
                             <Badge variant="destructive" className="text-xs">
                               {translate('statusInactive') || 'Inactivo'}
                             </Badge>

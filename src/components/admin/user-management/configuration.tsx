@@ -1723,6 +1723,8 @@ export default function Configuration() {
   };
   // (Estados principales definidos al inicio para disponibilidad en handlers previos)
   const [showResetDialog, setShowResetDialog] = useState(false);
+  // ✅ Confirmación para botón Reiniciar Sistema en Configuración
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   // Worker para importación de asistencia
   const attendanceWorkerRef = useRef<Worker | null>(null);
   // Diálogo de resumen al completar importación de asistencia
@@ -4091,6 +4093,43 @@ export default function Configuration() {
         throw new Error(`Faltan campos requeridos en el Excel: ${missingFields.join(', ')}`);
       }
 
+      // Normalización de asignaturas: aceptar abreviaturas (MAT, LEN, HIS, CNT) o nombres completos y mapear a nombre oficial
+      const availableSubjectsAll = getAllAvailableSubjects();
+      const normalizeKey = (s: string) => String(s || '')
+        .toLowerCase()
+        .normalize('NFD').replace(/([\u0300-\u036f])/g, '')
+        .replace(/[\u00ba\u00b0]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const abbrToName = new Map<string, string>();
+      const nameToName = new Map<string, string>();
+      const normNameToName = new Map<string, string>();
+      availableSubjectsAll.forEach(s => {
+        if ((s as any).abbreviation) abbrToName.set(String((s as any).abbreviation).toLowerCase(), s.name);
+        nameToName.set(s.name.toLowerCase(), s.name);
+        normNameToName.set(normalizeKey(s.name), s.name);
+      });
+      const subjectSynonyms: Record<string, string> = {
+        mat: 'mat', matematica: 'mat', matematicas: 'mat', 'matemáticas': 'mat',
+        len: 'len', leng: 'len', lenguaje: 'len', lengua: 'len',
+        his: 'his', hist: 'his', histo: 'his', historia: 'his',
+        cnt: 'cnt', cn: 'cnt', ciencias: 'cnt', 'ciencias naturales': 'cnt',
+        ing: 'ing', ingles: 'ing', 'inglés': 'ing',
+        efi: 'efi', 'educacion fisica': 'efi', 'educación física': 'efi', 'ed fisica': 'efi',
+        mus: 'mus', musica: 'mus', 'música': 'mus',
+        art: 'art', artes: 'art', 'artes visuales': 'art',
+        tec: 'tec', tecnologia: 'tec', 'tecnología': 'tec',
+        rel: 'rel', religion: 'rel', 'religión': 'rel'
+      };
+      const parseSubjectName = (val: string): string => {
+        const key = normalizeKey(val);
+        const mapped = subjectSynonyms[key] || key;
+        if (abbrToName.has(mapped)) return abbrToName.get(mapped)!;
+        if (nameToName.has(mapped)) return nameToName.get(mapped)!;
+        if (normNameToName.has(mapped)) return normNameToName.get(mapped)!;
+        return '';
+      };
+
       // Procesar filas y agrupar por usuario (para consolidar materias)
       const createdUsers = {
         admins: 0,
@@ -4170,13 +4209,16 @@ export default function Configuration() {
             console.log(`📝 [CARGA EXCEL] Username auto-generado para ${userData.name}: ${username}`);
           }
 
-          // Obtener materias de esta fila
-          const subjectsInRow = String(userData.subjects || '')
+          // Obtener materias de esta fila y normalizar a nombres oficiales
+          const rawSubjectsArr = String(userData.subjects || '')
             .replace(/\r/g, '')
             .replace(/\n/g, '')
             .split(',')
             .map(s => s.trim())
-            .filter(s => s.length > 0); // ✅ Filtrar strings vacíos
+            .filter(s => s.length > 0);
+          const subjectsInRow = rawSubjectsArr
+            .map(parseSubjectName)
+            .filter(Boolean); // ✅ nombres oficiales (coinciden con catálogo de asignaturas)
 
           // Verificar si ya procesamos este usuario (para consolidar materias)
           const userKey = `${username}_${userData.course}_${userData.section}`;
@@ -4290,6 +4332,41 @@ export default function Configuration() {
         const courseByName = new Map<string, any>(courses.map((c: any) => [normalize(c.name), c] as const));
         const sectionsByCourse = new Map<string, any[]>(courses.map((c: any) => [String(c.id), sections.filter((s: any) => String(s.courseId) === String(c.id))]));
 
+        // Mapeo de abreviaturas/sinónimos a nombres de asignatura canónicos
+        const availableSubjectsAll = getAllAvailableSubjects();
+        const abbrToName = new Map<string, string>();
+        const nameToName = new Map<string, string>();
+        const normNameToName = new Map<string, string>();
+        availableSubjectsAll.forEach(s => {
+          if (s.abbreviation) abbrToName.set(String(s.abbreviation).toLowerCase(), s.name);
+          nameToName.set(s.name.toLowerCase(), s.name);
+          normNameToName.set(normalize(s.name), s.name);
+        });
+        const subjectSynonyms: Record<string, string> = {
+          mat: 'mat', matematica: 'mat', matematicas: 'mat', 'matemáticas': 'mat',
+          len: 'len', leng: 'len', lenguaje: 'len', lengua: 'len',
+          his: 'his', hist: 'his', histo: 'his', historia: 'his',
+          cnt: 'cnt', cn: 'cnt', ciencias: 'cnt', 'ciencias naturales': 'cnt',
+          ing: 'ing', ingles: 'ing', 'inglés': 'ing',
+          efi: 'efi', 'educacion fisica': 'efi', 'educación física': 'efi', 'ed fisica': 'efi',
+          mus: 'mus', musica: 'mus', 'música': 'mus',
+          art: 'art', artes: 'art', 'artes visuales': 'art',
+          tec: 'tec', tecnologia: 'tec', 'tecnología': 'tec',
+          rel: 'rel', religion: 'rel', 'religión': 'rel'
+        };
+        const mapRawSubjectsToNames = (arr: any): string[] => {
+          if (!Array.isArray(arr)) return [];
+          const result: string[] = [];
+          for (const raw of arr) {
+            const key = normalize(String(raw || ''));
+            if (!key) continue;
+            const mappedKey = (subjectSynonyms as any)[key] || key;
+            const name = abbrToName.get(mappedKey) || nameToName.get(mappedKey) || normNameToName.get(mappedKey) || '';
+            if (name && !result.includes(name)) result.push(name);
+          }
+          return result;
+        };
+
         // Construir colecciones por año a partir de los usuarios globales importados
         const studentsYear: any[] = [];
         const teachersYear: any[] = [];
@@ -4331,6 +4408,12 @@ export default function Configuration() {
               });
             }
           } else if (role === 'teacher' || role === 'profesor') {
+            // Normalizar materias del profesor a nombres canónicos (p.ej., MAT → Matemáticas)
+            const rawSubjects = Array.isArray((u as any).selectedSubjects)
+              ? (u as any).selectedSubjects
+              : (Array.isArray((u as any).subjects) ? (u as any).subjects : []);
+            const normalizedSubjects = mapRawSubjectsToNames(rawSubjects);
+
             const teacherRec = {
               id: u.id,
               username: u.username,
@@ -4338,7 +4421,9 @@ export default function Configuration() {
               displayName: u.displayName || u.name,
               email: u.email || '',
               role: 'teacher',
-              assignedSections: u.assignedSections || []
+              assignedSections: u.assignedSections || [],
+              // Guardar materias normalizadas para que coincidan con UI (Assignments)
+              selectedSubjects: normalizedSubjects
             };
             teachersYear.push(teacherRec);
           }
@@ -4363,6 +4448,60 @@ export default function Configuration() {
         try { EducationAutomation.recalculateSectionCounts(translate, year); } catch {}
         try { window.dispatchEvent(new CustomEvent('usersChanged', { detail: { year, source: 'bulk-users-excel' } })); } catch {}
         try { window.dispatchEvent(new CustomEvent('sectionsChanged', { detail: { year } })); } catch {}
+
+        // ✅ Auto-crear asignaciones de profesores tras importar usuarios (fallback)
+        try {
+          const coursesNow: any[] = LocalStorageManager.getCoursesForYear(year) || [];
+          const sectionsNow: any[] = LocalStorageManager.getSectionsForYear(year) || [];
+          const teachersNow: any[] = LocalStorageManager.getTeachersForYear(year) || teachersYear || [];
+          let teacherAssignments: any[] = LocalStorageManager.getTeacherAssignmentsForYear(year) || [];
+
+          const hasAssignment = (a: any[], teacherId: string, sectionId: string, subjectName?: string) =>
+            a.some(x => String(x.teacherId) === String(teacherId) && String(x.sectionId) === String(sectionId) && String(x.subjectName || '') === String(subjectName || ''));
+
+          let createdAssignments = 0;
+          for (const t of teachersNow) {
+            const subjects: string[] = Array.isArray(t?.selectedSubjects) ? t.selectedSubjects : [];
+            if (!subjects || subjects.length === 0) continue; // sin materias no hay qué asignar
+
+            // Si el profesor ya tiene secciones asignadas, rellenar solo esas; si no, todas las secciones
+            const targetSections = Array.isArray(t.assignedSections) && t.assignedSections.length > 0
+              ? sectionsNow.filter((s: any) => (t.assignedSections as any[]).includes(s.id))
+              : sectionsNow;
+
+            for (const sec of targetSections) {
+              const course = coursesNow.find((c: any) => String(c.id) === String(sec.courseId));
+              if (!course) continue;
+              for (const subjectName of subjects) {
+                if (!hasAssignment(teacherAssignments, t.id, sec.id, subjectName)) {
+                  teacherAssignments.push({
+                    id: `ta-${t.id}-${sec.id}-${subjectName}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                    teacherId: t.id,
+                    teacherUsername: t.username,
+                    courseId: course.id,
+                    sectionId: sec.id,
+                    subjectName,
+                    isActive: true,
+                    createdAt: new Date().toISOString(),
+                    source: 'bulk-users-fallback'
+                  });
+                  createdAssignments++;
+                }
+              }
+              // Mantener assignedSections sincronizado
+              if (!Array.isArray(t.assignedSections)) t.assignedSections = [];
+              if (!t.assignedSections.includes(sec.id)) t.assignedSections.push(sec.id);
+            }
+          }
+
+          if (createdAssignments > 0) {
+            LocalStorageManager.setTeachersForYear(year, teachersNow);
+            LocalStorageManager.setTeacherAssignmentsForYear(year, teacherAssignments);
+            try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'bulk-users-auto', created: createdAssignments, year } })); } catch {}
+          }
+        } catch (autoErr) {
+          console.warn('⚠️ [CARGA EXCEL] No se pudo auto-crear asignaciones tras la carga de usuarios:', autoErr);
+        }
       } catch (syncErr) {
         console.warn('⚠️ [CARGA EXCEL] No se pudo sincronizar colecciones por año:', syncErr);
       }
@@ -6374,6 +6513,58 @@ export default function Configuration() {
         console.warn('[BULK IMPORT][AUTO] No se pudo completar la automatización post-carga:', e);
       }
 
+      // Fallback: si el Excel NO especificó curso/sección pero sí materias de profesores,
+      // crear asignaciones para TODAS las secciones del año seleccionado evitando duplicados.
+      try {
+        const coursesNow: any[] = LocalStorageManager.getCoursesForYear(selectedYear) || [];
+        const sectionsNow: any[] = LocalStorageManager.getSectionsForYear(selectedYear) || [];
+        const teachersNow: any[] = LocalStorageManager.getTeachersForYear(selectedYear) || teachers || [];
+        let createdInFallback = 0;
+
+        for (const t of teachersNow) {
+          const subjects: string[] = Array.isArray(t?.selectedSubjects) ? t.selectedSubjects : [];
+          if (!subjects || subjects.length === 0) continue; // sin materias no hay qué asignar
+
+          // Si ya tiene assignedSections, solo rellenamos faltantes; si no, asignamos a todas las secciones
+          const targetSections = Array.isArray(t.assignedSections) && t.assignedSections.length > 0
+            ? sectionsNow.filter((s: any) => t.assignedSections.includes(s.id))
+            : sectionsNow;
+
+          for (const sec of targetSections) {
+            const course = coursesNow.find((c: any) => c.id === sec.courseId);
+            if (!course) continue;
+            for (const subjectName of subjects) {
+              if (!hasAssignment(teacherAssignments, t.id, sec.id, subjectName)) {
+                teacherAssignments.push({
+                  id: `ta-${t.id}-${sec.id}-${subjectName}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                  teacherId: t.id,
+                  teacherUsername: t.username,
+                  courseId: course.id,
+                  sectionId: sec.id,
+                  subjectName,
+                  isActive: true,
+                  createdAt: new Date().toISOString()
+                });
+                createdTeacherAssignments++;
+                createdInFallback++;
+              }
+            }
+            // mantener assignedSections sincronizado
+            if (!Array.isArray(t.assignedSections)) t.assignedSections = [];
+            if (!t.assignedSections.includes(sec.id)) t.assignedSections.push(sec.id);
+          }
+        }
+
+        if (createdInFallback > 0) {
+          // Persistir y notificar si creamos algo en el fallback
+          LocalStorageManager.setTeachersForYear(selectedYear, teachersNow);
+          LocalStorageManager.setTeacherAssignmentsForYear(selectedYear, teacherAssignments);
+          try { window.dispatchEvent(new CustomEvent('teacherAssignmentsChanged', { detail: { action: 'bulk-import-excel-fallback', created: createdInFallback } })); } catch {}
+        }
+      } catch (e) {
+        console.warn('[BULK IMPORT][FALLBACK] No se pudieron crear asignaciones globales:', e);
+      }
+
   // Notificar a otros módulos (antes del toast) para refrescar vistas
       try {
         window.dispatchEvent(new CustomEvent('usersUpdated', { detail: { action: 'bulk-import-excel', students: createdStudents, teachers: createdTeachers, admins: createdAdmins } }));
@@ -6529,440 +6720,210 @@ export default function Configuration() {
   const resetAllData = async () => {
     try {
       // Mostrar ventana de progreso
-      const STEP_TOTAL = 13;
+      const STEP_TOTAL = 6; // Simplificado a 6 pasos claros
       setShowResetProgressModal(true);
       setResetSystemProgress({ phase: t('configResetStarting', 'Iniciando reinicio…'), current: 0, total: STEP_TOTAL });
+      
       // Helper: avanzar un paso con mensaje
       const advance = async (phase: string) => {
-        setResetSystemProgress(prev => ({ phase, current: Math.min(prev.current + 1, STEP_TOTAL), total: STEP_TOTAL }));
-        await new Promise(res => setTimeout(res, 50)); // ceder al render
+        setResetSystemProgress(prev => ({ 
+          phase, 
+          current: Math.min(prev.current + 1, STEP_TOTAL), 
+          total: STEP_TOTAL 
+        }));
+        await new Promise(res => setTimeout(res, 100)); // dar tiempo al render
       };
-      // Helper: actualizar únicamente el texto de fase (subprogreso)
-      const updatePhase = async (phase: string) => {
-        setResetSystemProgress(prev => ({ ...prev, phase }));
-        await new Promise(res => setTimeout(res, 0));
-      };
-      const yieldUI = async () => { await new Promise(res => setTimeout(res, 0)); };
 
       // Cerrar diálogo de confirmación si estaba abierto
       try { setShowResetDialog(false); } catch {}
+      
+      console.log('🗑️ [RESET] Iniciando eliminación completa del sistema...');
 
-      // 1) Limpiar SQL (IndexedDB/Supabase) antes que localStorage
+      // 1) Limpiar SQL/Firebase (calificaciones y asistencia)
+      await advance(t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…'));
       try {
-  await advance(t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…'));
-        // Calificaciones + actividades
+        // Timeout de 10 segundos para cada operación SQL
+        const sqlTimeout = (promise: Promise<any>) => {
+          return Promise.race([
+            promise,
+            new Promise((_, reject) => 
+              setTimeout(() => reject(new Error('SQL operation timeout')), 10000)
+            )
+          ]);
+        };
+        
         if (clearAllSQLData) {
-          // Intentar obtener progreso desde el limpiador si lo soporta
-          try {
-            const maybeProgress = (p: number, total?: number) => {
-              if (p && total) {
-                updatePhase(`${t('configResetPhaseSQL', 'Limpiando Base de Datos (SQL)…')} ${p}/${total}`);
-              }
-            };
-            const res = await (clearAllSQLData as unknown as (...args: any[]) => any)(maybeProgress);
-            if (res && typeof res === 'object' && 'total' in res) {
-              console.log('🗑️ SQL clean result:', res);
-            }
-          } catch (e) {
-            console.warn('clearAllSQLData sin progreso granular, usando espera estándar:', e);
-            await clearAllSQLData();
-          }
-          await yieldUI();
+          console.log('🗑️ [RESET] Limpiando calificaciones SQL...');
+          await sqlTimeout(clearAllSQLData()).catch(err => 
+            console.warn('⚠️ [RESET] Timeout/error limpiando calificaciones:', err)
+          );
         }
-        // Asistencia (si el hook lo soporta)
+        
         if (typeof clearAllAttendance === 'function') {
-          try {
-            await clearAllAttendance();
-          } finally {
-            await yieldUI();
-          }
-        } else {
-          // Fallback: si el backend tiene método directo
-          try { if ((__sqlDatabase as any).clearAllAttendance) await (__sqlDatabase as any).clearAllAttendance(); } catch (e) { console.warn('No se pudo limpiar asistencia SQL global:', e); }
+          console.log('🗑️ [RESET] Limpiando asistencia SQL...');
+          await sqlTimeout(clearAllAttendance()).catch(err => 
+            console.warn('⚠️ [RESET] Timeout/error limpiando asistencia:', err)
+          );
         }
-        // También intentar limpiar todas las actividades explícitamente si backend lo soporta (ya lo hicimos via clearAllSQLData)
+        
+        console.log('✅ [RESET] Limpieza SQL completada (o saltada por timeout)');
       } catch (e) {
-        console.warn('Advertencia: no se pudo limpiar por completo la base SQL antes del reset:', e);
+        console.warn('⚠️ [RESET] Error limpiando SQL (continuando):', e);
       }
 
-  await advance(t('configResetPhaseMainKeys', 'Eliminando datos principales…'));
-      // Helper: remove base key and any chunked artifacts (__parts, __where, __part_N)
-      const removeLargeArtifacts = (baseKey: string) => {
-        try { localStorage.removeItem(baseKey); } catch {}
-        try { localStorage.removeItem(baseKey + '__parts'); } catch {}
-        try { localStorage.removeItem(baseKey + '__where'); } catch {}
-        try {
-          let i = 0;
-          while (localStorage.getItem(baseKey + '__part_' + i) !== null) {
-            try { localStorage.removeItem(baseKey + '__part_' + i); } catch {}
-            i++;
-          }
-        } catch {}
-      };
-
-      // Clear all main data (mostrar subprogreso)
+      // 2) Limpiar todas las claves de localStorage
+      await advance(t('configResetPhaseMainKeys', 'Eliminando todos los datos locales…'));
+      console.log('🗑️ [RESET] Limpiando localStorage...');
+      
       try {
-        const mainKeys = [
-          'smart-student-courses',
-          'smart-student-sections',
-          'smart-student-subjects',
-          'smart-student-students',
-          'smart-student-teachers',
-          'smart-student-assignments',
-          'smart-student-config'
-        ];
-        for (let i = 0; i < mainKeys.length; i++) {
-          const k = mainKeys[i];
-          await updatePhase(`${t('configResetPhaseMainKeys', 'Eliminando datos principales…')} ${i + 1}/${mainKeys.length}`);
-          try { localStorage.removeItem(k); } catch {}
-          await yieldUI();
-        }
-      } catch {}
-
-  await advance(t('configResetPhaseAdditional', 'Eliminando datos adicionales…'));
-      // Clear additional data (nuevo)
-      try {
-        const addKeys = [
-          'smart-student-administrators',
-          'smart-student-teacher-assignments',
-          'smart-student-communications',
-          'smart-student-semesters',
-          'smart-student-attendance-capacity',
-          'smart-student-auth',
-          'smart-student-user',
-          'smart-student-current-user',
-          'smart-student-chat-messages',
-          'admin-selected-year'
-        ];
-        for (let i = 0; i < addKeys.length; i++) {
-          await updatePhase(`${t('configResetPhaseAdditional', 'Eliminando datos adicionales…')} ${i + 1}/${addKeys.length}`);
-          try { localStorage.removeItem(addKeys[i]); } catch {}
-          await yieldUI();
-        }
-      } catch {}
-
-  await advance(t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…'));
-      // Also clear legacy data
-      localStorage.removeItem('smart-student-users');
-      localStorage.removeItem('smart-student-tasks');
-      localStorage.removeItem('smart-student-task-notifications');
-      localStorage.removeItem('smart-student-task-comments');
-  localStorage.removeItem('smart-student-evaluations');
-  localStorage.removeItem('smart-student-evaluation-results');
-  LocalStorageManager.clearAttendance();
-  // Borrar resúmenes de asistencia por año (local y session) para evitar métricas obsoletas
-  try {
-        const summaryKeys: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && /^smart-student-attendance-summary-\d{4}$/.test(k)) summaryKeys.push(k);
-        }
-        for (let i = 0; i < summaryKeys.length; i++) {
-          await updatePhase(`${t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…')} ${i + 1}/${summaryKeys.length}`);
-          const k = summaryKeys[i];
-          try { localStorage.removeItem(k); } catch {}
-          await yieldUI();
-        }
-        // También limpiar en sessionStorage si existiera
-        const sKeys: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (k && /^smart-student-attendance-summary-\d{4}$/.test(k)) sKeys.push(k);
-        }
-        for (let i = 0; i < sKeys.length; i++) {
-          await updatePhase(`${t('configResetPhaseLegacy', 'Eliminando datos legacy y resúmenes de asistencia…')} ${i + 1 + (summaryKeys.length)}/${summaryKeys.length + sKeys.length}`);
-          const k = sKeys[i];
-          try { sessionStorage.removeItem(k); } catch {}
-          await yieldUI();
-        }
-      } catch (e) {
-        console.warn('No se pudieron limpiar resúmenes de asistencia:', e);
-      }
-
-  await advance(t('configResetPhaseTests', 'Eliminando datos de pruebas…'));
-      // NUEVO: Eliminar datos de pruebas (tests) y calificaciones de pruebas
-      try {
-        const testsRemoval: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (!k) continue;
-          if (k === 'smart-student-tests' || k.startsWith('smart-student-tests_') || k.startsWith('smart-student-test-reviews_')) {
-            testsRemoval.push(k);
-          }
-        }
-        for (let i = 0; i < testsRemoval.length; i++) {
-          await updatePhase(`${t('configResetPhaseTests', 'Eliminando datos de pruebas…')} ${i + 1}/${testsRemoval.length}`);
-          const k = testsRemoval[i];
-          try { localStorage.removeItem(k); } catch {}
-          await yieldUI();
-        }
-        // grades base key
-        localStorage.removeItem('smart-student-test-grades');
-      } catch (e) {
-        console.warn('No se pudieron limpiar datos de pruebas:', e);
-      }
-
-  await advance(t('configResetPhaseSubmissions', 'Eliminando envíos y calificaciones históricas…'));
-      // NUEVO: Eliminar envíos y calificaciones (tareas/entregas históricas utilizadas por herramientas previas)
-      try {
-        ['smart-student-submissions', 'smart-student-grades', 'smart-student-teacher-feedback'].forEach(k => {
-          try { localStorage.removeItem(k); } catch {}
-        });
-      } catch (e) {
-        console.warn('No se pudieron limpiar claves de envíos/calificaciones:', e);
-      }
-
-  await advance(t('configResetPhaseSlides', 'Eliminando presentaciones…'));
-      // ✅ NUEVO: Eliminar presentaciones por usuario (todas las claves smart-student-slides-*)
-      try {
-        const toRemove: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith('smart-student-slides-')) toRemove.push(k);
-        }
-        for (let i = 0; i < toRemove.length; i++) {
-          await updatePhase(`${t('configResetPhaseSlides', 'Eliminando presentaciones…')} ${i + 1}/${toRemove.length}`);
-          try { localStorage.removeItem(toRemove[i]); } catch {}
-          await yieldUI();
-        }
-      } catch (e) {
-        console.warn('No se pudieron limpiar presentaciones por usuario:', e);
-      }
-
-  await advance(t('configResetPhaseCalendar', 'Eliminando configuraciones de calendario…'));
-      // ✅ NUEVO: Eliminar todas las configuraciones de calendario admin
-      try {
+        // Recolectar TODAS las claves relacionadas con smart-student
         const keysToRemove: string[] = [];
         for (let i = 0; i < localStorage.length; i++) {
           const key = localStorage.key(i);
-          if (key && key.startsWith('admin-calendar-')) {
+          if (key && (
+            key.startsWith('smart-student-') || 
+            key.startsWith('admin-') ||
+            key.includes('smart-') ||
+            key.includes('test-grades') ||
+            key.includes('attendance')
+          )) {
             keysToRemove.push(key);
           }
         }
-        for (let i = 0; i < keysToRemove.length; i++) {
-          await updatePhase(`${t('configResetPhaseCalendar', 'Eliminando configuraciones de calendario…')} ${i + 1}/${keysToRemove.length}`);
-          try { localStorage.removeItem(keysToRemove[i]); } catch {}
-          await yieldUI();
-        }
-      } catch (e) {
-        console.warn('No se pudieron limpiar las configuraciones del calendario admin:', e);
-      }
-
-  await advance(t('configResetPhaseYearly', 'Eliminando colecciones por año…'));
-      // ✅ NUEVO: Eliminar colecciones por año (YYYY) para cursos, secciones, materias, usuarios, asignaciones y calificaciones
-      try {
-  const yearKeysPattern = /^(smart-student-(?:courses|sections|subjects|students|teachers|teacher-assignments|student-assignments|test-grades|attendance))-\d{4}$/;
-        const toRemoveYear: string[] = [];
-        // Recolectar claves base por año y sus artefactos chunked
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (!k) continue;
-          if (yearKeysPattern.test(k)) {
-            toRemoveYear.push(k);
-            const parts = [`${k}__parts`, `${k}__where`, `${k}__meta`];
-            parts.forEach(p => { if (localStorage.getItem(p) !== null) toRemoveYear.push(p); });
-            let idx = 0;
-            while (localStorage.getItem(`${k}__part_${idx}`) !== null) {
-              toRemoveYear.push(`${k}__part_${idx}`);
-              idx++;
-            }
-            idx = 0;
-            while (localStorage.getItem(`${k}__shard_${idx}`) !== null) {
-              toRemoveYear.push(`${k}__shard_${idx}`);
-              idx++;
-            }
-          }
-        }
-        for (let i = 0; i < toRemoveYear.length; i++) {
-          await updatePhase(`${t('configResetPhaseYearly', 'Eliminando colecciones por año…')} ${i + 1}/${toRemoveYear.length}`);
-          const k = toRemoveYear[i];
-          try { localStorage.removeItem(k); } catch {}
-          await yieldUI();
+        
+        console.log(`🗑️ [RESET] Encontradas ${keysToRemove.length} claves para eliminar`);
+        
+        // Eliminar en lotes para no congelar la UI
+        const BATCH_SIZE = 50;
+        for (let i = 0; i < keysToRemove.length; i += BATCH_SIZE) {
+          const batch = keysToRemove.slice(i, Math.min(i + BATCH_SIZE, keysToRemove.length));
+          batch.forEach(key => {
+            try { localStorage.removeItem(key); } catch {}
+          });
+          await new Promise(res => setTimeout(res, 10)); // yield
         }
         
-        // También limpiar sessionStorage para calificaciones por año
+        console.log(`✅ [RESET] ${keysToRemove.length} claves eliminadas de localStorage`);
+      } catch (e) {
+        console.error('❌ [RESET] Error limpiando localStorage:', e);
+      }
+
+      // 3) Limpiar sessionStorage
+      await advance(t('configResetPhaseAdditional', 'Limpiando datos de sesión…'));
+      console.log('🗑️ [RESET] Limpiando sessionStorage...');
+      
+      try {
         const sessionKeysToRemove: string[] = [];
         for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (!k) continue;
-          if (yearKeysPattern.test(k) || k.includes('test-grades')) {
-            sessionKeysToRemove.push(k);
-            // También sus metadatos y shards
-            const parts = [`${k}__meta`, `${k}__parts`, `${k}__where`];
-            parts.forEach(p => { if (sessionStorage.getItem(p) !== null) sessionKeysToRemove.push(p); });
-            let idx = 0;
-            while (sessionStorage.getItem(`${k}__shard_${idx}`) !== null) {
-              sessionKeysToRemove.push(`${k}__shard_${idx}`);
-              idx++;
-            }
+          const key = sessionStorage.key(i);
+          if (key && (
+            key.startsWith('smart-student-') || 
+            key.startsWith('admin-') ||
+            key.includes('test-grades') ||
+            key.includes('attendance')
+          )) {
+            sessionKeysToRemove.push(key);
           }
         }
-        for (let i = 0; i < sessionKeysToRemove.length; i++) {
-          await updatePhase(`${t('configResetPhaseYearly', 'Eliminando colecciones por año…')} ${i + 1 + toRemoveYear.length}/${toRemoveYear.length + sessionKeysToRemove.length}`);
-          const k = sessionKeysToRemove[i];
-          try { sessionStorage.removeItem(k); } catch {}
-          await yieldUI();
-        }
+        
+        sessionKeysToRemove.forEach(key => {
+          try { sessionStorage.removeItem(key); } catch {}
+        });
+        
+        console.log(`✅ [RESET] ${sessionKeysToRemove.length} claves eliminadas de sessionStorage`);
       } catch (e) {
-        console.warn('No se pudieron limpiar las claves por año:', e);
+        console.error('❌ [RESET] Error limpiando sessionStorage:', e);
       }
 
-  await advance(t('configResetPhaseArtifacts', 'Eliminando artefactos fragmentados…'));
-      // NUEVO: Asegurar limpieza de artefactos chunked de claves principales
+      // 4) Limpiar artefactos chunked específicos
+      await advance(t('configResetPhaseLegacy', 'Limpiando fragmentos de datos…'));
+      console.log('🗑️ [RESET] Limpiando artefactos chunked...');
+      
       try {
-        [
-          'smart-student-courses',
-          'smart-student-sections',
-          'smart-student-subjects',
-          'smart-student-students',
-          'smart-student-teachers',
-          'smart-student-assignments',
-          'smart-student-teacher-assignments',
-          'smart-student-users',
-          'smart-student-tasks',
-          'smart-student-task-notifications',
-          'smart-student-task-comments',
-          'smart-student-evaluations',
-          'smart-student-evaluation-results',
-          'smart-student-submissions',
-          'smart-student-grades',
-          'smart-student-teacher-feedback',
-          'smart-student-tests',
-          'smart-student-test-grades',
-          'smart-student-communications'
-        ].forEach(removeLargeArtifacts);
-        // Asistencia (global y por año)
-        removeLargeArtifacts('smart-student-attendance');
+        // Eliminar metadatos y partes de almacenamiento chunked
+        const patterns = ['__parts', '__where', '__meta', '__part_', '__shard_'];
+        const chunkedKeys: string[] = [];
+        
         for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (!k) continue;
-          if (/^smart-student-attendance-\d{4}$/.test(k)) removeLargeArtifacts(k);
+          const key = localStorage.key(i);
+          if (key && patterns.some(p => key.includes(p))) {
+            chunkedKeys.push(key);
+          }
         }
+        
+        chunkedKeys.forEach(key => {
+          try { localStorage.removeItem(key); } catch {}
+        });
+        
+        console.log(`✅ [RESET] ${chunkedKeys.length} artefactos chunked eliminados`);
       } catch (e) {
-        console.warn('No se pudieron limpiar artefactos chunked:', e);
+        console.error('❌ [RESET] Error limpiando artefactos:', e);
       }
 
-  await advance(t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…'));
-      // LIMPIEZA EXHAUSTIVA: Eliminar TODAS las claves que contengan test-grades, calificaciones o cualquier resto
-      try {
-        const allKeysToRemove: string[] = [];
-        // Recopilar todas las claves de localStorage que contengan patrones relacionados
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (!k) continue;
-          if (k.includes('test-grades') || 
-              k.includes('smart-student-grades') ||
-              k.includes('smart-student-attendance') ||
-              k.includes('smart-student-') ||
-              k.includes('admin-selected-') ||
-              k.includes('smart-config') ||
-              k.includes('smart-') ||
-              k.startsWith('smart-student-')) {
-            allKeysToRemove.push(k);
-          }
-        }
-        
-        // ✅ OPTIMIZACIÓN: Eliminar en lotes pequeños para no congelar la UI
-        const DELETE_BATCH_SIZE = 20;
-        for (let i = 0; i < allKeysToRemove.length; i += DELETE_BATCH_SIZE) {
-          const batch = allKeysToRemove.slice(i, Math.min(i + DELETE_BATCH_SIZE, allKeysToRemove.length));
-          
-          await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1}/${allKeysToRemove.length}`);
-          
-          // Eliminar batch actual
-          for (const k of batch) {
-            try { 
-              localStorage.removeItem(k); 
-              console.log(`Eliminada clave: ${k}`);
-            } catch (e) { 
-              console.warn(`No se pudo eliminar ${k}:`, e); 
-            }
-          }
-          
-          // ✅ Liberar event loop cada batch
-          await yieldUI();
-        }
-        
-        // También limpiar sessionStorage completamente de claves relacionadas
-        const sessionKeysToRemove: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (!k) continue;
-          
-          if (k.includes('smart-student-') || 
-              k.includes('test-grades') || 
-              k.includes('admin-') ||
-              k.includes('stats-') ||
-              k.includes('smart-')) {
-            sessionKeysToRemove.push(k);
-          }
-        }
-        
-        // ✅ Eliminar sessionStorage en lotes
-        for (let i = 0; i < sessionKeysToRemove.length; i += DELETE_BATCH_SIZE) {
-          const batch = sessionKeysToRemove.slice(i, Math.min(i + DELETE_BATCH_SIZE, sessionKeysToRemove.length));
-          
-          await updatePhase(`${t('configResetPhaseDeepClean', 'Limpieza exhaustiva final…')} ${i + 1 + allKeysToRemove.length}/${allKeysToRemove.length + sessionKeysToRemove.length}`);
-          
-          // Eliminar batch
-          for (const k of batch) {
-            try { 
-              sessionStorage.removeItem(k); 
-              console.log(`Eliminada clave sessionStorage: ${k}`);
-            } catch (e) { 
-              console.warn(`No se pudo eliminar de sessionStorage ${k}:`, e); 
-            }
-          }
-          
-          // ✅ Liberar event loop cada batch
-          await yieldUI();
-        }
-        
-        console.log(`Limpieza exhaustiva completada: ${allKeysToRemove.length} claves de localStorage y ${sessionKeysToRemove.length} de sessionStorage eliminadas`);
-        
-      } catch (e) {
-        console.warn('Error en limpieza exhaustiva:', e);
-      }
-
+      // 5) Restaurar configuración base
       await advance(translate('configResetPhaseRestore') || 'Restaurando configuración base…');
-      toast({
-        title: t('systemReset', 'Reinicio del sistema'),
-        description: t('configDataDeletedDescription', 'Todos los datos locales y SQL han sido eliminados'),
-        variant: 'default'
-      });
-
-      // Reestablecer configuración base con maxStudentsPerSection=45 para futuros inicios
+      console.log('🗑️ [RESET] Restaurando configuración base...');
+      
       try {
-        LocalStorageManager.setConfig({
+        // Establecer configuración mínima para el próximo inicio
+        const baseConfig = {
           allowMultipleTeachersPerSubject: false,
           maxStudentsPerSection: 45,
           autoGenerateUsernames: true,
-          defaultPasswordLength: 8,
-          grading: getGradingConfig?.() || undefined
-        } as any);
-        // Forzar estado inicial: año 2025 seleccionado y estructura vacía
-        try {
-          localStorage.setItem('admin-selected-year', '2025');
-        } catch {}
-        try {
-          // Crear claves por año 2025 vacías para que aparezca en los selectores
-          LocalStorageManager.bootstrapYear(2025);
-        } catch {}
-      } catch {}
+          defaultPasswordLength: 8
+        };
+        localStorage.setItem('smart-student-config', JSON.stringify(baseConfig));
+        
+        // Establecer año por defecto
+        const currentYear = new Date().getFullYear();
+        localStorage.setItem('admin-selected-year', String(currentYear));
+        
+        console.log(`✅ [RESET] Configuración base restaurada para año ${currentYear}`);
+      } catch (e) {
+        console.warn('⚠️ [RESET] No se pudo restaurar configuración base:', e);
+      }
 
-  await advance(t('configResetPhaseReload', 'Reiniciando…'));
-      // Refresh page (pequeño delay para mostrar 100%)
-      setTimeout(() => {
-        window.location.reload();
-      }, 800);
+      // 6) Finalizar y recargar
+      await advance(t('configResetPhaseReload', 'Finalizando reinicio…'));
+      console.log('✅ [RESET] Eliminación completa finalizada');
+      
+      toast({
+        title: t('systemReset', 'Reinicio Completo'),
+        description: t('configDataDeletedDescription', 'Todos los datos han sido eliminados. La página se recargará.'),
+        variant: 'default'
+      });
+
+      // Dar tiempo a que el usuario vea el mensaje final
+      await new Promise(res => setTimeout(res, 1500));
+      
+      console.log('🔄 [RESET] Recargando página...');
+      
+      // Recargar la página
+      window.location.reload();
+      
     } catch (error) {
+      console.error('❌ [RESET] Error crítico durante el reinicio:', error);
       toast({
         title: translate('error') || 'Error',
-        description: translate('configResetSystemError') || 'No se pudo reiniciar el sistema',
+        description: translate('configResetSystemError') || 'No se pudo completar el reinicio del sistema',
         variant: 'destructive'
       });
       try { setShowResetProgressModal(false); } catch {}
     }
+  };
+  
+  // ✅ Exponer resetAllData en window para que el panel de usuarios pueda invocarlo
+  useEffect(() => {
+    (window as any).__resetAllDataHandler = resetAllData;
+    return () => {
+      delete (window as any).__resetAllDataHandler;
+    };
+  }, []);
+  
+  // ✅ Handler para el botón Reiniciar Sistema
+  const handleResetFromPanel = () => {
+    setShowResetConfirm(false);
+    resetAllData();
   };
 
   const regeneratePasswords = async () => {
@@ -8766,6 +8727,9 @@ export default function Configuration() {
         availableSubjects={availableSubjects}
   refreshUsers={refreshUsers}
   selectedYear={selectedYear}
+        showResetConfirm={showResetConfirm}
+        setShowResetConfirm={setShowResetConfirm}
+        handleResetFromPanel={handleResetFromPanel}
       />
     </div>
   );
@@ -8785,7 +8749,10 @@ function UserManagementSection({
   availableSections,
   availableSubjects,
   refreshUsers,
-  selectedYear
+  selectedYear,
+  showResetConfirm,
+  setShowResetConfirm,
+  handleResetFromPanel
 }: {
   showCreateUserDialog: boolean;
   setShowCreateUserDialog: (value: boolean) => void;
@@ -8800,6 +8767,9 @@ function UserManagementSection({
   availableSubjects: any[];
   refreshUsers: number;
   selectedYear: number;
+  showResetConfirm: boolean;
+  setShowResetConfirm: (value: boolean) => void;
+  handleResetFromPanel: () => void;
 }) {
   const { toast } = useToast();
   const { translate } = useLanguage();
@@ -8811,6 +8781,7 @@ function UserManagementSection({
   const [editingUser, setEditingUser] = useState<any>(null);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [userToDelete, setUserToDelete] = useState<any>(null);
+
 
   useEffect(() => {
     loadAllUsers();
@@ -9011,8 +8982,10 @@ function UserManagementSection({
     }
   };
 
+
   return (
-    <Card>
+    <div className="space-y-6">
+  <Card>
       <CardHeader>
         <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center justify-between">
           <div>
@@ -9243,6 +9216,87 @@ function UserManagementSection({
         />
       </CardContent>
     </Card>
+
+    {/* Reiniciar Sistema */}
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center">
+          <Trash2 className="w-5 h-5 mr-2 text-red-600" />
+          {translate('configResetSystemTitle') || 'Reiniciar Sistema'}
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="space-y-3">
+          <p className="text-sm text-muted-foreground">
+            {translate('configResetSystemDesc') || 'Elimina todos los datos del sistema (irreversible)'}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {translate('configResetSystemDescDetailed') || 'Esto eliminará permanentemente a todos los usuarios (estudiantes, profesores y administradores), toda la estructura académica (cursos, secciones y materias), todas las asignaciones, la configuración y los registros asociados a tareas/evaluaciones. Esta acción no se puede deshacer.'}
+          </p>
+          <div className="rounded-md border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 p-3">
+            <div className="text-sm font-semibold text-red-700 dark:text-red-300 mb-1">
+              {translate('configResetWarningTitle') || '¡Advertencia!'}
+            </div>
+            <div className="text-xs text-red-700/90 dark:text-red-300/90">
+              <div>{translate('configResetWarningText') || 'Esta acción eliminará permanentemente:'}</div>
+              <ul className="list-disc pl-5 mt-1 space-y-1">
+                <li>{translate('configResetWarningItem1') || 'Todos los usuarios (estudiantes y profesores)'}</li>
+                <li>{translate('configResetWarningItem2') || 'Toda la estructura académica (cursos, secciones, asignaturas)'}</li>
+                <li>{translate('configResetWarningGrades') || 'Calificaciones (todas las notas)'}</li>
+                <li>{translate('configResetWarningAttendance') || 'Asistencia completa'}</li>
+                <li>{translate('configResetWarningItem3') || 'Todas las asignaciones'}</li>
+                <li>{translate('configResetWarningItem4') || 'Toda la configuración personalizada'}</li>
+                <li>{translate('configResetWarningItem5') || 'Datos de tareas y evaluaciones existentes'}</li>
+              </ul>
+              <div className="mt-2">{translate('configResetCannotUndo') || 'Esta acción no se puede deshacer.'}</div>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <Button
+              onClick={() => setShowResetConfirm(true)}
+              className="bg-red-600 hover:bg-red-700 text-white"
+            >
+              <Trash2 className="w-4 h-4 mr-2" /> {translate('configResetButton') || 'Reiniciar'}
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+
+    {/* Confirmación Reinicio (local para este panel) */}
+    <AlertDialog open={showResetConfirm} onOpenChange={setShowResetConfirm}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{translate('configConfirmResetTitle') || 'Confirmar Reinicio del Sistema'}</AlertDialogTitle>
+          <AlertDialogDescription>
+            <div className="text-sm">
+              <div>{translate('configResetWarningText') || 'Esta acción eliminará permanentemente:'}</div>
+              <ul className="list-disc pl-5 mt-1 space-y-1">
+                <li>{translate('configResetWarningItem1') || 'Todos los usuarios (estudiantes y profesores)'}</li>
+                <li>{translate('configResetWarningItem2') || 'Toda la estructura académica (cursos, secciones, asignaturas)'}</li>
+                <li>{translate('configResetWarningGrades') || 'Calificaciones (todas las notas)'}</li>
+                <li>{translate('configResetWarningAttendance') || 'Asistencia completa'}</li>
+                <li>{translate('configResetWarningItem3') || 'Todas las asignaciones'}</li>
+                <li>{translate('configResetWarningItem4') || 'Toda la configuración personalizada'}</li>
+                <li>{translate('configResetWarningItem5') || 'Datos de tareas y evaluaciones existentes'}</li>
+              </ul>
+              <div className="mt-2 font-medium text-red-700 dark:text-red-300">{translate('configResetCannotUndo') || 'Esta acción no se puede deshacer.'}</div>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{translate('configCancelButton') || 'Cancelar'}</AlertDialogCancel>
+          <AlertDialogAction
+            className="bg-red-600 hover:bg-red-700 text-white"
+            onClick={handleResetFromPanel}
+          >
+            {translate('configConfirmResetButton') || 'Sí, reiniciar sistema'}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+
+    </div>
   );
 }
 
