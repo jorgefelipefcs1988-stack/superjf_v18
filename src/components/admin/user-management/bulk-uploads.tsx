@@ -74,10 +74,12 @@ export default function BulkUploads() {
     uploadActivitiesToSQL,
     deleteGradesByYear: deleteSQLByYear,
     deleteAllGrades: deleteAllSQLGrades,
+    clearAllSQLData,
     resetProgress,
     resetDeleteProgress,
     countGradesByYear,
     countAllGrades,
+    checkConnection,
   } = useGradesSQL();
 
   const {
@@ -97,6 +99,8 @@ export default function BulkUploads() {
 
   // Estados locales
   const [dbProvider, setDbProvider] = useState<string>('');
+  const isFirebaseMode = dbProvider === 'firebase';
+  const isIDBMode = dbProvider === 'idb';
   const [firebaseYearCountOverride, setFirebaseYearCountOverride] = useState<number | null>(null);
   const [firebaseTotalOverride, setFirebaseTotalOverride] = useState<number | null>(null);
   const [showDeleteSQLProgress, setShowDeleteSQLProgress] = useState(false);
@@ -110,6 +114,8 @@ export default function BulkUploads() {
   // Detectar proveedor de BD
   useEffect(() => {
     setDbProvider(getCurrentProvider());
+    // Forzar verificación de conexión (especialmente en IndexedDB)
+    try { void checkConnection(); } catch {}
     
     // 📖 CARGAR contadores desde localStorage inmediatamente (sin esperar consultas)
     try {
@@ -855,13 +861,105 @@ export default function BulkUploads() {
         }
       }
       
-      // Modo SQL local - no implementado en esta versión simplificada
-      toast({
-        title: t('sqlModeNotAvailable', 'Modo SQL no disponible'),
-        description: t('useFirebaseMode', 'Por favor, habilita Firebase en la configuración'),
-        variant: 'destructive'
-      });
-      setShowSQLModal(false);
+      // Modo SQL / IndexedDB: parsear CSV en cliente y enviar a hook
+      console.log('🗄️ SQL/IndexedDB habilitado - Procesando CSV en cliente');
+      try {
+        // Asegurar conexión mínima
+        try { await checkConnection(); } catch {}
+
+        const text = await file.text();
+        const { headers, rows } = parseCSVforSQL(text);
+        console.log('📄 CSV leído para SQL:', { headers, sample: rows.slice(0, 2) });
+
+        // Ayudantes locales
+        const toId = (s: string | null | undefined): string | null => {
+          if (!s) return null;
+          return String(s).toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-z0-9_\-]/g, '');
+        };
+        const parseDate = (input: string): Date | null => {
+          const s = String(input || '').trim();
+          if (!s) return null;
+          const t = s.replaceAll('.', '/').replaceAll('-', '/');
+          const ymd = /^\d{4}\/\d{1,2}\/\d{1,2}$/;
+          const dmy = /^\d{1,2}\/\d{1,2}\/\d{4}$/;
+          let iso = '';
+          if (ymd.test(t)) iso = t.replaceAll('/', '-');
+          else if (dmy.test(t)) {
+            const [d, m, y] = t.split('/');
+            iso = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+          } else {
+            const d = new Date(s);
+            if (!isNaN(d.getTime())) return d; else return null;
+          }
+          const d = new Date(iso);
+          return isNaN(d.getTime()) ? null : d;
+        };
+        const parseScore = (v: string): number | null => {
+          if (v == null) return null;
+          const n = Number(String(v).replace(',', '.'));
+          return Number.isFinite(n) ? n : null;
+        };
+
+        // Mapear filas a GradeRecord[]
+        const list: any[] = [];
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i] as any;
+          const nombre = r['nombre'] || r['student'] || r['studentname'] || '';
+          const rut = r['rut'] || r['studentid'] || r['id'] || '';
+          const curso = r['curso'] || r['course'] || r['courseid'] || '';
+          const seccion = r['seccion'] || r['section'] || r['sectionid'] || '';
+          const asignatura = r['asignatura'] || r['subject'] || r['subjectid'] || '';
+          const tipoStr = (r['tipo'] || r['type'] || 'evaluacion').toString().toLowerCase();
+          const notaStr = r['nota'] || r['score'] || '';
+          const fechaStr = r['fecha'] || r['gradedat'] || r['date'] || '';
+
+          if (!nombre || !rut || !curso || !notaStr || !fechaStr) continue;
+          const score = parseScore(notaStr);
+          const date = parseDate(fechaStr);
+          if (score == null || !date) continue;
+          const type = ['tarea', 'prueba', 'evaluacion'].includes(tipoStr) ? (tipoStr as any) : 'evaluacion';
+
+          const courseId = toId(curso);
+          const sectionId = toId(seccion);
+          const subjectId = asignatura ? toId(asignatura) : null;
+          const testId = toId(`${subjectId || 'general'}_${type}_${date.getTime()}`)!;
+          const id = toId(`${rut}_${courseId}_${testId}`)!;
+          const iso = date.toISOString();
+          const nowIso = new Date().toISOString();
+
+          list.push({
+            id,
+            testId,
+            studentId: String(rut),
+            studentName: String(nombre),
+            score: Number(score),
+            courseId,
+            sectionId,
+            subjectId,
+            title: `${asignatura || 'Evaluación'} ${iso.slice(0,10)}`,
+            gradedAt: iso,
+            year: selectedYear,
+            type,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        if (list.length === 0) {
+          throw new Error(t('noValidRows', 'No se encontraron filas válidas en el CSV'));
+        }
+
+        console.log(`🧮 Registros construidos para SQL: ${list.length}`);
+        const ok = await uploadGradesToSQL(list as any);
+        if (ok) {
+          toast({ title: t('uploadComplete', 'Carga completada'), description: `${list.length} registros`, variant: 'default' });
+        }
+      } catch (err: any) {
+        console.error('❌ Error en modo SQL:', err);
+        toast({ title: t('sqlUploadError', 'Error en carga SQL'), description: err?.message || 'CSV inválido', variant: 'destructive' });
+      } finally {
+        setShowSQLModal(false);
+      }
       
     } catch (e: any) {
       console.error('❌ Error en carga SQL:', e);
@@ -933,7 +1031,9 @@ export default function BulkUploads() {
           <CardHeader>
             <CardTitle className="flex items-center w-full">
               <Database className="w-5 h-5 mr-2" />
-              {t('configBulkTasksEvaluationsTitle', 'Carga masiva: Calificaciones (SQL)')}
+              {isFirebaseMode
+                ? t('configBulkTasksEvaluationsTitleFirebase', 'Carga masiva: Calificaciones (Firebase)')
+                : t('configBulkTasksEvaluationsTitle', 'Carga masiva: Calificaciones (SQL)')}
               <span
                 className={`ml-auto text-[10px] font-semibold px-2 py-1 rounded border ${
                   dbProvider === 'firebase'
@@ -957,10 +1057,15 @@ export default function BulkUploads() {
           <CardContent>
             <div className="p-4 border rounded-lg flex flex-col h-full">
               <p className="text-sm text-muted-foreground mb-3">
-                {t(
-                  'configBulkTasksEvaluationsDesc',
-                  '🗄️ Registra calificaciones directamente en la base de datos SQL. Ventana con focus permanente, logs y cronómetro hasta completar la carga.'
-                )}
+                {isFirebaseMode
+                  ? t(
+                      'configBulkTasksEvaluationsDescFirebase',
+                      '🔥 Registra calificaciones directamente en Firebase (Firestore). Monitoreo en tiempo real y actualización automática de contadores.'
+                    )
+                  : t(
+                      'configBulkTasksEvaluationsDesc',
+                      '🗄️ Registra calificaciones directamente en la base de datos SQL. Ventana con focus permanente, logs y cronómetro hasta completar la carga.'
+                    )}
               </p>
 
               {/* Aviso de migración SQL */}
@@ -968,15 +1073,31 @@ export default function BulkUploads() {
                 <div className="flex items-start gap-2">
                   <Database className="w-4 h-4 text-blue-600 flex-shrink-0 mt-0.5" />
                   <div>
-                    <p className="text-xs font-medium text-blue-700 dark:text-blue-300 mb-1">
-                      {t('sqlMigrationTitle', 'Migración SQL Completada')}
-                    </p>
-                    <p className="text-xs text-blue-600 dark:text-blue-400">
-                      {t(
-                        'sqlMigrationDesc',
-                        'Las calificaciones ahora se guardan en base de datos SQL para evitar límites de almacenamiento LocalStorage y mejorar el rendimiento.'
-                      )}
-                    </p>
+                    {isFirebaseMode ? (
+                      <>
+                        <p className="text-xs font-medium text-blue-700 dark:text-blue-300 mb-1">
+                          {t('firebaseModeTitle', 'Modo Firebase activo')}
+                        </p>
+                        <p className="text-xs text-blue-600 dark:text-blue-400">
+                          {t(
+                            'firebaseModeDesc',
+                            'Las calificaciones se guardan en Firestore y los contadores se consultan vía endpoints Admin con agregaciones count().'
+                          )}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-xs font-medium text-blue-700 dark:text-blue-300 mb-1">
+                          {t('sqlMigrationTitle', 'Migración SQL Completada')}
+                        </p>
+                        <p className="text-xs text-blue-600 dark:text-blue-400">
+                          {t(
+                            'sqlMigrationDesc',
+                            'Las calificaciones ahora se guardan en base de datos SQL para evitar límites de almacenamiento LocalStorage y mejorar el rendimiento.'
+                          )}
+                        </p>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -987,7 +1108,7 @@ export default function BulkUploads() {
                   <div className="flex items-center gap-2">
                     <GraduationCap className="w-4 h-4 text-emerald-600" />
                     <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                      {t('gradesCounter', 'Calificaciones en SQL')}
+                      {isFirebaseMode ? t('gradesCounterFirebase', 'Calificaciones en Firebase') : t('gradesCounter', 'Calificaciones en SQL')}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-xs">
@@ -1085,12 +1206,14 @@ export default function BulkUploads() {
                   <Button
                     onClick={() => document.getElementById('sql-grades-file')?.click()}
                     variant="outline"
-                    disabled={isSQLUploading || !isSQLConnected}
+                    disabled={isSQLUploading}
                     className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200"
-                    title={t('uploadToSQL', 'Subir Calificaciones a SQL')}
+                    title={isFirebaseMode ? t('uploadToFirebase', 'Subir Calificaciones a Firebase') : t('uploadToSQL', 'Subir Calificaciones a SQL')}
                   >
                     <Upload className="w-4 h-4 mr-2" />
-                    {isSQLUploading ? t('processing', 'Procesando...') : t('uploadToSQL', 'Subir a SQL')}
+                    {isSQLUploading
+                      ? t('processing', 'Procesando...')
+                      : (isFirebaseMode ? t('uploadToFirebaseShort', 'Subir a Firebase') : t('uploadToSQL', 'Subir a SQL'))}
                   </Button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
@@ -1107,9 +1230,9 @@ export default function BulkUploads() {
                     variant="outline"
                     disabled={isSQLUploading}
                     className="h-11 border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500 dark:text-red-300 dark:hover:bg-red-900/40 dark:hover:text-red-200"
-                    title="⚠️ Borrar TODAS las calificaciones de Firebase (todos los años)"
+                    title={isFirebaseMode ? '⚠️ Borrar TODAS las calificaciones de Firebase (todos los años)' : t('deleteSQLGrades', 'Borrar SQL')}
                   >
-                    <Trash2 className="w-4 h-4 mr-2" /> {t('deleteSQLGrades', 'Borrar SQL')}
+                    <Trash2 className="w-4 h-4 mr-2" /> {isFirebaseMode ? t('deleteFirebase', 'Borrar Firebase') : t('deleteSQLGrades', 'Borrar SQL/IDB')}
                   </Button>
                 </div>
 
@@ -1119,17 +1242,17 @@ export default function BulkUploads() {
                   <span>{t('sqlStatus', 'Estado')}: </span>
                   <span
                     className={
-                      dbProvider === 'firebase'
+                      isFirebaseMode
                         ? 'text-amber-600'
                         : isSQLConnected
                         ? 'text-green-600'
                         : 'text-red-600'
                     }
                   >
-                    {dbProvider === 'firebase'
+                    {isFirebaseMode
                       ? '🔥 Firebase + LocalStorage'
                       : isSQLConnected
-                      ? t('connected', '✅ SQL (Supabase)')
+                      ? (isIDBMode ? '✅ Local SQL (IndexedDB)' : t('connected', '✅ SQL (Supabase)'))
                       : t('disconnected', '❌ Desconectado')}
                   </span>
                   <span>• {t('year', 'Año')}: {selectedYear}</span>
@@ -1144,7 +1267,9 @@ export default function BulkUploads() {
           <CardHeader>
             <CardTitle className="flex items-center w-full">
               <Database className="w-5 h-5 mr-2" />
-              {t('configBulkAttendanceTitle', 'Carga masiva: Asistencia (SQL)')}
+              {isFirebaseMode
+                ? t('configBulkAttendanceTitleFirebase', 'Carga masiva: Asistencia (Firebase)')
+                : t('configBulkAttendanceTitle', 'Carga masiva: Asistencia (SQL)')}
               <span
                 className={`ml-auto text-[10px] font-semibold px-2 py-1 rounded border ${
                   dbProvider === 'firebase'
@@ -1161,7 +1286,7 @@ export default function BulkUploads() {
                     : t('sqlDisconnected', 'SQL Desconectado')
                 }
               >
-                {dbProvider === 'firebase' ? '🔥 Firebase + LS' : isAttendanceSQLConnected ? '✅ SQL' : '❌ SQL'}
+        {isFirebaseMode ? '🔥 Firebase + LS' : isAttendanceSQLConnected ? '✅ SQL' : '❌ SQL'}
               </span>
             </CardTitle>
           </CardHeader>
@@ -1198,7 +1323,7 @@ export default function BulkUploads() {
                   <div className="flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-emerald-600" />
                     <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                      {t('attendanceCounter', 'Asistencia en SQL')}
+                      {isFirebaseMode ? t('attendanceCounterFirebase', 'Asistencia en Firebase') : t('attendanceCounter', 'Asistencia en SQL')}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-xs">
@@ -1268,12 +1393,12 @@ export default function BulkUploads() {
                   <Button
                     onClick={() => document.getElementById('sql-attendance-file')?.click()}
                     variant="outline"
-                    disabled={isAttSQLUploading || !isAttendanceSQLConnected}
+                    disabled={isAttSQLUploading}
                     className="h-11 border-green-300 text-green-700 hover:bg-green-50 hover:text-green-800 dark:border-green-500 dark:text-green-300 dark:hover:bg-green-900/40 dark:hover:text-green-200"
-                    title={t('uploadToSQL', 'Subir Asistencia a SQL')}
+                    title={isFirebaseMode ? t('uploadToFirebase', 'Subir Asistencia a Firebase') : t('uploadToSQL', 'Subir Asistencia a SQL')}
                   >
                     <Upload className="w-4 h-4 mr-2" />
-                    {isAttSQLUploading ? t('processing', 'Procesando...') : t('uploadToSQL', 'Subir a SQL')}
+                    {isAttSQLUploading ? t('processing', 'Procesando...') : (isFirebaseMode ? t('uploadToFirebaseShort', 'Subir a Firebase') : t('uploadToSQL', 'Subir a SQL'))}
                   </Button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
@@ -1309,7 +1434,7 @@ export default function BulkUploads() {
                         : 'text-red-600'
                     }
                   >
-                    {dbProvider === 'firebase'
+                    {isFirebaseMode
                       ? '🔥 Firebase + LocalStorage'
                       : isAttendanceSQLConnected
                       ? t('connected', '✅ SQL (Supabase)')
@@ -1335,7 +1460,9 @@ export default function BulkUploads() {
               <div className="space-y-3 pt-3">
                 <div className="bg-red-50 dark:bg-red-950 border-2 border-red-300 dark:border-red-800 rounded-lg p-4">
                   <p className="text-sm font-semibold text-red-800 dark:text-red-200 mb-2">
-                    Esta acción eliminará TODAS las calificaciones almacenadas en Firebase:
+                    {isFirebaseMode
+                      ? 'Esta acción eliminará TODAS las calificaciones almacenadas en Firebase:'
+                      : 'Esta acción eliminará TODAS las calificaciones almacenadas localmente (IndexedDB):'}
                   </p>
                   <ul className="text-sm text-red-700 dark:text-red-300 space-y-1 list-disc list-inside">
                     <li>
@@ -1368,21 +1495,27 @@ export default function BulkUploads() {
                   setShowConfirmDeleteAllSQL(false);
                   setIsDeletingAllGrades(true);
                   setShowDeleteSQLProgress(true);
-                  console.log('🗑️ Iniciando eliminación total de Firebase...');
-                  const result = await deleteAllSQLGrades();
-                  if (result) {
-                    await getFirebaseCounters(selectedYear);
-                    toast({
-                      title: '✅ Eliminación Completada',
-                      description: `Todos los registros de Firebase han sido eliminados exitosamente.`,
-                      variant: 'default',
-                    });
+                  if (isFirebaseMode) {
+                    console.log('🗑️ Iniciando eliminación total de Firebase...');
+                    const result = await deleteAllSQLGrades();
+                    if (result) {
+                      await getFirebaseCounters(selectedYear);
+                      toast({ title: '✅ Eliminación Completada', description: 'Todos los registros de Firebase han sido eliminados exitosamente.', variant: 'default' });
+                    } else {
+                      toast({ title: '⚠️ Eliminación Incompleta', description: 'No se pudieron eliminar todos los registros. Revisa los logs.', variant: 'destructive' });
+                    }
                   } else {
-                    toast({
-                      title: '⚠️ Eliminación Incompleta',
-                      description: 'No se pudieron eliminar todos los registros. Revisa los logs.',
-                      variant: 'destructive',
-                    });
+                    console.log('🗑️ Iniciando limpieza total de SQL/IndexedDB...');
+                    try {
+                      const cleared = await clearAllSQLData();
+                      if (cleared) {
+                        toast({ title: '✅ Base local reiniciada', description: 'Se limpiaron todos los registros locales (IndexedDB).', variant: 'default' });
+                      } else {
+                        toast({ title: '⚠️ No se pudo limpiar', description: 'Revisa los permisos del navegador o vuelve a intentarlo.', variant: 'destructive' });
+                      }
+                    } catch (e) {
+                      toast({ title: '❌ Error', description: 'No se pudo limpiar la base local', variant: 'destructive' });
+                    }
                   }
                 } catch (e: any) {
                   console.error('❌ Error en eliminación total:', e);
@@ -1393,7 +1526,7 @@ export default function BulkUploads() {
                   });
                 } finally {
                   setTimeout(() => {
-                    getFirebaseCounters(selectedYear);
+                    if (isFirebaseMode) { getFirebaseCounters(selectedYear); } else { countAllGrades(); }
                   }, 500);
 
                   setTimeout(() => {

@@ -7,6 +7,7 @@ import { useLanguage } from '@/contexts/language-context';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { getHeaderBgClass, getHeaderBorderClass, getTitleTextClass, getBodyTextClass } from '@/lib/ui-colors';
 import { Badge } from '@/components/ui/badge';
+import { isFirebaseEnabled, getCurrentProvider } from '@/lib/sql-config';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useGradesSQL } from '@/hooks/useGradesSQL';
 // Virtualización (carga condicional para no romper SSR si no está instalado)
@@ -163,6 +164,8 @@ export default function GradesPage() {
   // Avisos de migración SQL
   const [sqlMigrating, setSqlMigrating] = useState<{ years: number[] } | null>(null);
   const [sqlMigratedInfo, setSqlMigratedInfo] = useState<{ years: number[]; totalInserted: number } | null>(null);
+  // Estado salud Firebase (para que el indicador verde signifique conexión real a Firebase)
+  const [firebaseHealthy, setFirebaseHealthy] = useState<boolean | null>(null);
   // Normalizador robusto para nombres de asignaturas (sin tildes ni puntuación)
   const normSubj = (s: any) => String(s || '')
     .normalize('NFD')
@@ -260,6 +263,28 @@ export default function GradesPage() {
     } catch {}
     return map;
   }, [grades]);
+
+  // Carga inicial
+  useEffect(() => {
+    // Verificar salud de Firebase (solo si está habilitado) para que el indicador verde signifique conexión real
+    const checkHealth = async () => {
+      try {
+        if (!isFirebaseEnabled()) { setFirebaseHealthy(false); return; }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        const res = await fetch('/api/firebase/health', { cache: 'no-store', signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) { setFirebaseHealthy(false); return; }
+        const data = await res.json().catch(() => ({}));
+        setFirebaseHealthy(Boolean(data?.ok));
+      } catch {
+        setFirebaseHealthy(false);
+      }
+    };
+    // Ejecutar una sola vez al montar
+    checkHealth();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Carga inicial
   useEffect(() => {
@@ -4377,16 +4402,29 @@ export default function GradesPage() {
                 </CardTitle>
                 {/* Filtro global de Año (versión destacada) */}
                 <div className="flex items-center gap-2 pt-1 md:pt-0">
-                  {/* Indicador simple: Luz verde = Conectado, Gris = Desconectado */}
-                  <div 
-                    className="flex items-center gap-1.5"
-                    title={isSQLConnected ? 'Conectado a la base de datos' : 'Sin conexión - Modo local'}
-                  >
-                    <div className={`w-2 h-2 rounded-full ${isSQLConnected ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
-                    <span className="text-[10px] text-gray-600 dark:text-gray-400">
-                      {isSQLConnected ? 'Activo' : 'Local'}
-                    </span>
-                  </div>
+                  {/* Indicador de conexión a base de datos */}
+                  {(() => {
+                    const useFB = isFirebaseEnabled();
+                    const provider = getCurrentProvider?.() as 'firebase' | 'supabase' | 'idb';
+                    const isGreen = useFB && firebaseHealthy === true;
+                    const isGray = !isGreen;
+                    const label = useFB
+                      ? (firebaseHealthy === true ? 'Activo' : 'Sin conexión')
+                      : (isSQLConnected
+                        ? 'Activo'
+                        : 'Local');
+                    const title = useFB
+                      ? (firebaseHealthy === true ? 'Conectado a Firebase' : 'Firebase habilitado, sin conexión')
+                      : (isSQLConnected
+                        ? (provider === 'supabase' ? 'Conectado a Supabase' : 'Conectado a SQL local (IndexedDB)')
+                        : 'Sin conexión - Modo local');
+                    return (
+                      <div className="flex items-center gap-1.5" title={title}>
+                        <div className={`w-2 h-2 rounded-full ${isGreen ? 'bg-green-500 animate-pulse' : (isGray ? 'bg-gray-400' : 'bg-gray-400')}`} />
+                        <span className="text-[10px] text-gray-600 dark:text-gray-400">{label}</span>
+                      </div>
+                    );
+                  })()}
                   <span className="hidden sm:inline-flex items-center gap-1 text-[10px] tracking-wide uppercase font-medium text-indigo-400 dark:text-indigo-300">
                     <Calendar className="h-3 w-3" /> {tr('year','Año')}
                   </span>
@@ -4799,9 +4837,10 @@ export default function GradesPage() {
 
         {/* Resultados: un cuadro (Card) separado por cada asignatura - permanecen en columna izquierda */}
         {(() => {
+          // 🔥 CAMBIO: Solo requiere nivel + curso + sección + semestre (asignatura y estudiante son opcionales)
           const minimalReady = !!cascadeSectionId && (semester === '1' || semester === '2');
           if (!minimalReady) {
-            return <Card className="mt-4"><CardContent><div className="text-muted-foreground text-sm">{tr('selectAllFiltersToSeeStudents','Selecciona nivel, curso, sección, asignatura y semestre para ver estudiantes')}</div></CardContent></Card>;
+            return <Card className="mt-4"><CardContent><div className="text-muted-foreground text-sm">{tr('selectAllFiltersToSeeStudents','Selecciona nivel, curso, sección y semestre para ver estudiantes')}</div></CardContent></Card>;
           }
           if (studentsInView.length === 0) {
             return <Card className="mt-4"><CardContent><div className="text-muted-foreground text-sm">{tr('noStudentsForFilters', 'Sin estudiantes para los filtros seleccionados')}</div></CardContent></Card>;
@@ -4915,21 +4954,15 @@ export default function GradesPage() {
                             
                             const nameOf = (g: any) => {
                               const found = subjects.find(su => String(su.id) === String(g.subjectId));
-                              return found?.name || (g.subjectId ? String(g.subjectId) : '');
+                              return found?.name || (g.subjectId ? String(g.subjectId) : (g as any).subject ? String((g as any).subject) : '');
                             };
-                            // Filtro por asignatura (si corresponde) usando comparación normalizada (ignora tildes/plural)
-                            const normName = (s?: string) => {
-                              const base = String(s || 'General')
-                                .normalize('NFD')
-                                .replace(/[\u0300-\u036f]/g, '')
-                                .toLowerCase()
-                                .replace(/\s+/g, ' ')
-                                .trim();
-                              return base.endsWith('s') ? base.slice(0, -1) : base;
-                            };
+                            // Filtro por asignatura (si corresponde) usando el canonizador robusto
+                            // Esto maneja tildes, guiones bajos, plurales y pequeñas variaciones de nombre
                             const listBySubject = listAll.filter(g => {
                               if (subjectFilter !== 'all') return true; // ya filtra arriba cuando hay subjectFilter
-                              return normName(nameOf(g)) === normName(subjName);
+                              const gCanon = canonicalSubject(nameOf(g));
+                              const targetCanon = canonicalSubject(subjName);
+                              return gCanon === targetCanon || nearEqual(gCanon, targetCanon);
                             });
                             // Alinear con N1..N10 según orden de tareas/evaluaciones/pruebas por asignatura+sección
                             const normSubj = (s?: string) => canonicalSubject(String(s || 'General'));

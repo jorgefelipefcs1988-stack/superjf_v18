@@ -13,6 +13,7 @@ import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { isFirebaseEnabled, getCurrentProvider } from '@/lib/sql-config';
 import { getAllAvailableSubjects } from '@/lib/subjects-colors';
 import { Progress } from '@/components/ui/progress';
 import { BarChart3, ClipboardList, FileCheck2, Users, Activity, TrendingUp, Clock, Download, ChevronDown, GraduationCap, UserCheck, CheckCircle2, ZoomIn, ZoomOut, Layers, RefreshCw } from 'lucide-react';
@@ -4769,6 +4770,29 @@ function useAdminKPIs(filters?: { level?: Level; courseId?: string; sectionId?: 
   const { isConnected: isGradesSQLConnected, getActivitiesByYear, getGradesByYear } = useGradesSQL();
   const [sqlActivitiesByYear, setSqlActivitiesByYear] = useState<Record<number, any[]>>({});
   const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
+
+  // Estado salud Firebase (para que el indicador verde signifique conexión real a Firebase)
+  const [firebaseHealthy, setFirebaseHealthy] = useState<boolean | null>(null);
+
+  // Verificar salud de Firebase al montar (solo si está habilitado)
+  useEffect(() => {
+    const checkHealth = async () => {
+      try {
+        if (!isFirebaseEnabled()) { setFirebaseHealthy(false); return; }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        const res = await fetch('/api/firebase/health', { cache: 'no-store', signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) { setFirebaseHealthy(false); return; }
+        const data = await res.json().catch(() => ({}));
+        setFirebaseHealthy(Boolean(data?.ok));
+      } catch {
+        setFirebaseHealthy(false);
+      }
+    };
+    checkHealth();
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     const y = filters?.year ?? new Date().getFullYear();
@@ -5995,6 +6019,10 @@ export default function TeacherStatisticsPage() {
   const { isConnected: isAttendanceSQLConnected, getAttendanceByYear } = useAttendanceSQL();
   const [sqlGradesByYear, setSqlGradesByYear] = useState<Record<number, any[]>>({});
   const [sqlAttendanceByYear, setSqlAttendanceByYear] = useState<Record<number, any[]>>({});
+
+  // Estado salud Firebase (para que el indicador verde signifique conexión real a Firebase)
+  const [firebaseHealthy, setFirebaseHealthy] = useState<boolean | null>(null);
+
   const { user } = useAuth();
   // Loader inicial para mejorar UX en cargas pesadas
   const hasShownLoaderRef = useRef(false);
@@ -8200,6 +8228,28 @@ Formato: Una línea por insight. Si hay datos completos: máximo 6 insights. Si 
                 {/* Dropdown de años eliminado según requerimiento */}
               </div>
             )}
+          {/* Indicador de backend activo (visible para todos) */}
+          {(() => {
+            const useFB = isFirebaseEnabled();
+            const provider = getCurrentProvider?.() as 'firebase' | 'supabase' | 'idb';
+            const isGreen = useFB && firebaseHealthy === true;
+            const label = useFB
+              ? (firebaseHealthy === true ? 'Activo • Firebase' : 'Firebase (sin conexión)')
+              : (isAttendanceSQLConnected
+                ? (provider === 'supabase' ? 'Activo • Supabase' : 'Activo • Local')
+                : 'Local');
+            const title = useFB
+              ? (firebaseHealthy === true ? 'Conectado a Firebase' : 'Firebase habilitado, sin conexión')
+              : (isAttendanceSQLConnected
+                ? (provider === 'supabase' ? 'Conectado a Supabase' : 'Conectado a SQL local (IndexedDB)')
+                : 'Sin conexión - Modo local');
+            return (
+              <div className="hidden sm:flex items-center gap-1.5" title={title}>
+                <div className={`w-2 h-2 rounded-full ${isGreen ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
+                <span className="text-[10px] text-gray-600 dark:text-gray-400">{label}</span>
+              </div>
+            );
+          })()}
           {user?.role === 'admin' && (
             <div className="hidden md:flex items-center gap-1 bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 rounded px-2 py-1 relative">
               {(['7d','30d','90d','all'] as Period[]).map(p => {

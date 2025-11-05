@@ -37,6 +37,19 @@ export async function GET(request: Request) {
         }
       }
 
+      // Admitir ruta de archivo desde variable de entorno
+      if (!credential && process.env.FIREBASE_SERVICE_ACCOUNT_FILE) {
+        try {
+          const filePath = process.env.FIREBASE_SERVICE_ACCOUNT_FILE;
+          const txt = await fs.readFile(filePath!, 'utf-8');
+          const sa = JSON.parse(txt);
+          credential = admin.credential.cert(sa);
+          projectId = sa.project_id;
+        } catch (e) {
+          // continuar con siguiente fallback
+        }
+      }
+
       if (!credential) {
         try {
           const credentialPath = path.join(process.cwd(), 'superjf1234-e9cbc-firebase-adminsdk-fbsvc-bb61d6f53d.json');

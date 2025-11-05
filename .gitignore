@@ -54,3 +54,5 @@ firebase-debug.log
 firestore-debug.log
 *firebase-adminsdk*.json
 .env
+firebase-service-account.json
+firebase-service-account-*.json

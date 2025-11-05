@@ -297,6 +297,21 @@ export async function POST(request: NextRequest) {
           }
         }
         
+        // Estrategia 1.5: Leer desde ruta de archivo especificada en env
+        if (!credential && process.env.FIREBASE_SERVICE_ACCOUNT_FILE) {
+          try {
+            const filePath = process.env.FIREBASE_SERVICE_ACCOUNT_FILE;
+            const fileTxt = await (await import('fs/promises')).readFile(filePath!, 'utf-8');
+            const serviceAccount = JSON.parse(fileTxt);
+            credential = admin.credential.cert(serviceAccount);
+            projectId = serviceAccount.project_id;
+            console.log('✅ Credenciales cargadas desde FIREBASE_SERVICE_ACCOUNT_FILE');
+            console.log('🔧 ProjectId detectado:', projectId);
+          } catch (e) {
+            console.error('❌ Error leyendo FIREBASE_SERVICE_ACCOUNT_FILE:', e);
+          }
+        }
+        
         // Estrategia 2: Leer desde archivo directo (fallback)
         if (!credential) {
           try {

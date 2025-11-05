@@ -23,6 +23,15 @@ async function initAdmin() {
         projectId = sa.project_id;
       } catch {}
     }
+    if (!credential && process.env.FIREBASE_SERVICE_ACCOUNT_FILE) {
+      try {
+        const filePath = process.env.FIREBASE_SERVICE_ACCOUNT_FILE;
+        const txt = await fs.readFile(filePath!, 'utf-8');
+        const sa = JSON.parse(txt);
+        credential = admin.credential.cert(sa);
+        projectId = sa.project_id;
+      } catch {}
+    }
     if (!credential) {
       try {
         const p = path.join(process.cwd(), 'superjf1234-e9cbc-firebase-adminsdk-fbsvc-211a5a809a.json');
