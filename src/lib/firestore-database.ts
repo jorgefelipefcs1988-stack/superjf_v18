@@ -212,22 +212,28 @@ export class FirestoreDatabaseService {
       const db = this.getDb();
       const allGrades: GradeRecord[] = [];
 
+      console.log(`🔍 [Firebase] Consultando calificaciones para año ${year}...`);
+
       // Camino rápido: consulta global por subcolección "grades" usando collectionGroup
       try {
         // Algunos documentos pueden tener year como número y otros como string.
         // Ejecutamos AMBAS consultas y combinamos resultados para evitar subcuentas.
         const results: any[] = [];
         try {
+          console.log(`🔍 [Firebase] Intentando consulta con year como número: ${year}`);
           const snapNum = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
+          console.log(`📊 [Firebase] Consulta con número retornó ${snapNum.size} documentos`);
           snapNum.forEach(d => results.push(d.data()));
-        } catch (e) {
-          // Silenciar error de permisos
+        } catch (e: any) {
+          console.warn(`⚠️ [Firebase] Error en consulta con year como número:`, e?.message);
         }
         try {
+          console.log(`🔍 [Firebase] Intentando consulta con year como string: "${year}"`);
           const snapStr = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
+          console.log(`📊 [Firebase] Consulta con string retornó ${snapStr.size} documentos`);
           snapStr.forEach(d => results.push(d.data()));
-        } catch (e) {
-          // Silenciar error de permisos
+        } catch (e: any) {
+          console.warn(`⚠️ [Firebase] Error en consulta con year como string:`, e?.message);
         }
 
         // Si obtuvimos resultados por collectionGroup, retornamos inmediatamente
@@ -241,17 +247,30 @@ export class FirestoreDatabaseService {
           const normalized = Array.from(byId.values()).map((g: any) => this.fromFirestoreGrade(g));
           normalized.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
           console.log(`✅ [Firebase] (CG) Total combinado: ${normalized.length} calificaciones para año ${year}`);
+          
+          // Log de muestra de datos
+          if (normalized.length > 0) {
+            console.log(`📋 [Firebase] Muestra de calificaciones (primeras 3):`, normalized.slice(0, 3).map(g => ({
+              studentName: g.studentName,
+              score: g.score,
+              courseId: g.courseId,
+              sectionId: g.sectionId,
+              subjectId: g.subjectId,
+              year: g.year
+            })));
+          }
+          
           return normalized as GradeRecord[];
         } else {
-          // Fallback sin log
+          console.warn(`⚠️ [Firebase] CollectionGroup no retornó resultados, intentando fallback...`);
         }
-      } catch (cgErr) {
-        // Fallback silencioso
+      } catch (cgErr: any) {
+        console.error(`❌ [Firebase] Error en collectionGroup query:`, cgErr?.message);
       }
 
       // Fallback: recorrer cursos y traer TODAS las calificaciones para inspección
       const coursesSnapshot = await getDocs(collection(db, 'courses'));
-      // console.log(`📚 Encontrados ${coursesSnapshot.size} cursos en Firebase`);
+      console.log(`📚 [Firebase] Encontrados ${coursesSnapshot.size} cursos en Firebase`);
       
       const allGradesRaw: any[] = []; // Para inspeccionar estructura
       
@@ -261,7 +280,7 @@ export class FirestoreDatabaseService {
         
         // Traer TODAS las calificaciones sin filtro para inspección
         const allGradesInCourse = await getDocs(gradesRef);
-        // console.log(`  📂 Curso ${courseId}: ${allGradesInCourse.size} calificaciones`);
+        console.log(`  📂 [Firebase] Curso ${courseId}: ${allGradesInCourse.size} calificaciones`);
         
         allGradesInCourse.forEach(d => {
           const data = d.data();
@@ -285,24 +304,206 @@ export class FirestoreDatabaseService {
       }
       
       // Log de diagnóstico de años encontrados
-      // if (allGradesRaw.length > 0) {
-      //   const yearsFound = new Set(allGradesRaw.map(g => g.year));
-      //   console.log(`🔍 [Firebase] Años encontrados en calificaciones:`, Array.from(yearsFound));
-      //   console.log(`🔍 [Firebase] Muestra de 3 calificaciones:`, allGradesRaw.slice(0, 3).map(g => ({
-      //     year: g.year,
-      //     typeofYear: typeof g.year,
-      //     studentId: g.studentId,
-      //     courseId: g.courseId,
-      //     sectionId: g.sectionId,
-      //     score: g.score
-      //   })));
-      // }
+      if (allGradesRaw.length > 0) {
+        const yearsFound = new Set(allGradesRaw.map(g => g.year));
+        console.log(`🔍 [Firebase] Años encontrados en calificaciones:`, Array.from(yearsFound));
+        console.log(`🔍 [Firebase] Muestra de 3 calificaciones RAW:`, allGradesRaw.slice(0, 3).map(g => ({
+          year: g.year,
+          typeofYear: typeof g.year,
+          studentId: g.studentId,
+          studentName: g.studentName,
+          courseId: g.courseId,
+          sectionId: g.sectionId,
+          subjectId: g.subjectId,
+          score: g.score
+        })));
+      }
       
       allGrades.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
-      // console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year} (de ${allGradesRaw.length} totales)`);
+      console.log(`✅ [Firebase] (Fallback) Total encontrado: ${allGrades.length} calificaciones para año ${year} (de ${allGradesRaw.length} totales)`);
+      
+      if (allGrades.length > 0) {
+        console.log(`📋 [Firebase] Muestra de calificaciones filtradas (primeras 3):`, allGrades.slice(0, 3).map(g => ({
+          studentName: g.studentName,
+          score: g.score,
+          courseId: g.courseId,
+          sectionId: g.sectionId,
+          subjectId: g.subjectId,
+          year: g.year
+        })));
+      }
+      
       return allGrades;
-    } catch (error) {
-      console.error('❌ [Firebase] Error obteniendo calificaciones:', error);
+    } catch (error: any) {
+      console.error('❌ [Firebase] Error obteniendo calificaciones:', error?.message || error);
+      return [];
+    }
+  }
+
+  /**
+   * 🔥 NUEVA: Obtiene calificaciones filtradas por curso y sección (OPTIMIZADO)
+   * Esta consulta reduce drásticamente la cantidad de datos transferidos
+   * NOTA: Como sectionId no está en los documentos, filtramos solo por year y subjectId en Firebase,
+   * y luego filtramos por sectionId en memoria
+   */
+  async getGradesByCourseAndSection(
+    courseId: string,
+    sectionId: string | null,
+    year: number,
+    subjectId?: string | null
+  ): Promise<GradeRecord[]> {
+    try {
+      const db = this.getDb();
+      console.log(`🔍 [Firebase] Consulta optimizada (collectionGroup)`, { courseId, sectionId, year, subjectId });
+
+      // Helper interno para estandarizar salida desde snapshots
+      const buildRecord = (d: any): GradeRecord => {
+        const data = d.data();
+        // Si el documento no incluye courseId, derivarlo desde el path: courses/{courseId}/grades/{id}
+        if (!data.courseId) {
+          try { data.courseId = d.ref?.parent?.parent?.id ?? data.courseId ?? null; } catch {}
+        }
+        return this.fromFirestoreGrade(data);
+      };
+
+      // 1) Intento principal (rápido): filtrar en Firebase por year + sectionId + subjectId y ordenar por gradedAt
+      //    Esto puede requerir un índice compuesto; si falla, activaremos un fallback sin índices.
+      try {
+        const constraints: QueryConstraint[] = [where('year', '==', year)];
+        const letter = sectionId && sectionId.length <= 2 ? String(sectionId).toLowerCase() : null;
+        if (letter) constraints.push(where('sectionId', '==', letter));
+        if (subjectId) constraints.push(where('subjectId', '==', subjectId));
+        constraints.push(orderBy('gradedAt', 'desc'));
+
+        const q = query(collectionGroup(db, 'grades'), ...constraints);
+        const snap = await getDocs(q);
+        const out: GradeRecord[] = snap.docs.map(buildRecord);
+
+        // Si no hubo resultados y la sección podría estar en mayúscula, reintentar sólo cambiando la letra
+        if (letter && out.length === 0) {
+          const qUpper = query(
+            collectionGroup(db, 'grades'),
+            where('year', '==', year),
+            where('sectionId', '==', letter.toUpperCase()),
+            ...(subjectId ? [where('subjectId', '==', subjectId)] : []),
+            orderBy('gradedAt', 'desc')
+          );
+          const snapUpper = await getDocs(qUpper);
+          snapUpper.forEach((d: any) => out.push(buildRecord(d)));
+        }
+
+        console.log(`✅ [Firebase] (CG) Retornadas ${out.length} calificaciones (consulta indexada si disponible)`);
+        return out;
+      } catch (idxErr: any) {
+        const msg = idxErr?.message || '';
+        const needsIndex = /requires an index/i.test(msg) || idxErr?.code === 'failed-precondition';
+        if (!needsIndex) throw idxErr; // Error real distinto a índice -> escalar al catch externo
+        console.warn('⚠️ [Firebase] Consulta optimizada requiere índice. Activando fallback sin índice...', msg);
+      }
+
+      // 2) Fallback sin índices: consultar SOLO por year (y por year como string), sin orderBy, y filtrar en memoria
+      const results: GradeRecord[] = [];
+      try {
+        const snapNum = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', year)));
+        snapNum.forEach((d: any) => results.push(buildRecord(d)));
+      } catch (e) {
+        console.warn('⚠️ [Firebase] Falló consulta por year numérico en fallback.');
+      }
+      try {
+        const snapStr = await getDocs(query(collectionGroup(db, 'grades'), where('year', '==', String(year))));
+        snapStr.forEach((d: any) => results.push(buildRecord(d)));
+      } catch (e) {
+        console.warn('⚠️ [Firebase] Falló consulta por year string en fallback.');
+      }
+
+      // Filtrado en memoria por sectionId (acepta minúscula/mayúscula) y subjectId, si fueron provistos
+      const letter = sectionId && sectionId.length <= 2 ? String(sectionId) : null;
+      let normalized = results.filter(r => {
+        const okSection = letter ? (r.sectionId === letter || r.sectionId === letter.toLowerCase() || r.sectionId === letter.toUpperCase()) : true;
+        const okSubject = subjectId ? r.subjectId === subjectId : true;
+        return okSection && okSubject;
+      });
+
+      // Si no obtuvimos nada y tenemos letra de sección, intentar fallback por sectionId únicamente (min y mayus)
+      if (normalized.length === 0 && letter) {
+        console.warn('⚠️ [Firebase] Fallback por year no arrojó resultados. Intentando por sectionId únicamente...');
+        try {
+          const s1 = await getDocs(query(collectionGroup(db, 'grades'), where('sectionId', '==', letter.toLowerCase())));
+          s1.forEach((d: any) => results.push(buildRecord(d)));
+        } catch {}
+        try {
+          const s2 = await getDocs(query(collectionGroup(db, 'grades'), where('sectionId', '==', letter.toUpperCase())));
+          s2.forEach((d: any) => results.push(buildRecord(d)));
+        } catch {}
+        normalized = results.filter(r => {
+          const okYear = Number(r.year) === Number(year) || String(r.year) === String(year);
+          const okSection = r.sectionId === letter || r.sectionId === letter.toLowerCase() || r.sectionId === letter.toUpperCase();
+          const okSubject = subjectId ? r.subjectId === subjectId : true;
+          return okYear && okSection && okSubject;
+        });
+      }
+
+      // Si aún así está vacío, intento C: muestreo limitado por gradedAt para filtrar en cliente
+      if (normalized.length === 0) {
+        console.warn('⚠️ [Firebase] Fallback por sectionId tampoco arrojó resultados. Intentando muestreo limitado por gradedAt...');
+        try {
+          const sampleSnap = await getDocs(query(collectionGroup(db, 'grades'), orderBy('gradedAt', 'desc'), limit(500)));
+          const sample: GradeRecord[] = sampleSnap.docs.map(buildRecord);
+          normalized = sample.filter(r => {
+            const okYear = Number(r.year) === Number(year) || String(r.year) === String(year);
+            const okSection = letter ? (r.sectionId === letter || r.sectionId === letter.toLowerCase() || r.sectionId === letter.toUpperCase()) : true;
+            const okSubject = subjectId ? r.subjectId === subjectId : true;
+            return okYear && okSection && okSubject;
+          });
+          console.log(`ℹ️ [Firebase] (Muestreo) Encontradas ${normalized.length} calificaciones tras muestreo`);
+        } catch (e) {
+          console.warn('⚠️ [Firebase] No se pudo realizar muestreo por gradedAt:', (e as any)?.message || e);
+        }
+      }
+
+      // Intento D (garantizado): recorrer cursos y leer subcolección grades por curso (sin collectionGroup)
+      if (normalized.length === 0) {
+        console.warn('⚠️ [Firebase] Activando Fallback final: escaneo por cursos/courses/*/grades (sin índices compuestos)');
+        const final: GradeRecord[] = [];
+        try {
+          const coursesSnapshot = await getDocs(collection(db, 'courses'));
+          console.log(`📚 [Firebase] (Fallback final) ${coursesSnapshot.size} cursos`);
+          for (const courseDoc of coursesSnapshot.docs) {
+            const courseKey = courseDoc.id;
+            try {
+              const gradesRef = collection(db, `courses/${courseKey}/grades`);
+              const snap = await getDocs(gradesRef); // sin filtros para evitar índices
+              snap.forEach((d: any) => {
+                const data = d.data();
+                if (!data.courseId) data.courseId = courseKey; // rellenar
+                const rec = this.fromFirestoreGrade(data);
+                // filtros en memoria
+                const okYear = Number(rec.year) === Number(year) || String(rec.year) === String(year);
+                if (!okYear) return;
+                const okSection = letter ? (rec.sectionId === letter || rec.sectionId === letter?.toLowerCase() || rec.sectionId === letter?.toUpperCase()) : true;
+                if (!okSection) return;
+                const okSubject = subjectId ? rec.subjectId === subjectId : true;
+                if (!okSubject) return;
+                final.push(rec);
+              });
+            } catch (perCourseErr) {
+              // Silenciar por permisos o colecciones inexistentes
+            }
+          }
+        } catch (scanErr) {
+          console.warn('⚠️ [Firebase] Fallback final por cursos falló:', (scanErr as any)?.message || scanErr);
+        }
+        final.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
+        console.log(`✅ [Firebase] (Fallback por cursos) Retornadas ${final.length} calificaciones`);
+        return final;
+      }
+
+      // Ordenar en cliente por gradedAt desc
+      normalized.sort((a, b) => new Date(b.gradedAt).getTime() - new Date(a.gradedAt).getTime());
+      console.log(`✅ [Firebase] (Fallback sin índice) Retornadas ${normalized.length} calificaciones`);
+      return normalized;
+    } catch (error: any) {
+      console.error('❌ [Firebase] Error en consulta optimizada:', error?.message || error);
       return [];
     }
   }

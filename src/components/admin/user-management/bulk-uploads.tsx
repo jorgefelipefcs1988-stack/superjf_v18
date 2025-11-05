@@ -110,14 +110,63 @@ export default function BulkUploads() {
   // Detectar proveedor de BD
   useEffect(() => {
     setDbProvider(getCurrentProvider());
+    
+    // 📖 CARGAR contadores desde localStorage inmediatamente (sin esperar consultas)
+    try {
+      const cachedTotal = localStorage.getItem('grade-counter-total');
+      if (cachedTotal) {
+        const total = Number(cachedTotal) || 0;
+        setFirebaseTotalOverride(total);
+        console.log(`📖 [BULK-UPLOADS] Contador total cargado desde localStorage: ${total}`);
+      }
+      
+      const currentYear = selectedYear;
+      const cachedYear = localStorage.getItem(`grade-counter-year-${currentYear}`);
+      if (cachedYear) {
+        const count = Number(cachedYear) || 0;
+        setFirebaseYearCountOverride(count);
+        console.log(`📖 [BULK-UPLOADS] Contador de año ${currentYear} cargado desde localStorage: ${count}`);
+      }
+    } catch (e) {
+      console.warn('⚠️ [BULK-UPLOADS] Error cargando contadores desde localStorage:', e);
+    }
   }, []);
 
   // Cargar contadores al montar y cuando cambie el año
   useEffect(() => {
-    if (isSQLConnected) {
-      countGradesByYear(selectedYear);
-      countAllGrades();
+    // 📖 Cargar desde localStorage PRIMERO (instantáneo)
+    try {
+      const cachedYear = localStorage.getItem(`grade-counter-year-${selectedYear}`);
+      if (cachedYear) {
+        const count = Number(cachedYear) || 0;
+        setFirebaseYearCountOverride(count);
+        console.log(`📖 [YEAR-CHANGE] Contador de año ${selectedYear} cargado desde localStorage: ${count}`);
+      }
+    } catch (e) {
+      console.warn('⚠️ Error cargando contador de año desde localStorage:', e);
     }
+    
+    // Luego actualizar desde BD (en segundo plano)
+    if (isSQLConnected) {
+      countGradesByYear(selectedYear).then((res) => {
+        if (res && res.count !== undefined) {
+          setFirebaseYearCountOverride(res.count);
+          console.log(`🔄 [YEAR-CHANGE] Contador de año ${selectedYear} actualizado desde BD: ${res.count}`);
+        }
+      }).catch(e => {
+        console.warn('⚠️ Error actualizando contador de año desde BD:', e);
+      });
+      
+      countAllGrades().then((res) => {
+        if (res && res.total !== undefined) {
+          setFirebaseTotalOverride(res.total);
+          console.log(`🔄 [YEAR-CHANGE] Contador total actualizado desde BD: ${res.total}`);
+        }
+      }).catch(e => {
+        console.warn('⚠️ Error actualizando contador total desde BD:', e);
+      });
+    }
+    
     if (isAttendanceSQLConnected) {
       countAttendanceByYear(selectedYear);
       countAllAttendance();
@@ -128,9 +177,45 @@ export default function BulkUploads() {
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (!document.hidden && isSQLConnected) {
-        console.log('🔄 Pestaña Carga Masiva visible - Recargando contadores automáticamente...');
-        countGradesByYear(selectedYear);
-        countAllGrades();
+        console.log('🔄 Pestaña Carga Masiva visible - Recargando contadores...');
+        
+        // 📖 Cargar desde localStorage PRIMERO (instantáneo)
+        try {
+          const cachedYear = localStorage.getItem(`grade-counter-year-${selectedYear}`);
+          if (cachedYear) {
+            const count = Number(cachedYear) || 0;
+            setFirebaseYearCountOverride(count);
+            console.log(`📖 [VISIBILITY] Contador de año ${selectedYear} cargado desde localStorage: ${count}`);
+          }
+          
+          const cachedTotal = localStorage.getItem('grade-counter-total');
+          if (cachedTotal) {
+            const total = Number(cachedTotal) || 0;
+            setFirebaseTotalOverride(total);
+            console.log(`📖 [VISIBILITY] Contador total cargado desde localStorage: ${total}`);
+          }
+        } catch (e) {
+          console.warn('⚠️ Error cargando contadores desde localStorage:', e);
+        }
+        
+        // Luego actualizar desde BD (en segundo plano)
+        countGradesByYear(selectedYear).then((res) => {
+          if (res && res.count !== undefined) {
+            setFirebaseYearCountOverride(res.count);
+            console.log(`🔄 [VISIBILITY] Contador de año actualizado desde BD: ${res.count}`);
+          }
+        }).catch(e => {
+          console.warn('⚠️ Error actualizando contador de año:', e);
+        });
+        
+        countAllGrades().then((res) => {
+          if (res && res.total !== undefined) {
+            setFirebaseTotalOverride(res.total);
+            console.log(`🔄 [VISIBILITY] Contador total actualizado desde BD: ${res.total}`);
+          }
+        }).catch(e => {
+          console.warn('⚠️ Error actualizando contador total:', e);
+        });
       }
       if (!document.hidden && isAttendanceSQLConnected) {
         countAttendanceByYear(selectedYear);
@@ -141,6 +226,27 @@ export default function BulkUploads() {
     // Recargar inmediatamente al montar
     if (isSQLConnected) {
       console.log('✅ Componente Carga Masiva montado - Cargando contadores iniciales...');
+      
+      // 📖 Cargar desde localStorage PRIMERO
+      try {
+        const cachedYear = localStorage.getItem(`grade-counter-year-${selectedYear}`);
+        if (cachedYear) {
+          const count = Number(cachedYear) || 0;
+          setFirebaseYearCountOverride(count);
+          console.log(`📖 [MOUNT] Contador de año ${selectedYear} cargado desde localStorage: ${count}`);
+        }
+        
+        const cachedTotal = localStorage.getItem('grade-counter-total');
+        if (cachedTotal) {
+          const total = Number(cachedTotal) || 0;
+          setFirebaseTotalOverride(total);
+          console.log(`📖 [MOUNT] Contador total cargado desde localStorage: ${total}`);
+        }
+      } catch (e) {
+        console.warn('⚠️ Error cargando contadores desde localStorage:', e);
+      }
+      
+      // Luego actualizar desde BD
       countGradesByYear(selectedYear);
       countAllGrades();
     }

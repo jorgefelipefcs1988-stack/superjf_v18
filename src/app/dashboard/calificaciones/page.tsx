@@ -86,7 +86,12 @@ export default function GradesPage() {
   const COLOR = 'indigo' as const;
   
   // Hook SQL para cargar calificaciones
-  const { isConnected: isSQLConnected, getGradesByYear, getActivitiesByYear } = useGradesSQL();
+  const { 
+    isConnected: isSQLConnected, 
+    getGradesByYear, 
+    getGradesByCourseAndSection, // 🔥 NUEVA función optimizada
+    getActivitiesByYear 
+  } = useGradesSQL();
   
   // Tick para forzar recomputar memos basados en localStorage
   const [refreshTick, setRefreshTick] = useState(0);
@@ -167,11 +172,54 @@ export default function GradesPage() {
     .replace(/\s+/g, ' ')
     .trim();
 
+  // Canonizador de nombres de asignaturas para tolerar variaciones de importación (acentos y cortes)
+  const canonicalSubject = (s?: string) => {
+    const n = normSubj(String(s || ''));
+    // Normalizaciones específicas conocidas
+    if (n.startsWith('lenguaje y comunic')) return 'lenguaje y comunicacion';
+    if (n.startsWith('matemat')) return 'matematicas';
+    if (n.startsWith('ciencias naturales')) return 'ciencias naturales';
+    if (n.startsWith('historia y geografia')) return 'historia y geografia'; // ignorar "y ciencias sociales"
+    if (n.startsWith('educacion fisica')) return 'educacion fisica';
+    if (n.startsWith('artes visuales')) return 'artes visuales';
+    if (n.startsWith('musica')) return 'musica';
+    if (n.startsWith('tecnologia')) return 'tecnologia';
+    if (n.startsWith('orientacion')) return 'orientacion';
+    return n;
+  };
+
+  // Distancia de edición mínima (Levenshtein) ligera para tolerar 1-2 caracteres faltantes
+  const nearEqual = (a: string, b: string, threshold = 2) => {
+    if (a === b) return true;
+    const m = a.length, n = b.length;
+    if (Math.abs(m - n) > threshold) return false;
+    const dp = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = 0; i <= m; i++) dp[i][0] = i;
+    for (let j = 0; j <= n; j++) dp[0][j] = j;
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        dp[i][j] = Math.min(
+          dp[i - 1][j] + 1,      // borrado
+          dp[i][j - 1] + 1,      // inserción
+          dp[i - 1][j - 1] + cost // sustitución
+        );
+      }
+    }
+    return dp[m][n] <= threshold;
+  };
+
   // Filtros (combinar curso+sección en un solo filtro usando sectionId)
   const [levelFilter, setLevelFilter] = useState<'all' | 'basica' | 'media'>('all');
   const [comboSectionId, setComboSectionId] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [semester, setSemester] = useState<'all' | '1' | '2'>('all');
+  
+  // 🔥 NUEVO: Control para consultas optimizadas a Firebase
+  const [useOptimizedQuery, setUseOptimizedQuery] = useState(true); // ✅ HABILITADO por defecto: consultar Firebase según filtros
+  const [isLoadingOptimized, setIsLoadingOptimized] = useState(false);
+  const [isUsingOptimizedData, setIsUsingOptimizedData] = useState(false); // Indica si los datos actuales vienen de consulta optimizada
+  
   // Overlay inicial enfocado (solo estudiante) y progreso
   const [showInitialOverlay, setShowInitialOverlay] = useState<boolean>(true);
   const [overlayProgress, setOverlayProgress] = useState<number>(0);
@@ -242,8 +290,119 @@ export default function GradesPage() {
         isEmpty: cleanedLocal.length === 0
       });
       
-      // Mostrar datos locales INMEDIATAMENTE (incluso si está vacío para luego actualizarlo con SQL)
-      setGrades(cleanedLocal);
+      // 🔧 NORMALIZAR courseId y sectionId en LocalStorage si es necesario
+      if (cleanedLocal.length > 0) {
+        const sectionsData = LocalStorageManager.getSectionsForYear(selectedYear);
+        const coursesData = LocalStorageManager.getCoursesForYear(selectedYear);
+        
+        console.log(`🔍 [Normalizador] Verificando datos: sections=${sectionsData?.length || 0}, courses=${coursesData?.length || 0}`);
+        console.log(`🔍 [Normalizador] Muestra de calificación ANTES: courseId=${cleanedLocal[0]?.courseId}, sectionId=${cleanedLocal[0]?.sectionId}`);
+        
+        if (Array.isArray(sectionsData) && sectionsData.length > 0 && 
+            Array.isArray(coursesData) && coursesData.length > 0) {
+          
+          console.log(`✅ [Normalizador] Iniciando normalización...`);
+          
+          // Mapa: nombre de curso → UUID
+          const courseNameMap = new Map<string, string>();
+          coursesData.forEach(c => {
+            const normalized = String(c.name).toLowerCase()
+              .replace(/\s+/g, '_')
+              .replace(/á/g, 'a').replace(/é/g, 'e').replace(/í/g, 'i')
+              .replace(/ó/g, 'o').replace(/ú/g, 'u');
+            courseNameMap.set(normalized, String(c.id));
+            // Alias sin vocales: "1ro_basico" → "1ro_bsico"
+            courseNameMap.set(normalized.replace('_basico', '_bsico'), String(c.id));
+            courseNameMap.set(normalized.replace('_medio', '_mdio'), String(c.id));
+          });
+          
+          // Mapa: courseUUID + letra → sectionUUID
+          const sectionMap = new Map<string, string>();
+          sectionsData.forEach(s => {
+            const courseId = String(s.courseId).toLowerCase();
+            const letter = String(s.name).trim().toLowerCase();
+            const key = `${courseId}_${letter}`;
+            sectionMap.set(key, String(s.id));
+          });
+          
+          let needsNormalization = false;
+          let debugCount = 0;
+          const normalized = cleanedLocal.map(g => {
+            const courseIdOriginal = String(g.courseId || '').toLowerCase().trim();
+            const sectionIdOriginal = String(g.sectionId || '').toLowerCase().trim();
+            
+            // Debug primera calificación
+            if (debugCount === 0) {
+              console.log(`🔍 [Normalizador] Primera calificación:`, {
+                courseIdOriginal,
+                sectionIdOriginal,
+                courseIdStored: g.courseId
+              });
+              debugCount++;
+            }
+            
+            // Detectar si courseId es UUID o texto
+            const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courseIdOriginal);
+            const courseUUID = isUUID ? courseIdOriginal : courseNameMap.get(courseIdOriginal);
+            
+            if (!courseUUID) {
+              if (debugCount === 1) {
+                console.warn(`⚠️ [Normalizador] Curso no encontrado:`, courseIdOriginal);
+                debugCount++;
+              }
+              return g;
+            }
+            
+            // Si courseId cambió, normalizar
+            const courseIdNormalized = String(g.courseId).toLowerCase().trim();
+            if (courseUUID !== courseIdNormalized) {
+              if (debugCount < 3) {
+                console.log(`✏️ [Normalizador] courseId cambiará: ${courseIdNormalized} → ${courseUUID}`);
+                debugCount++;
+              }
+              needsNormalization = true;
+            }
+            
+            // Si sectionId es letra, convertir a UUID
+            const isSectionUUID = /^[0-9a-f]{8}-/i.test(sectionIdOriginal);
+            if (!isSectionUUID && sectionIdOriginal.length === 1) {
+              const sectionUUID = sectionMap.get(`${courseUUID}_${sectionIdOriginal}`);
+              if (sectionUUID) {
+                if (debugCount < 3) {
+                  console.log(`✏️ [Normalizador] sectionId cambiará: ${sectionIdOriginal} → ${sectionUUID}`);
+                  debugCount++;
+                }
+                needsNormalization = true;
+                return { ...g, courseId: courseUUID, sectionId: sectionUUID };
+              }
+            }
+            
+            // Retornar con courseId normalizado
+            return { ...g, courseId: courseUUID, sectionId: sectionIdOriginal };
+          });
+          
+          console.log(`🔍 [Normalizador] Resultado: needsNormalization=${needsNormalization}`);
+          
+          if (needsNormalization) {
+            console.log(`🔧 [Normalizador] ✅ Aplicando normalización a ${normalized.length} calificaciones...`);
+            console.log(`🔍 [Normalizador] Muestra DESPUÉS: courseId=${normalized[0]?.courseId}, sectionId=${normalized[0]?.sectionId}`);
+            setGrades(normalized);
+            // Guardar normalizado
+            LocalStorageManager.setTestGradesForYear(selectedYear, normalized);
+            console.log(`✅ [Normalizador] Guardado en LocalStorage exitosamente`);
+          } else {
+            console.log(`ℹ️ [Normalizador] No se requiere normalización, usando datos originales`);
+            setGrades(cleanedLocal);
+          }
+        } else {
+          console.log(`⚠️ [Normalizador] Faltan datos: sections o courses vacíos`);
+          setGrades(cleanedLocal);
+        }
+      } else {
+        console.log(`⚠️ [Normalizador] cleanedLocal vacío`);
+        setGrades(cleanedLocal);
+      }
+      
       if (cleanedLocal.length > 0) {
         console.log(`⚡ Carga instantánea: ${cleanedLocal.length} calificaciones desde LocalStorage`);
       } else {
@@ -258,11 +417,12 @@ export default function GradesPage() {
       });
       
       // 🔄 CARGA EN SEGUNDO PLANO: Intentar SQL/Firebase sin bloquear UI
-      if (isSQLConnected && getGradesByYear) {
+      // 🔥 SIEMPRE intentar cargar desde Firebase/SQL, incluso si isSQLConnected es false
+      if (getGradesByYear) {
         // Ejecutar carga SQL en segundo plano (async sin await bloqueante)
         (async () => {
           try {
-            console.log(`� Cargando SQL en segundo plano para año ${selectedYear}...`);
+            console.log(`🔥 Cargando desde Firebase/SQL para año ${selectedYear}...`);
             setSqlFetchDone(false);
             setSqlFetchProgress(0);
             
@@ -281,44 +441,127 @@ export default function GradesPage() {
             
             // Validar que se recibió un array válido
             if (!rawSqlGrades || !Array.isArray(rawSqlGrades)) {
-              console.warn(`⚠️ SQL returned invalid format, manteniendo LocalStorage`);
+              console.warn(`⚠️ Firebase returned invalid format, manteniendo LocalStorage`);
               setSqlFetchDone(true);
               return;
             }
             
             if (rawSqlGrades.length === 0) {
-              console.log(`� SQL sin datos para ${selectedYear}, manteniendo LocalStorage`);
+              console.warn(`⚠️ Firebase sin datos para ${selectedYear}, manteniendo LocalStorage`);
               setSqlFetchDone(true);
               return;
             }
             
-            console.log(`📊 SQL retornó ${rawSqlGrades.length} calificaciones`);
+            console.log(`✅ Firebase retornó ${rawSqlGrades.length} calificaciones`);
             
-            // Convertir formato SQL a formato esperado por la UI
-            const sqlGrades = rawSqlGrades.map(grade => ({
-              ...grade,
-              gradedAt: new Date(grade.gradedAt).getTime() // Convertir a timestamp
-            }));
+            // 🔍 DEBUG: Mostrar estructura de las primeras calificaciones
+            if (rawSqlGrades.length > 0) {
+              console.log(`🔍 [DEBUG] Muestra de calificaciones de Firebase (primeras 3):`, 
+                rawSqlGrades.slice(0, 3).map(g => ({
+                  studentName: g.studentName,
+                  score: g.score,
+                  courseId: g.courseId,
+                  sectionId: g.sectionId,
+                  subjectId: g.subjectId || g.subject,
+                  title: g.title
+                }))
+              );
+            }
             
-            // Solo actualizar si SQL tiene MÁS datos o datos diferentes
-            if (sqlGrades.length >= cleanedLocal.length) {
-              setGrades(sqlGrades);
-              console.log(`✅ Actualizando a datos SQL: ${sqlGrades.length} calificaciones`);
-              console.log(`📊 [DEBUG] Estado actualizado con ${sqlGrades.length} registros desde Firebase`);
-            } else {
-              console.log(`⚠️ SQL tiene menos datos (${sqlGrades.length}) que Local (${cleanedLocal.length}), manteniendo Local`);
+            // 🔧 NORMALIZAR courseId y sectionId: Firebase usa formatos variables
+            console.log(`🔧 [Firebase] Normalizando courseId y sectionId...`);
+            
+            // Mapa: nombre de curso → UUID
+            const courseNameMap = new Map<string, string>();
+            courses.forEach(c => {
+              const normalized = String(c.name).toLowerCase()
+                .replace(/\s+/g, '_')
+                .replace(/á/g, 'a').replace(/é/g, 'e').replace(/í/g, 'i')
+                .replace(/ó/g, 'o').replace(/ú/g, 'u');
+              courseNameMap.set(normalized, String(c.id));
+              // Alias sin vocales
+              courseNameMap.set(normalized.replace('_basico', '_bsico'), String(c.id));
+              courseNameMap.set(normalized.replace('_medio', '_mdio'), String(c.id));
+            });
+            
+            // Mapa: courseUUID + letra → sectionUUID
+            const sectionMap = new Map<string, string>();
+            sections.forEach(s => {
+              const courseId = String(s.courseId).toLowerCase();
+              const letter = String(s.name).trim().toLowerCase();
+              const key = `${courseId}_${letter}`;
+              sectionMap.set(key, String(s.id));
+            });
+            console.log(`📋 [Firebase] Mapas creados: ${courseNameMap.size} cursos, ${sectionMap.size} secciones`);
+            
+            let normalizedCount = 0;
+            const sqlGrades = rawSqlGrades.map(grade => {
+              const courseIdOriginal = String(grade.courseId || '').toLowerCase().trim();
+              const sectionIdOriginal = String(grade.sectionId || '').toLowerCase().trim();
+              
+              // Detectar si courseId es UUID o texto
+              const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courseIdOriginal);
+              const courseUUID = isUUID ? courseIdOriginal : courseNameMap.get(courseIdOriginal);
+              
+              if (!courseUUID) {
+                console.warn(`⚠️ [Firebase] Curso no encontrado: ${courseIdOriginal}`);
+                return {
+                  ...grade,
+                  gradedAt: typeof grade.gradedAt === 'string' 
+                    ? new Date(grade.gradedAt).getTime() 
+                    : grade.gradedAt
+                };
+              }
+              
+              // Si sectionId es letra, convertir a UUID
+              const isSectionUUID = /^[0-9a-f]{8}-/i.test(sectionIdOriginal);
+              let sectionUUID = sectionIdOriginal;
+              
+              if (!isSectionUUID && sectionIdOriginal.length === 1) {
+                const mapped = sectionMap.get(`${courseUUID}_${sectionIdOriginal}`);
+                if (mapped) {
+                  sectionUUID = mapped;
+                  normalizedCount++;
+                }
+              }
+              
+              return {
+                ...grade,
+                courseId: courseUUID,
+                sectionId: sectionUUID,
+                gradedAt: typeof grade.gradedAt === 'string' 
+                  ? new Date(grade.gradedAt).getTime() 
+                  : grade.gradedAt
+              };
+            });
+            
+            console.log(`✅ [Firebase] Normalizadas ${normalizedCount} de ${sqlGrades.length} calificaciones`);
+            console.log(`🔍 [Firebase] Muestra DESPUÉS: courseId=${sqlGrades[0]?.courseId}, sectionId=${sqlGrades[0]?.sectionId}`);
+            
+            // 🔥 SIEMPRE actualizar con datos de Firebase (es la fuente de verdad)
+            setGrades(sqlGrades);
+            console.log(`✅ Actualizando estado con datos de Firebase: ${sqlGrades.length} calificaciones`);
+            console.log(`📊 [DEBUG] Estado actualizado con ${sqlGrades.length} registros desde Firebase`);
+            
+            // Opcional: Sincronizar a LocalStorage para cache
+            try {
+              const { LocalStorageManager } = require('@/lib/education-utils');
+              LocalStorageManager.setTestGradesForYear(selectedYear, sqlGrades);
+              console.log(`💾 Calificaciones sincronizadas a LocalStorage`);
+            } catch (syncError) {
+              console.warn('⚠️ No se pudo sincronizar a LocalStorage:', syncError);
             }
             
             setSqlFetchDone(true);
-          } catch (e) {
-            console.error('❌ Error en carga SQL en segundo plano:', e);
+          } catch (e: any) {
+            console.error('❌ Error en carga Firebase:', e?.message || e);
             setSqlFetchDone(true);
             setSqlFetchProgress(0);
             // Mantener los datos de LocalStorage que ya se mostraron
           }
         })();
       } else {
-        console.log(`❌ SQL not connected, usando solo LocalStorage`);
+        console.warn(`⚠️ getGradesByYear no disponible, usando solo LocalStorage`);
         setSqlFetchDone(true);
       }
       
@@ -848,6 +1091,96 @@ export default function GradesPage() {
       window.removeEventListener('sqlImportProgress', onSqlImportProgress as any);
     };
   }, [selectedYear, refreshTick, isSQLConnected, getGradesByYear, getActivitiesByYear]);
+
+  // 🔥 NUEVO: Efecto para consultas optimizadas cuando cambian los filtros
+  useEffect(() => {
+    // Ejecutar si está habilitada la optimización y existe el método de consulta (independiente de isSQLConnected)
+    if (!useOptimizedQuery || !getGradesByCourseAndSection) {
+      console.log('⏭️ [Optimized Query] Deshabilitado o método no disponible');
+      return;
+    }
+    
+    // Solo ejecutar si hay una sección específica seleccionada (no "all")
+    if (comboSectionId === 'all' && !cascadeSectionId) {
+      console.log('⏭️ [Optimized Query] Sin sección específica, usando datos completos del año');
+      setIsUsingOptimizedData(false);
+      return;
+    }
+    
+    // Determinar la sección activa (prioritario comboSectionId, fallback cascadeSectionId)
+    const activeSectionId = comboSectionId !== 'all' ? comboSectionId : cascadeSectionId;
+    if (!activeSectionId) {
+      console.log('⏭️ [Optimized Query] Sin sección activa determinada');
+      return;
+    }
+    
+    // Extraer courseId y sectionId del combo
+    const section = sections.find(s => String(s.id) === String(activeSectionId));
+    if (!section) {
+      console.warn('⚠️ [Optimized Query] No se encontró la sección:', activeSectionId);
+      return;
+    }
+    
+    const courseId = String(section.courseId);
+    // Derivar letra real de la sección para usarla como filtro en Firebase (sectionId de los documentos)
+    const getLetter = (name?: string) => {
+      if (!name) return null as string | null;
+      const t = String(name).trim();
+      if (/^[A-Za-zÑñ]$/.test(t)) return t.toLowerCase();
+      const m = t.match(/([A-Za-zÑñ])\s*$/);
+      return (m?.[1] || '').toLowerCase() || null;
+    };
+    const sectionLetter = getLetter(section.name);
+  // Para evitar mismatches por normalización de subjectId en Firebase, consultamos sin filtrar por asignatura
+  // y dejamos que la UI aplique el filtro con su normalización robusta.
+  const subjectId = null;
+    
+    console.log('🚀 [Optimized Query] Ejecutando consulta optimizada a Firebase:', {
+      courseId,
+      sectionId: sectionLetter || activeSectionId,
+      year: selectedYear,
+      subjectId
+    });
+    
+    setIsLoadingOptimized(true);
+    setIsUsingOptimizedData(false); // Resetear mientras carga
+    setSqlFetchDone(false); // Mostrar indicador de carga
+    setSqlFetchProgress(10);
+    
+    // Importante: pasamos la LETRA como sectionId para que el backend filtre por "a"/"b".
+    getGradesByCourseAndSection(courseId, sectionLetter || null, selectedYear, subjectId)
+      .then((optimizedGrades) => {
+        console.log(`✅ [Optimized Query] Recibidas ${optimizedGrades.length} calificaciones de Firebase`);
+        
+        setSqlFetchProgress(80);
+        
+        // Convertir formato si es necesario
+        const formatted = optimizedGrades.map(g => ({
+          ...g,
+          gradedAt: typeof g.gradedAt === 'string' 
+            ? new Date(g.gradedAt).getTime() 
+            : g.gradedAt
+        }));
+        
+        // Actualizar estado
+        setGrades(formatted as any);
+        setIsUsingOptimizedData(true); // Marcar que estamos usando datos optimizados
+        setIsLoadingOptimized(false);
+        setSqlFetchProgress(100);
+        setSqlFetchDone(true);
+        
+        // No sincronizar a LocalStorage para consultas optimizadas (son datos filtrados)
+        console.log(`✅ [Optimized Query] ${formatted.length} calificaciones cargadas y mostradas`);
+      })
+      .catch((error) => {
+        console.error('❌ [Optimized Query] Error:', error);
+        setIsUsingOptimizedData(false);
+        setIsLoadingOptimized(false);
+        setSqlFetchProgress(0);
+        setSqlFetchDone(true);
+      });
+      
+  }, [useOptimizedQuery, comboSectionId, cascadeSectionId, subjectFilter, selectedYear, sections, getGradesByCourseAndSection, isSQLConnected]);
 
   // Resetear la bandera de carga inicial cuando cambie el año
   useEffect(() => {
@@ -2587,6 +2920,175 @@ export default function GradesPage() {
     }
   }, [isSQLConnected, activitiesSQL]);
 
+  // 🔥 Carga directa desde Firebase/Firestore según filtros activos (año + secciones visibles)
+  // Obtiene notas por cada par (courseId, letra de sección) y NORMALIZA sectionId a UUID para alinear con la UI
+  // ⚠️ TEMPORALMENTE DESHABILITADO - usando getGradesByYear del hook en su lugar
+  const firebaseFetchRef = useRef<{ abort?: boolean; timer?: any }>({});
+  useEffect(() => {
+    // 🚫 DESHABILITADO TEMPORALMENTE PARA DEBUGGING
+    return;
+    
+    // Requiere al menos una sección visible y un año válido
+    if (typeof window === 'undefined') return;
+    if (!visibleSectionIds || visibleSectionIds.size === 0) return;
+    if (!selectedYear) return;
+    // Cargar sólo cuando hay contexto de sección seleccionado explícitamente
+    const hasSelectedSection = Boolean(cascadeSectionId) || (comboSectionId && comboSectionId !== 'all');
+    if (!hasSelectedSection) return;
+
+    // Evitar consultas cuando no se ha seleccionado contexto mínimo (manejamos semestre más abajo en UI)
+    // Aquí consultamos por año + sección; el semestre se filtra en cliente por fechas.
+
+    // Debounce para evitar ráfagas al mover filtros rápido
+    if (firebaseFetchRef.current.timer) clearTimeout(firebaseFetchRef.current.timer);
+    const localToken = { abort: false } as { abort: boolean };
+    firebaseFetchRef.current.abort = false;
+    firebaseFetchRef.current.timer = setTimeout(async () => {
+      try {
+        // Cerrar si cancelado
+        if (localToken.abort) return;
+        const { getFirestoreInstance } = await import('@/lib/firebase-config');
+        const { collection, getDocs, query, where } = await import('firebase/firestore');
+        const db = getFirestoreInstance();
+        if (!db) {
+          console.warn('⚠️ Firebase no inicializado: no se puede consultar notas');
+          return;
+        }
+
+        // Derivar pares (courseId, letter) desde las secciones visibles
+        type Pair = { courseId: string; letter: string; sectionUuid: string };
+        const pairs: Pair[] = [];
+        Array.from(visibleSectionIds).forEach(secId => {
+          const sec = sections.find(s => String(s.id) === String(secId));
+          if (!sec) return;
+          const courseId = String(sec.courseId || '');
+          // Extraer la letra real de la sección (no el nombre completo)
+          const extractLetter = (name?: string): string | null => {
+            if (!name) return null;
+            const trimmed = String(name).trim();
+            if (/^[A-Za-zÑñ]$/.test(trimmed)) return trimmed.toLowerCase();
+            const m = trimmed.match(/([A-Za-zÑñ])\s*$/);
+            if (m) return m[1].toLowerCase();
+            const last = trimmed.split(/\s+/).pop() || '';
+            if (/^[A-Za-zÑñ]$/.test(last)) return last.toLowerCase();
+            if (/^[A-Za-zÑñ]$/.test(last.slice(-1))) return last.slice(-1).toLowerCase();
+            return null;
+          };
+          const letter = (sec as any).letter ? String((sec as any).letter).trim().toLowerCase() : (extractLetter(sec.name) || '');
+          if (!courseId || !letter) return;
+          pairs.push({ courseId, letter, sectionUuid: String(sec.id) });
+        });
+
+        if (pairs.length === 0) return;
+
+        console.log('🔎 [Firebase] Consultando calificaciones por pares curso/letra:', pairs.slice(0, 5));
+
+        const all: TestGrade[] = [];
+
+        // Ejecutar en serie para evitar demasiadas lecturas en paralelo (pares suelen ser pocos)
+        for (const p of pairs) {
+          if (localToken.abort) return;
+          const colRef = collection(db as any, 'courses', p.courseId, 'grades');
+          const clausesLower: any[] = [where('year', '==', selectedYear), where('sectionId', '==', p.letter)];
+          // Importante: no forzar where('subject') aquí para evitar índices compuestos; filtramos en cliente si el usuario lo eligió
+          const qLower = query(colRef, ...clausesLower);
+          const snapLower = await getDocs(qLower);
+          snapLower.forEach((doc: any) => {
+            const d: any = doc.data() || {};
+            // gradedAt → ms
+            const gradedAtMs = (() => {
+              const v = d.gradedAt;
+              if (!v) {
+                // 🔥 FALLBACK: Extraer timestamp del ID del documento
+                // Formato: RUT-letra-studentRUT-dv-curso-asignatura-tipo-TIMESTAMP
+                const docId = String(doc.id);
+                const parts = docId.split('-');
+                if (parts.length > 0) {
+                  const lastPart = parts[parts.length - 1];
+                  const ts = parseInt(lastPart, 10);
+                  if (!isNaN(ts) && ts > 1000000000000) { // Validar que es timestamp válido (>2001)
+                    return ts;
+                  }
+                }
+                return 0;
+              }
+              if (typeof v === 'number') return v;
+              if (typeof v === 'string') {
+                const t = Date.parse(v); return isFinite(t) ? t : 0;
+              }
+              if (v && typeof v.toMillis === 'function') return v.toMillis();
+              return 0;
+            })();
+            // Mapear a TestGrade esperado por UI; sectionId normalizado a UUID
+            const tg: TestGrade = {
+              id: String(doc.id),
+              testId: String(d.testId || d.id || doc.id),
+              studentId: String(d.studentId || ''),
+              studentName: String(d.studentName || ''),
+              score: Number(d.score || 0),
+              courseId: String(p.courseId),
+              sectionId: String(p.sectionUuid),
+              subjectId: d.subject || d.subjectId || null,
+              title: d.title,
+              gradedAt: gradedAtMs,
+            };
+            all.push(tg);
+          });
+
+          // Intentar también con letra MAYÚSCULA por si el import dejó 'A' en vez de 'a'
+          if (p.letter !== p.letter.toUpperCase()) {
+            const qUpper = query(colRef, where('year', '==', selectedYear), where('sectionId', '==', p.letter.toUpperCase()));
+            const snapUpper = await getDocs(qUpper);
+            snapUpper.forEach((doc: any) => {
+              const d: any = doc.data() || {};
+              const v = d.gradedAt;
+              const gradedAtMs = (() => {
+                if (!v) {
+                  // 🔥 FALLBACK: Extraer timestamp del ID del documento
+                  const docId = String(doc.id);
+                  const parts = docId.split('-');
+                  if (parts.length > 0) {
+                    const lastPart = parts[parts.length - 1];
+                    const ts = parseInt(lastPart, 10);
+                    if (!isNaN(ts) && ts > 1000000000000) {
+                      return ts;
+                    }
+                  }
+                  return 0;
+                }
+                return (typeof v === 'number') ? v : (typeof v === 'string' ? (isFinite(Date.parse(v)) ? Date.parse(v) : 0) : (v && typeof v.toMillis === 'function' ? v.toMillis() : 0));
+              })();
+              const tg: TestGrade = {
+                id: String(doc.id),
+                testId: String(d.testId || d.id || doc.id),
+                studentId: String(d.studentId || ''),
+                studentName: String(d.studentName || ''),
+                score: Number(d.score || 0),
+                courseId: String(p.courseId),
+                sectionId: String(p.sectionUuid),
+                subjectId: d.subject || d.subjectId || null,
+                title: d.title,
+                gradedAt: gradedAtMs,
+              };
+              all.push(tg);
+            });
+          }
+        }
+
+        if (localToken.abort) return;
+        console.log(`✅ [Firebase] Cargadas ${all.length} calificaciones desde Firestore para ${selectedYear}`);
+        setGrades(all);
+      } catch (err) {
+        console.error('❌ Error consultando calificaciones desde Firebase:', err);
+      }
+    }, 200);
+
+    return () => {
+      localToken.abort = true;
+      if (firebaseFetchRef.current.timer) clearTimeout(firebaseFetchRef.current.timer);
+    };
+  }, [selectedYear, visibleSectionIds, sections, cascadeSectionId, comboSectionId]);
+
   // 🔧 Construcción de createdMap: mapa de timestamps para ordenar grades
   // Se llena desde localStorage Y desde allTasks
   const buildCreatedMap = (tasks: any[]) => {
@@ -2662,7 +3164,20 @@ export default function GradesPage() {
     console.log(`🔍 [filteredGrades] studentFilter:`, studentFilter);
     console.log(`🔍 [filteredGrades] user.role:`, user?.role);
     
-    // 🔧 Construir createdMap con allTasks disponible
+    // � MOSTRAR MUESTRA DE CALIFICACIONES ANTES DE FILTRAR
+    if (grades.length > 0) {
+      console.log(`🔍 [filteredGrades] Muestra de grades (primeras 3):`, grades.slice(0, 3).map(g => ({
+        studentName: g.studentName,
+        score: g.score,
+        courseId: g.courseId,
+        sectionId: g.sectionId,
+        subjectId: g.subjectId
+      })));
+    } else {
+      console.warn(`⚠️ [filteredGrades] NO HAY CALIFICACIONES PARA FILTRAR`);
+    }
+    
+    // �🔧 Construir createdMap con allTasks disponible
     const createdMap = buildCreatedMap(allTasks);
     
     // Helpers de fecha para semestre: parseo local de YYYY-MM-DD y comparación a nivel de día (ignora zona horaria)
@@ -2732,39 +3247,80 @@ export default function GradesPage() {
     console.log(`🔍 [filteredGrades] Ejemplos RUT → userId:`, samples);
   }
 
-  // 🔥 MAPA sectionId: Traducir letra ('a', 'b') → UUID usando courseId
-  // Crear mapa: courseId + letra → UUID basado en studentAssignments
+  // 🔥 MAPA sectionId: Traducir letra ('a', 'b', ...) → UUID usando NOMBRES reales de las secciones por curso
+  // Evita supuestos alfabéticos. Usamos la lista de sections del año seleccionado.
   const sectionIdTranslator = new Map<string, string>();
-  
-  // Agrupar secciones por courseId en studentAssignments
-  const courseSectionsMap = new Map<string, Set<string>>();
-  studentAssignments.forEach(a => {
-    const cid = String(a.courseId || '');
-    const sid = String(a.sectionId || '');
-    if (cid && sid) {
-      if (!courseSectionsMap.has(cid)) courseSectionsMap.set(cid, new Set());
-      courseSectionsMap.get(cid)!.add(sid);
-    }
-  });
-
-  // Para cada curso, asignar letras a UUIDs alfabéticamente
-  courseSectionsMap.forEach((uuidSet, courseId) => {
-    const sortedUuids = Array.from(uuidSet).sort();
-    const letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
-    
-    sortedUuids.forEach((uuid, idx) => {
-      if (idx < letters.length) {
-        const key = `${courseId}|${letters[idx]}`;
-        sectionIdTranslator.set(key, uuid);
+  const slugifyCourse = (name?: string) => {
+    if (!name) return '';
+    return String(name)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, '_')
+      .trim();
+  };
+  // Mapa auxiliar: slug de nombre de curso → UUID
+  const courseSlugToUuid = new Map<string, string>();
+  try {
+    courses.forEach(c => {
+      const slug = slugifyCourse(c.name);
+      if (slug) {
+        courseSlugToUuid.set(slug, String(c.id));
+        // Alias sin vocales comunes de importación masiva
+        courseSlugToUuid.set(slug.replace('_basico', '_bsico'), String(c.id));
+        courseSlugToUuid.set(slug.replace('_medio', '_mdio'), String(c.id));
       }
     });
-  });
+  } catch {}
+  const extractLetter = (name?: string): string | null => {
+    if (!name) return null;
+    const trimmed = String(name).trim();
+    // Caso 1: nombre es solo la letra
+    if (/^[A-Za-zÑñ]$/.test(trimmed)) return trimmed.toLowerCase();
+    // Caso 2: última palabra/letra del nombre ("1ro Básico A", "Sección B")
+    const m = trimmed.match(/([A-Za-zÑñ])\s*$/);
+    if (m) return m[1].toLowerCase();
+    // Caso 3: tomar última letra si es alfabética
+    const last = trimmed.split(/\s+/).pop() || '';
+    if (/^[A-Za-zÑñ]$/.test(last)) return last.toLowerCase();
+    if (/^[A-Za-zÑñ]$/.test(last.slice(-1))) return last.slice(-1).toLowerCase();
+    return null;
+  };
+  try {
+    sections.forEach(sec => {
+      const courseUuid = String(sec.courseId || '');
+      const letter = (sec as any).letter ? String((sec as any).letter).trim().toLowerCase() : extractLetter(sec.name);
+      const uuid = String(sec.id || '');
+      if (courseUuid && letter && uuid) {
+        // Clave por UUID (flujo normal)
+        sectionIdTranslator.set(`${courseUuid}|${letter}`, uuid);
+        // Clave por slug del nombre del curso (para datos importados con courseId='1ro_bsico')
+        const courseObj = courses.find(c => String(c.id) === courseUuid);
+        const slug = courseObj ? slugifyCourse(courseObj.name) : '';
+        if (slug) sectionIdTranslator.set(`${slug}|${letter}`, uuid);
+      }
+    });
+  } catch {
+    // fallback silencioso
+  }
 
   console.log(`🔍 [filteredGrades] Traductor sección creado: ${sectionIdTranslator.size} mapeos`);
   if (sectionIdTranslator.size > 0) {
     const samples = Array.from(sectionIdTranslator.entries()).slice(0, 5);
     console.log(`🔍 [filteredGrades] Ejemplos traducción:`, samples);
   }
+
+  // 🔍 DEBUG: Mostrar todas las asignaturas únicas en las calificaciones
+  const uniqueSubjects = new Set<string>();
+  grades.forEach(g => {
+    if (g.subjectId) {
+      const name = String(g.subjectId).replace(/_/g, ' ');
+      uniqueSubjects.add(name);
+    }
+  });
+  console.log(`🔍 [filteredGrades] Asignaturas únicas en calificaciones (${uniqueSubjects.size}):`, Array.from(uniqueSubjects));
+  console.log(`🔍 [filteredGrades] Filtro de asignatura seleccionado: "${subjectFilter}"`);
+  console.log(`🔍 [filteredGrades] Filtro normalizado: "${normSubj(subjectFilter)}"`);
 
   let afterSectionFilter = 0;
   let afterRoleFilter = 0;
@@ -2792,12 +3348,23 @@ export default function GradesPage() {
         
         // 🔥 TRADUCIR sectionId: Si es letra, convertir a UUID usando courseId
         let effectiveSectionId = String(g.sectionId);
-        const courseId = String(g.courseId || '');
+        const courseIdRaw = String(g.courseId || '');
         
         // Si sectionId es corta (letra) y tenemos courseId, intentar traducir
-        if (effectiveSectionId.length <= 2 && courseId) {
-          const translationKey = `${courseId}|${effectiveSectionId}`;
-          const translatedId = sectionIdTranslator.get(translationKey);
+        if (effectiveSectionId.length <= 2 && courseIdRaw) {
+          const letterKey = String(effectiveSectionId).trim().toLowerCase();
+          // 1) Intentar con courseId tal cual (UUID esperado)
+          let translatedId = sectionIdTranslator.get(`${courseIdRaw}|${letterKey}`);
+          // 2) Si no existe, intentar con slug del courseId (para casos '1ro_bsico')
+          if (!translatedId) {
+            const slug = slugifyCourse(courseIdRaw);
+            if (slug) translatedId = sectionIdTranslator.get(`${slug}|${letterKey}`);
+          }
+          // 3) Si aún no existe y courseIdRaw no parece UUID, intentar mapear a UUID vía catálogo de cursos
+          if (!translatedId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(courseIdRaw)) {
+            const maybeUuid = courseSlugToUuid.get(slugifyCourse(courseIdRaw));
+            if (maybeUuid) translatedId = sectionIdTranslator.get(`${maybeUuid}|${letterKey}`);
+          }
           if (translatedId) {
             effectiveSectionId = translatedId;
           }
@@ -2843,19 +3410,36 @@ export default function GradesPage() {
       }
       afterRoleFilter++;
       if (subjectFilter !== 'all') {
-        const norm = (s: string) => normSubj(s);
+        // 🔥 FIX: g.subjectId puede ser un UUID o un nombre normalizado
+        // Primero intentar buscar por UUID en subjects
         const found = subjects.find(su => String(su.id) === String(g.subjectId));
-        const name = found?.name || (g.subjectId ? String(g.subjectId) : '');
-        if (norm(name) !== norm(subjectFilter)) return false;
+        
+        // Si no se encontró por UUID, asumir que g.subjectId es el nombre normalizado
+        const rawName = found?.name || (g.subjectId ? String(g.subjectId).replace(/_/g, ' ') : (g as any).subject ? String((g as any).subject) : '');
+        
+        const gradeCanon = canonicalSubject(rawName);
+        const filterCanon = canonicalSubject(subjectFilter);
+        
+        // DEBUG para primeras 10 comparaciones
+        if (afterRoleFilter <= 10) {
+          console.log(`🔍 [SUBJECT FILTER #${afterRoleFilter}] testId: ${g.testId}, subjectId: ${g.subjectId}, found: ${!!found}, name: "${rawName}", canon: "${gradeCanon}", filterCanon: "${filterCanon}", match: ${gradeCanon === filterCanon || nearEqual(gradeCanon, filterCanon)}`);
+        }
+        
+        if (!(gradeCanon === filterCanon || nearEqual(gradeCanon, filterCanon))) return false;
       }
       afterSubjectFilter++;
       if (semester !== 'all') {
         // Usar primero la fecha propia de la calificación (gradedAt) y luego la fecha de creación de la tarea/evaluación
         const createdTs = g.gradedAt ?? createdMap.get(String(g.testId));
         
-        // 🔍 DEBUG: Log semestre
-        if (normalizedStudentId === 'user-1760994934088-0ctmp9pmm' || normalizedStudentId === 'user-1760994934084-rdrrfcj8e') {
-          console.log(`🔍 [SEMESTRE] testId: ${g.testId}, createdTs: ${createdTs}, gradedAt: ${g.gradedAt}, inMap: ${createdMap.has(String(g.testId))}`);
+        // 🔍 DEBUG: Log semestre para primeras 3 calificaciones que pasaron el filtro de asignatura
+        if (afterSubjectFilter <= 3) {
+          console.log(`🔍 [SEMESTRE] #${afterSubjectFilter} testId: ${g.testId}, createdTs: ${createdTs}, gradedAt: ${g.gradedAt}, inMap: ${createdMap.has(String(g.testId))}, fecha: ${createdTs ? new Date(createdTs).toISOString() : 'N/A'}`);
+        }
+        
+        if (!createdTs) {
+          console.warn(`⚠️ [SEMESTRE] Sin fecha para testId: ${g.testId}`);
+          return false; // Sin fecha, no podemos filtrar por semestre
         }
         
         // Cuando hay config de semestres, usar comparación local por día
@@ -3336,11 +3920,7 @@ export default function GradesPage() {
   const loadPendingTasksBySubject = useMemo(() => {
     // Clave compuesta: `${subject}__${sectionId}` para evitar mezclar secciones
     const tasksByKey = new Map<string, any[]>();
-    const normSubj = (s?: string) => {
-      const base = String(s || 'General').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
-      // Unificar plural simple (e.g., matematica(s))
-      return base.endsWith('s') ? base.slice(0, -1) : base;
-    };
+    const normSubj = (s?: string) => canonicalSubject(String(s || 'General'));
     // Resolver nombre canónico de asignatura desde id o nombre, eliminando acentos y plural simple
     const subjectNameFrom = (obj: any): string => {
       try {
@@ -3675,12 +4255,9 @@ export default function GradesPage() {
 
   // Función para obtener tarea pendiente por columna y asignatura específica
   const getPendingTaskForColumn = (columnIndex: number, subjectName: string, sectionId?: string | null): PendingTask | null => {
-    const normSubj = (s?: string) => {
-      const base = String(s || 'General').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
-      return base.endsWith('s') ? base.slice(0, -1) : base;
-    };
+    const normSubj = (s?: string) => canonicalSubject(String(s || 'General'));
     if (!sectionId) return null;
-    const key = `${normSubj(subjectName)}__${String(sectionId)}`;
+  const key = `${normSubj(subjectName)}__${String(sectionId)}`;
     const tasks = loadPendingTasksBySubject.get(key) || [];
     const t = tasks[columnIndex];
     if (!t) return null;
@@ -3800,13 +4377,16 @@ export default function GradesPage() {
                 </CardTitle>
                 {/* Filtro global de Año (versión destacada) */}
                 <div className="flex items-center gap-2 pt-1 md:pt-0">
-                  {/* Origen de datos: SQL o LocalStorage (con fallback) */}
-                  <span
-                    className={`text-[10px] px-2 py-1 rounded-full border ${isSQLConnected && (Array.isArray(grades) && grades.length > 0) ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-200 dark:border-emerald-700' : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-200 dark:border-indigo-700'}`}
-                    title={isSQLConnected ? 'Mostrando datos desde SQL (o fallback si vacío)' : 'Mostrando datos desde LocalStorage'}
+                  {/* Indicador simple: Luz verde = Conectado, Gris = Desconectado */}
+                  <div 
+                    className="flex items-center gap-1.5"
+                    title={isSQLConnected ? 'Conectado a la base de datos' : 'Sin conexión - Modo local'}
                   >
-                    {isSQLConnected ? 'Origen: SQL' : 'Origen: Local'}
-                  </span>
+                    <div className={`w-2 h-2 rounded-full ${isSQLConnected ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
+                    <span className="text-[10px] text-gray-600 dark:text-gray-400">
+                      {isSQLConnected ? 'Activo' : 'Local'}
+                    </span>
+                  </div>
                   <span className="hidden sm:inline-flex items-center gap-1 text-[10px] tracking-wide uppercase font-medium text-indigo-400 dark:text-indigo-300">
                     <Calendar className="h-3 w-3" /> {tr('year','Año')}
                   </span>
@@ -4040,36 +4620,107 @@ export default function GradesPage() {
                   </div>
                 )}
 
-                {/* Asignaturas de la sección seleccionada */}
+                {/* Asignaturas de la sección seleccionada - Filtradas por asignaciones del nivel y curso */}
                 {cascadeSectionId && (
                   <div>
                     <div className="text-xs text-muted-foreground mb-2">{tr('subjects', 'Asignaturas')}</div>
                     <div className="flex flex-wrap gap-2">
                       {(() => {
                         const names = new Set<string>();
+                        
+                        // 🎯 LÓGICA CORREGIDA: Verificar que la sección pertenezca al curso seleccionado
+                        const selectedSection = sections.find(s => String(s.id) === String(cascadeSectionId));
+                        const selectedCourse = selectedSection ? courseById.get(selectedSection.courseId) : null;
+                        const selectedCourseLevel = selectedCourse ? getCourseLevel(selectedCourse.name) : null;
+                        
+                        // 📊 Debug: Información del filtro actual
+                        console.log(`🎓 [Filtro Asignaturas] DEBUG:`);
+                        console.log(`   📌 Nivel seleccionado: ${levelFilter}`);
+                        console.log(`   📌 Curso seleccionado: ${cascadeCourseId}`);
+                        console.log(`   📌 Sección seleccionada: ${cascadeSectionId}`);
+                        console.log(`   📌 Sección encontrada:`, selectedSection);
+                        console.log(`   📌 Curso de la sección:`, selectedCourse?.name);
+                        console.log(`   📌 Nivel del curso:`, selectedCourseLevel);
+                        
+                        // Validación: La sección debe corresponder al curso seleccionado
+                        const isValidSection = selectedSection && (
+                          !cascadeCourseId || String(selectedSection.courseId) === String(cascadeCourseId)
+                        );
+                        
+                        if (!isValidSection) {
+                          console.warn(`⚠️ [Filtro Asignaturas] La sección ${cascadeSectionId} no corresponde al curso ${cascadeCourseId}`);
+                          return [];
+                        }
+                        
+                        // 🎯 Obtener lista de asignaturas válidas para el nivel del curso
+                        // Importar la función que obtiene asignaturas por nivel
+                        const { getSubjectsForLevel } = require('@/lib/subjects-colors');
+                        const validSubjectsForLevel = selectedCourseLevel ? getSubjectsForLevel(selectedCourseLevel) : [];
+                        const validSubjectNames = new Set(validSubjectsForLevel.map((s: any) => s.name));
+                        
+                        console.log(`   📚 Asignaturas válidas para nivel ${selectedCourseLevel}:`, Array.from(validSubjectNames));
+                        
+                        // 🎯 Filtrar asignaturas SOLO de la sección específica Y que correspondan al nivel
                         if (user?.role === 'teacher') {
-                          // Solo las asignaturas del profesor logueado para la sección
                           teacherAssignments.forEach(a => {
                             const isMine = (String(a.teacherId) === String((user as any)?.id)) || (String(a.teacherUsername) === String(user?.username));
                             if (!isMine) return;
                             if (String(a.sectionId) !== String(cascadeSectionId)) return;
+                            
                             const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
-                            list.forEach(n => { if (n) names.add(String(n)); });
+                            list.forEach(n => {
+                              // ✅ FILTRO ADICIONAL: Solo agregar si la asignatura es válida para el nivel
+                              if (n && validSubjectNames.has(n)) {
+                                names.add(String(n));
+                              } else if (n) {
+                                console.warn(`⚠️ Asignatura "${n}" no corresponde al nivel ${selectedCourseLevel}, omitida`);
+                              }
+                            });
                           });
-                          // No hacer fallback a catálogo global para profesor: si no hay asignaciones, mantener vacío
-                        } else {
-                          // Admin: sumar todas las asignaturas asignadas en esa sección (cualquier profesor)
+                        } else if (user?.role === 'admin') {
                           teacherAssignments.forEach(a => {
                             if (String(a.sectionId) !== String(cascadeSectionId)) return;
+                            
                             const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
-                            list.forEach(n => { if (n) names.add(String(n)); });
+                            list.forEach(n => {
+                              // ✅ FILTRO ADICIONAL: Solo agregar si la asignatura es válida para el nivel
+                              if (n && validSubjectNames.has(n)) {
+                                names.add(String(n));
+                              } else if (n) {
+                                console.warn(`⚠️ Asignatura "${n}" no corresponde al nivel ${selectedCourseLevel}, omitida`);
+                              }
+                            });
                           });
-                          // Si no hay en assignments, usar catálogo global de subjects
-                          if (names.size === 0) {
-                            subjects.forEach(su => { if (su?.name) names.add(String(su.name)); });
-                          }
+                        } else {
+                          teacherAssignments.forEach(a => {
+                            if (String(a.sectionId) !== String(cascadeSectionId)) return;
+                            
+                            const list: string[] = Array.isArray(a.subjects) ? a.subjects : (a.subjectName ? [a.subjectName] : []);
+                            list.forEach(n => {
+                              // ✅ FILTRO ADICIONAL: Solo agregar si la asignatura es válida para el nivel
+                              if (n && validSubjectNames.has(n)) {
+                                names.add(String(n));
+                              }
+                            });
+                          });
                         }
+                        
                         const items = Array.from(names).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+                        
+                        // 📊 Log detallado para debugging
+                        console.log(`📚 [Filtro Asignaturas] Asignaciones encontradas para sección ${cascadeSectionId}:`);
+                        console.log(`   Total de teacherAssignments en sistema: ${teacherAssignments.length}`);
+                        const relevantAssignments = teacherAssignments.filter(a => String(a.sectionId) === String(cascadeSectionId));
+                        console.log(`   Asignaciones para esta sección: ${relevantAssignments.length}`);
+                        console.table(relevantAssignments.map(a => ({
+                          teacherId: a.teacherId,
+                          teacherUsername: a.teacherUsername,
+                          sectionId: a.sectionId,
+                          subjectName: a.subjectName,
+                          subjects: Array.isArray(a.subjects) ? a.subjects.join(', ') : a.subjectName
+                        })));
+                        console.log(`   ✅ Asignaturas filtradas por nivel (${selectedCourseLevel}):`, items);
+                        
                         return items;
                       })().map(n => (
                         <button
@@ -4281,15 +4932,7 @@ export default function GradesPage() {
                               return normName(nameOf(g)) === normName(subjName);
                             });
                             // Alinear con N1..N10 según orden de tareas/evaluaciones/pruebas por asignatura+sección
-                            const normSubj = (s?: string) => {
-                              const base = String(s || 'General')
-                                .normalize('NFD')
-                                .replace(/[\u0300-\u036f]/g, '')
-                                .toLowerCase()
-                                .replace(/\s+/g, ' ')
-                                .trim();
-                              return base.endsWith('s') ? base.slice(0, -1) : base;
-                            };
+                            const normSubj = (s?: string) => canonicalSubject(String(s || 'General'));
                             const sectionIdForRow = String(assign?.sectionId || '');
                             const keyForOrder = `${normSubj(subjName)}__${sectionIdForRow}`;
                             const tasksOrder = loadPendingTasksBySubject.get(keyForOrder) || [];

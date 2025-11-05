@@ -85,12 +85,32 @@ export function useGradesSQL() {
 
   // Suscribirse a cambios de estado SQL global
   useEffect(() => {
+    // 📖 CARGAR contadores desde localStorage al iniciar (recuperación inmediata)
+    try {
+      const cachedTotal = localStorage.getItem('grade-counter-total');
+      if (cachedTotal) {
+        const total = Number(cachedTotal) || 0;
+        setTotalGrades(total);
+        console.log(`📖 [INIT] Contador total recuperado desde localStorage: ${total}`);
+      }
+      
+      const currentYear = new Date().getFullYear();
+      const cachedYear = localStorage.getItem(`grade-counter-year-${currentYear}`);
+      if (cachedYear) {
+        const count = Number(cachedYear) || 0;
+        setGradesCount({ year: currentYear, count });
+        console.log(`📖 [INIT] Contador de año ${currentYear} recuperado desde localStorage: ${count}`);
+      }
+    } catch (e) {
+      console.warn('⚠️ [INIT] Error recuperando contadores desde localStorage:', e);
+    }
+    
     const unsubscribe = onSQLStatusChange((status) => {
       const connected = status === 'connected';
       setIsConnected(connected);
       
       if (connected) {
-        // Cargar contadores cuando se conecta
+        // Cargar contadores cuando se conecta (actualizar desde BD)
         const loadCounters = async () => {
           try {
             const { total } = await sqlDatabase.countAllGrades();
@@ -139,9 +159,30 @@ export function useGradesSQL() {
     try {
       const res = await sqlDatabase.countGradesByYear(year);
       setGradesCount({ year: res.year, count: res.count });
+      
+      // 💾 PERSISTIR en localStorage para mantener entre cambios de pestaña
+      try {
+        localStorage.setItem(`grade-counter-year-${year}`, String(res.count));
+        console.log(`💾 Contador de año ${year} guardado en localStorage: ${res.count}`);
+      } catch (storageError) {
+        console.warn('⚠️ No se pudo guardar contador de año en localStorage:', storageError);
+      }
+      
       return res;
     } catch (e: any) {
       console.error('Error counting grades by year:', e);
+      
+      // 📖 Intentar recuperar desde localStorage si falla la consulta
+      try {
+        const cached = localStorage.getItem(`grade-counter-year-${year}`);
+        if (cached) {
+          const count = Number(cached) || 0;
+          console.log(`📖 Recuperado contador de año ${year} desde localStorage: ${count}`);
+          setGradesCount({ year, count });
+          return { count, year };
+        }
+      } catch {}
+      
       return { count: 0, year };
     }
   }, []);
@@ -150,9 +191,30 @@ export function useGradesSQL() {
     try {
       const res = await sqlDatabase.countAllGrades();
       setTotalGrades(res.total);
+      
+      // 💾 PERSISTIR en localStorage para mantener entre cambios de pestaña
+      try {
+        localStorage.setItem('grade-counter-total', String(res.total));
+        console.log(`💾 Contador total guardado en localStorage: ${res.total}`);
+      } catch (storageError) {
+        console.warn('⚠️ No se pudo guardar contador total en localStorage:', storageError);
+      }
+      
       return res;
     } catch (e: any) {
       console.error('Error counting all grades:', e);
+      
+      // 📖 Intentar recuperar desde localStorage si falla la consulta
+      try {
+        const cached = localStorage.getItem('grade-counter-total');
+        if (cached) {
+          const total = Number(cached) || 0;
+          console.log(`📖 Recuperado contador total desde localStorage: ${total}`);
+          setTotalGrades(total);
+          return { total };
+        }
+      } catch {}
+      
       return { total: 0 };
     }
   }, []);
@@ -183,6 +245,37 @@ export function useGradesSQL() {
       return [];
     }
   }, []);
+
+  /**
+   * 🔥 NUEVA: Obtiene calificaciones filtradas por curso y sección (OPTIMIZADO)
+   */
+  const getGradesByCourseAndSection = useCallback(async (
+    courseId: string,
+    sectionId: string | null,
+    year: number,
+    subjectId?: string | null
+  ) => {
+    try {
+      // Solo Firebase soporta esta consulta optimizada
+      if (isFirebaseEnabled()) {
+        const res = await (backend() as any).getGradesByCourseAndSection(courseId, sectionId, year, subjectId);
+        return Array.isArray(res) ? res : [];
+      } else {
+        // Fallback: cargar todo el año y filtrar en cliente
+        console.warn('⚠️ Consulta optimizada no disponible en modo SQL, usando fallback');
+        const allGrades = await getGradesByYear(year);
+        return allGrades.filter((g: any) => {
+          if (g.courseId !== courseId) return false;
+          if (sectionId && g.sectionId !== sectionId) return false;
+          if (subjectId && g.subjectId !== subjectId) return false;
+          return true;
+        });
+      }
+    } catch (e: any) {
+      console.error('Error getting grades by course and section:', e);
+      return [];
+    }
+  }, [getGradesByYear]);
 
   const resetProgress = useCallback(() => {
     setUploadProgress(null);
@@ -297,6 +390,15 @@ export function useGradesSQL() {
       const currentYear = new Date().getFullYear();
       await updateCountersAfterUpload(currentYear);
       setIsConnected(true);
+
+      // 💾 Asegurar que los contadores se persistan después de la carga
+      try {
+        const yearCount = await countGradesByYear(currentYear);
+        const totalCount = await countAllGrades();
+        console.log(`💾 Contadores actualizados después de carga: año ${currentYear}=${yearCount.count}, total=${totalCount.total}`);
+      } catch (e) {
+        console.warn('⚠️ Error actualizando contadores después de carga:', e);
+      }
 
       // Guardar snapshot enriquecido para precarga de Estadísticas
       try {
@@ -758,6 +860,16 @@ export function useGradesSQL() {
       setTotalGrades(0);
       setGradesCount(null);
 
+      // 💾 Limpiar contadores en localStorage
+      try {
+        const currentYear = new Date().getFullYear();
+        localStorage.setItem('grade-counter-total', '0');
+        localStorage.setItem(`grade-counter-year-${currentYear}`, '0');
+        console.log(`💾 Contadores limpiados en localStorage después de eliminación total`);
+      } catch (e) {
+        console.warn('⚠️ Error limpiando contadores en localStorage:', e);
+      }
+
       // Disparar evento de actualización
       try {
         window.dispatchEvent(new CustomEvent('sqlGradesUpdated', {
@@ -866,6 +978,7 @@ export function useGradesSQL() {
     countAllGrades,
     updateCountersAfterUpload,
     getGradesByYear,
+    getGradesByCourseAndSection, // 🔥 NUEVA función optimizada
     getActivitiesByYear,
     getStorageInfo
   };
